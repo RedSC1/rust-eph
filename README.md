@@ -303,6 +303,38 @@ Taiyin's default solar model. The total/annular test uses the signed core
 radius at greatest eclipse and at the center-line tangencies, so it can
 detect a short annular phase at the beginning or end of a hybrid eclipse.
 
+## Solar eclipse paths
+
+Pass the global maximum to `solar_eclipse_path_tt` (or use the `_ut1`
+variant for a UT1 anchor):
+
+```rust
+let start = JulianDate::from_jd(2_460_408.5)?;
+let end = JulianDate::from_jd(2_460_410.5)?;
+if let Some(eclipse) = eph.search_solar_eclipse_tt(start, end)? {
+    if let Some(path) = eph.solar_eclipse_path_tt(eclipse.maximum, 400)? {
+        for point in &path.center_line {
+            println!("{}, {}", point.longitude_deg, point.latitude_deg);
+        }
+    }
+}
+```
+
+`center_line`, `north_limit`, and `south_limit` are open WGS84 curves.
+Each point carries TT, UT1, and latitude/longitude in degrees. The sample
+count (32–4096) controls resolution, not the number of returned points.
+A partial eclipse has no core path and returns `None`; a noncentral core
+can have limits without a center line. Split a polyline at the antimeridian
+if your map renderer does not wrap longitudes.
+
+The path uses Taiyin's fourth-degree Besselian fit, sampling concentrated
+near the ends, and projected horizon endpoints. The limits follow the
+umbra for totality and the antumbra for annularity, including when a hybrid
+changes between them. The integer scan uses the requested steps plus ten
+padding steps on either side; clipping and endpoint insertion determine the
+output lengths. Penumbral limits, separate horizon closing curves,
+lunar limb profiles, and closed map polygons are not part of this API.
+
 ## Solar eclipse at a site
 
 Pass a nearby global maximum to `solve_local_solar_eclipse_ut1` (or use the
@@ -351,8 +383,8 @@ Visibility follows Taiyin's geometric solar upper limb, without refraction
 or terrain. If the geometric maximum is below the horizon, the visible
 maximum can be at sunrise or sunset. Hidden contacts are `None` in
 `visible_contacts`; `geometric` keeps their original times. Missing ephemeris
-data is an error, not a fallback. Polar-motion/LOD corrections, irregular
-lunar limbs, and path generation are not supported here.
+data is an error, not a fallback. The local API does not apply polar-motion,
+LOD, or irregular lunar limb corrections.
 
 ## Tropical houses
 
@@ -597,6 +629,23 @@ differences, not physical accuracy. The tests include the annular eclipse
 in Albuquerque and a partial eclipse in Sisimiut whose fourth contact
 remains visible after sunrise even though sunset was the first crossing
 in the search window.
+
+For geographic paths the public APIs were compared on the same DE441 OPM2
+files for the 2024 total, 2023 annular, and 2023 and 2013 hybrid eclipses.
+The independent solves used the expected integer grids and returned equal
+point counts for all three curves in each case, despite differences of up to
+**0.535 ms** at a global contact. On identical event epochs, all **15,006**
+route points (including horizon endpoints and both tested resolutions for
+the total eclipse) agreed within **1.65 × 10⁻⁸ degrees** in either coordinate
+on the tested host. These measure agreement between implementations, not
+the physical accuracy of the path.
+
+```sh
+c++ -std=c++11 -O3 -DNDEBUG -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
+    tests/solar_path_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/luna-solar-path
+DE441_OPM2_SHARD=/path/to/de441-opm2 LUNA_SOLAR_PATH_ORACLE=/tmp/luna-solar-path \
+    cargo test --release --lib solar_eclipse::route -- --ignored --nocapture
+```
 
 The OPM2 evaluator was checked against Taiyin's C++ OPM2 route on the same
 51 DE441-derived shards and 59,400 geometric states. The maximum position

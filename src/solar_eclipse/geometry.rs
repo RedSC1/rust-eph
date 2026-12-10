@@ -9,10 +9,10 @@ use crate::frames::{cross, dot, Vector};
 use crate::{Error, MOON_MEAN_RADIUS_KM as MOON_KM};
 
 const EARTH_A: f64 = 6_378.137;
-const EARTH_RATIO: f64 = 1.0 - 1.0 / 298.257_223_563;
+pub(super) const EARTH_RATIO: f64 = 1.0 - 1.0 / 298.257_223_563;
 const INV_RATIO2: f64 = 1.0 / (EARTH_RATIO * EARTH_RATIO);
 const SUN_KM: f64 = 695_700.0;
-const MOON_RATIO: f64 = MOON_KM / EARTH_A;
+pub(super) const MOON_RATIO: f64 = MOON_KM / EARTH_A;
 const FAILURE: Error = Error::SolarEclipseDidNotConverge;
 
 fn sub(a: Vector, b: Vector) -> Vector {
@@ -34,11 +34,11 @@ fn oblate_dot(a: Vector, b: Vector) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2] * INV_RATIO2
 }
 
-fn rotate_x([x, y, z]: Vector, cos: f64, sin: f64) -> Vector {
+pub(super) fn rotate_x([x, y, z]: Vector, cos: f64, sin: f64) -> Vector {
     [x, y * cos - z * sin, y * sin + z * cos]
 }
 
-struct Intersection {
+pub(super) struct Intersection {
     a: f64,
     b: f64,
     c: f64,
@@ -46,7 +46,7 @@ struct Intersection {
 }
 
 impl Intersection {
-    fn new(o: Vector, v: Vector, cos: f64, sin: f64) -> Result<Self, Error> {
+    pub(super) fn new(o: Vector, v: Vector, cos: f64, sin: f64) -> Result<Self, Error> {
         let o = rotate_x(o, cos, sin);
         let v = rotate_x(v, cos, sin);
         let a = oblate_dot(v, v);
@@ -69,7 +69,7 @@ impl Intersection {
         })
     }
 
-    fn nearest_parameter(&self) -> Option<f64> {
+    pub(super) fn nearest_parameter(&self) -> Option<f64> {
         let Self {
             a,
             b,

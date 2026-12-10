@@ -38,7 +38,7 @@ pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosit
 pub use solar_eclipse::{
     LocalSolarEclipse, LocalSolarEclipseContacts, LocalSolarEclipseSearchResult,
     LocalSolarVisibleMaximum, SolarEclipse, SolarEclipseContacts, SolarEclipseKind,
-    VisibleLocalSolarContacts,
+    SolarEclipsePath, SolarEclipsePathPoint, VisibleLocalSolarContacts,
 };
 pub use time::JulianDate;
 
@@ -94,6 +94,7 @@ pub enum Error {
     InvalidEventLongitude,
     LunarEclipseDidNotConverge,
     SolarEclipseDidNotConverge,
+    InvalidSolarRouteSampleCount,
     InvalidHorizonOptions,
     RefractionOutsideModel,
     UndefinedMeridian,
@@ -141,6 +142,9 @@ impl fmt::Display for Error {
             }
             Self::SolarEclipseDidNotConverge => {
                 f.write_str("could not bracket or evaluate the solar shadow geometry")
+            }
+            Self::InvalidSolarRouteSampleCount => {
+                f.write_str("solar eclipse route sample count must be in 32..=4096")
             }
             Self::InvalidHorizonOptions => {
                 f.write_str("invalid horizon, refraction inputs or disc radius")

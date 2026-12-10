@@ -1,11 +1,13 @@
 //! Global circular-limb solar eclipses using the Taiyin direct solver.
 mod geometry;
 mod local;
+mod route;
 
 pub use local::{
     LocalSolarEclipse, LocalSolarEclipseContacts, LocalSolarEclipseSearchResult,
     LocalSolarVisibleMaximum, VisibleLocalSolarContacts,
 };
+pub use route::{SolarEclipsePath, SolarEclipsePathPoint};
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;

@@ -1,5 +1,5 @@
 //! Taiyin's local geometric eclipse solver (circular Sun and Moon limbs).
-mod besselian;
+pub(super) mod besselian;
 mod horizon;
 mod search;
 
@@ -48,14 +48,14 @@ pub struct LocalSolarEclipse {
     pub central_duration_seconds: Option<f64>,
 }
 
-fn shift_days(tt: JulianDate, days: f64) -> Result<JulianDate, Error> {
+pub(super) fn shift_days(tt: JulianDate, days: f64) -> Result<JulianDate, Error> {
     let (day, fraction) = tt.parts();
     let fractional_day = fraction + days;
     let whole = fractional_day.floor();
     JulianDate::from_parts(day + whole as i64, fractional_day - whole)
 }
 
-fn days_from(later: JulianDate, earlier: JulianDate) -> f64 {
+pub(super) fn days_from(later: JulianDate, earlier: JulianDate) -> f64 {
     let (d1, f1) = later.parts();
     let (d0, f0) = earlier.parts();
     (d1 - d0) as f64 + (f1 - f0)
@@ -242,7 +242,7 @@ impl LocalGeometry {
     }
 }
 
-fn exact_pair(eph: &mut Ephemeris, tt: JulianDate) -> Result<[Vector; 2], Error> {
+pub(super) fn exact_pair(eph: &mut Ephemeris, tt: JulianDate) -> Result<[Vector; 2], Error> {
     let corrections = CorrectionSample::at(eph, tt, ECLIPSE_TARGETS)?;
     let mut pair = eph.eclipse_geometric(tt, ECLIPSE_TARGETS)?;
     for (v, deltas) in pair.iter_mut().zip(corrections.bodies) {

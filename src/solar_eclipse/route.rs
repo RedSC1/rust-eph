@@ -1,0 +1,372 @@
+//! The center and core-limit layers of Taiyin's solar route curves.
+
+use std::f64::consts::{PI, TAU};
+
+use super::geometry::{rotate_x, Intersection, EARTH_RATIO, MOON_RATIO};
+use super::local::besselian::{Polynomial, RouteElements};
+use super::local::{days_from, exact_pair, shift_days};
+use super::{
+    degrees_normalized, meeus_filter, meeus_index, meeus_solar_seed, SolarEclipse, SolarEclipseKind,
+};
+use crate::frames::{dot, Vector};
+use crate::{Ephemeris, Error, JulianDate};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarEclipsePathPoint {
+    pub jd_tt: JulianDate,
+    pub jd_ut1: JulianDate,
+    /// WGS84 geodetic latitude in degrees, positive north.
+    pub latitude_deg: f64,
+    /// East-positive longitude in degrees, in `[-180, 180)`.
+    pub longitude_deg: f64,
+}
+
+/// Central shadow tracks, each ordered by time. The curve endpoints are
+/// Taiyin's projected horizon points. A noncentral eclipse can have no
+/// center line. These are open curves, not filled map polygons.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolarEclipsePath {
+    pub kind: SolarEclipseKind,
+    pub center_line: Vec<SolarEclipsePathPoint>,
+    pub north_limit: Vec<SolarEclipsePathPoint>,
+    pub south_limit: Vec<SolarEclipsePathPoint>,
+}
+
+type PlanePoint = [f64; 2];
+
+#[derive(Clone, Copy)]
+struct Frame {
+    ra_offset: f64,
+    pole: f64,
+    gast: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Geo {
+    lon: f64,
+    lat: f64,
+}
+
+impl Frame {
+    fn at(e: &RouteElements, gast: f64) -> Self {
+        let ra = gast - e.mu_deg * PI / 180.0;
+        Self {
+            ra_offset: ra - PI / 2.0,
+            pole: PI / 2.0 + e.d_deg * PI / 180.0,
+            gast,
+        }
+    }
+
+    fn geodetic(self, [x, y, z]: Vector, require_horizontal: bool) -> Option<Geo> {
+        let horizontal = x.hypot(y);
+        if !horizontal.is_finite() || !z.is_finite() || (require_horizontal && horizontal <= 0.0) {
+            return None;
+        }
+        let angle = if require_horizontal {
+            y.atan2(x) + self.ra_offset - self.gast
+        } else {
+            y.atan2(x) + (self.ra_offset - self.gast)
+        };
+        let wrapped = (angle + PI) % TAU;
+        let lon = (if wrapped < 0.0 {
+            wrapped + TAU
+        } else {
+            wrapped
+        }) - PI;
+        Some(Geo {
+            lon,
+            lat: (z / (EARTH_RATIO * EARTH_RATIO)).atan2(horizontal),
+        })
+    }
+
+    fn projected_axis_ratio(self) -> f64 {
+        let sin_d = (self.pole - PI / 2.0).sin();
+        EARTH_RATIO * (1.0 + (1.0 - EARTH_RATIO * EARTH_RATIO) * sin_d * sin_d / 2.0)
+    }
+
+    fn generator(self, origin: Vector, direction: Vector) -> Option<(Geo, f64)> {
+        let (sin, cos) = (self.pole.sin(), self.pole.cos());
+        // Like C++'s route geometry, an invalid or nonintersecting generator
+        // means an absent geographic point; the ephemeris was evaluated above.
+        let t = Intersection::new(origin, direction, cos, sin)
+            .ok()?
+            .nearest_parameter()?;
+        let point = std::array::from_fn(|i| origin[i] + direction[i] * t);
+        let geo = self.geodetic(rotate_x(point, cos, sin), false)?;
+        Some((geo, dot(direction, direction).sqrt() * (t - 1.0).abs()))
+    }
+
+    fn shadow_axis(self, [x, y]: PlanePoint) -> Option<(Geo, f64)> {
+        self.generator([x, y, 2.0], [0.0, 0.0, -2.0])
+    }
+
+    fn relative_velocity(self, [x, y]: PlanePoint, [vx, vy]: PlanePoint) -> PlanePoint {
+        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+        let surface_x = TAU * (self.pole.sin() * z - self.pole.cos() * y);
+        let surface_y = TAU * x * self.pole.cos();
+        [vx - surface_x, vy - surface_y]
+    }
+
+    fn shadow_limit(
+        self,
+        [x, y]: PlanePoint,
+        velocity: PlanePoint,
+        zeta: f64,
+        radius: f64,
+        side: f64,
+    ) -> (PlanePoint, Option<Geo>) {
+        let [vx, vy] = velocity;
+        if !radius.is_finite() || vx.hypot(vy) <= 0.0 {
+            return ([0.0; 2], None);
+        }
+        let mut theta = (side * vx).atan2(-side * vy);
+        for _ in 0..5 {
+            let p = [x + radius * theta.cos(), y + radius * theta.sin()];
+            let [rx, ry] = self.relative_velocity(p, velocity);
+            if rx.hypot(ry) <= 0.0 {
+                return ([0.0; 2], None);
+            }
+            theta = (side * rx).atan2(-side * ry);
+        }
+        let (nx, ny) = (theta.cos(), theta.sin());
+        let p = [x + radius * nx, y + radius * ny];
+        let origin = [x + MOON_RATIO * nx, y + MOON_RATIO * ny, zeta];
+        let direction = [p[0] - origin[0], p[1] - origin[1], -origin[2]];
+        (p, self.generator(origin, direction).map(|(geo, _)| geo))
+    }
+
+    fn endpoint(
+        self,
+        [x, y]: PlanePoint,
+        [vx, vy]: PlanePoint,
+        entering: bool,
+    ) -> Option<(Geo, f64)> {
+        let ratio = self.projected_axis_ratio();
+        let inv_b2 = 1.0 / (ratio * ratio);
+        let a = vx * vx + vy * vy * inv_b2;
+        let b = 2.0 * (x * vx + y * vy * inv_b2);
+        let c = x * x + y * y * inv_b2 - 1.0;
+        let discriminant = b * b - 4.0 * a * c;
+        let speed = vx.hypot(vy);
+        if !(a > 0.0
+            && a.is_finite()
+            && discriminant >= 0.0
+            && discriminant.is_finite()
+            && speed > 1e-14)
+        {
+            return None;
+        }
+        let root = discriminant.sqrt();
+        let t = if entering {
+            (-b - root) / (2.0 * a)
+        } else {
+            (-b + root) / (2.0 * a)
+        };
+        // This signed epoch offset matches the C++ projected horizon rule,
+        // which uses the unsigned distance along the projected velocity.
+        let distance = speed * t.abs();
+        let mut frame = self;
+        frame.gast -= distance / speed * TAU;
+        let p = rotate_x(
+            [x + vx * t, y + vy * t, 0.0],
+            frame.pole.cos(),
+            frame.pole.sin(),
+        );
+        Some((frame.geodetic(p, true)?, -distance / speed))
+    }
+}
+
+#[derive(Default)]
+struct LimitSample {
+    geo: Option<Geo>,
+    endpoint: Option<(Geo, f64)>,
+}
+
+fn sample_limit(
+    frame: Frame,
+    axis: PlanePoint,
+    velocity: PlanePoint,
+    e: &RouteElements,
+    side: f64,
+    was_valid: &mut Option<bool>,
+) -> LimitSample {
+    let (projected, geo) = frame.shadow_limit(axis, velocity, e.zeta, e.l2, side);
+    let valid = geo.is_some();
+    let endpoint = if was_valid.is_some_and(|v| v != valid) {
+        frame.endpoint(projected, velocity, valid)
+    } else {
+        None
+    };
+    *was_valid = Some(valid);
+    LimitSample { geo, endpoint }
+}
+
+fn push(
+    eph: &Ephemeris,
+    points: &mut Vec<SolarEclipsePathPoint>,
+    tt: JulianDate,
+    geo: Geo,
+) -> Result<(), Error> {
+    points.push(SolarEclipsePathPoint {
+        jd_tt: tt,
+        jd_ut1: eph.tt_to_ut1(tt)?,
+        latitude_deg: geo.lat * 180.0 / PI,
+        longitude_deg: degrees_normalized(geo.lon * 180.0 / PI + 180.0) - 180.0,
+    });
+    Ok(())
+}
+
+impl Ephemeris {
+    /// Center line and north/south umbral or antumbral limits for the
+    /// lunation of `near_tt`. Use a time close to greatest eclipse, such as
+    /// the maximum returned by the global TT search. `Ok(None)` means no
+    /// total, annular, or hybrid path. `samples` (32–4096) controls the
+    /// resolution, not the number of points returned per curve.
+    ///
+    /// Matches Taiyin's circular-limb apparent path. No fallback, terrain,
+    /// lunar limb profile, penumbral curves or closed map polygons.
+    pub fn solar_eclipse_path_tt(
+        &mut self,
+        near_tt: JulianDate,
+        samples: usize,
+    ) -> Result<Option<SolarEclipsePath>, Error> {
+        if !(32..=4096).contains(&samples) {
+            return Err(Error::InvalidSolarRouteSampleCount);
+        }
+        let k = meeus_index(near_tt);
+        if !meeus_filter(k) {
+            return Ok(None);
+        }
+        let Some(eclipse) = self.solve_solar_seed(meeus_solar_seed(k)?, None)? else {
+            return Ok(None);
+        };
+        if eclipse.kind == SolarEclipseKind::Partial {
+            return Ok(None);
+        }
+        self.solar_core_curves(eclipse, samples).map(Some)
+    }
+
+    fn solar_core_curves(
+        &mut self,
+        eclipse: SolarEclipse,
+        samples: usize,
+    ) -> Result<SolarEclipsePath, Error> {
+        let peak = eclipse.maximum;
+        let (start, end) = match (eclipse.contacts.c1, eclipse.contacts.c4) {
+            (Some(start), Some(end)) if end > start => (start, end),
+            _ => (
+                shift_days(peak, -3.0 / 24.0)?,
+                shift_days(peak, 3.0 / 24.0)?,
+            ),
+        };
+        let (wide_start, wide_end) = if eclipse.contacts.p4 > eclipse.contacts.p1 {
+            (eclipse.contacts.p1, eclipse.contacts.p4)
+        } else {
+            (start, end)
+        };
+        let max_offset = days_from(wide_start, peak)
+            .abs()
+            .max(days_from(wide_end, peak).abs());
+        let span_hours = 6.0_f64.max(2.0 * (max_offset * 24.0) + 2.0);
+        let polynomial = Polynomial::fit_for_path(peak, span_hours, |tt| {
+            let pair = exact_pair(self, tt)?;
+            let ut1 = self.tt_to_ut1(tt)?;
+            Ok((pair, self.greenwich_apparent_sidereal_time(ut1, tt)))
+        })?;
+
+        const PADDING_STEPS: usize = 10;
+        let step_days = days_from(end, start) / samples as f64;
+        let padding = PADDING_STEPS as f64 * step_days;
+        let scan_start = shift_days(start, -padding)?;
+        let scan_end = shift_days(end, padding)?;
+        let span = days_from(scan_end, scan_start);
+        // The rounded split dates set the interval, not the integer budget.
+        let steps = samples + 2 * PADDING_STEPS;
+        let mut center_was_valid = false;
+        let (mut raw_north_state, mut raw_south_state) = (None, None);
+        let mut path = SolarEclipsePath {
+            kind: eclipse.kind,
+            center_line: Vec::with_capacity(samples + 2),
+            north_limit: Vec::with_capacity(samples + 2),
+            south_limit: Vec::with_capacity(samples + 2),
+        };
+        for i in 0..=steps {
+            let tt = if i == steps {
+                scan_end
+            } else {
+                let phase = PI * i as f64 / steps as f64;
+                shift_days(scan_start, span * (0.5 - 0.5 * phase.cos()))?
+            };
+            let hours = days_from(tt, peak) * 24.0;
+            let e = polynomial.route_at(hours);
+            // The C++ curve sampler takes this difference on the *fitted*
+            // elements. This does not make any extra ephemeris evaluations.
+            let before = polynomial.route_at(hours - 0.04 * 24.0);
+            let after = polynomial.route_at(hours + 0.04 * 24.0);
+            let velocity = [
+                (-after.x - (-before.x)) / (2.0 * 0.04),
+                (after.y - before.y) / (2.0 * 0.04),
+            ];
+            let axis = [-e.x, e.y];
+            let ut1 = self.tt_to_ut1(tt)?;
+            let frame = Frame::at(&e, self.greenwich_apparent_sidereal_time(ut1, tt));
+            let center = frame.shadow_axis(axis);
+            let center_valid = center.is_some();
+            if center_valid != center_was_valid {
+                if let Some((geo, _)) = frame.endpoint(axis, velocity, center_valid) {
+                    push(
+                        self,
+                        &mut path.center_line,
+                        if center_valid { start } else { end },
+                        geo,
+                    )?;
+                }
+                center_was_valid = center_valid;
+            }
+            if start <= tt && tt <= end {
+                if let Some((geo, _)) = center {
+                    push(self, &mut path.center_line, tt, geo)?;
+                }
+            }
+
+            let mut north = sample_limit(frame, axis, velocity, &e, 1.0, &mut raw_north_state);
+            let mut south = sample_limit(frame, axis, velocity, &e, -1.0, &mut raw_south_state);
+            let core_radius = center.map_or(e.l2, |(_, z)| e.l2 + e.tan_f2 * z);
+            if core_radius < 0.0 {
+                std::mem::swap(&mut north, &mut south);
+            }
+            for (limit, points) in [
+                (north, &mut path.north_limit),
+                (south, &mut path.south_limit),
+            ] {
+                if let Some((geo, offset)) = limit.endpoint {
+                    push(self, points, shift_days(tt, offset)?, geo)?;
+                }
+                if let Some(geo) = limit.geo {
+                    push(self, points, tt, geo)?;
+                }
+            }
+        }
+        for points in [
+            &mut path.center_line,
+            &mut path.north_limit,
+            &mut path.south_limit,
+        ] {
+            points.sort_by(|a, b| a.jd_tt.partial_cmp(&b.jd_tt).expect("finite Julian dates"));
+        }
+        Ok(path)
+    }
+
+    /// Same path as [`Self::solar_eclipse_path_tt`], with the anchor in UT1.
+    /// Both APIs return TT and UT1 on each point.
+    pub fn solar_eclipse_path_ut1(
+        &mut self,
+        near_ut1: JulianDate,
+        samples: usize,
+    ) -> Result<Option<SolarEclipsePath>, Error> {
+        self.solar_eclipse_path_tt(self.ut1_to_tt(near_ut1)?, samples)
+    }
+}
+
+#[cfg(test)]
+mod tests;

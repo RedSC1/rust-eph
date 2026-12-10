@@ -1,6 +1,5 @@
-//! The internal Besselian fit used to seed local maximum and contacts.
-//! Sample and solve as in Taiyin's `solar_besselian.cpp` and
-//! `local_solar_eclipse.cpp`; the polynomial is not used for final times.
+//! Taiyin's Besselian fit, shared by local seeds and geographic paths.
+//! For local contacts the polynomial is only a seed, not the final solver.
 
 use super::{days_from, degrees, norm, shift_days, sub, EARTH_KM, FAILURE, MOON_KM, SUN_KM};
 use crate::apparent::direction;
@@ -12,7 +11,8 @@ const HALF_SPAN_HOURS: f64 = 6.0;
 const SAMPLES: usize = 13;
 const DEGREE: usize = 4;
 const COEFFICIENTS: usize = DEGREE + 1;
-const FIELDS: usize = 6;
+const LOCAL_FIELDS: usize = 6;
+const FIELDS: usize = 7;
 
 #[derive(Clone, Copy)]
 pub(super) struct BesselianSite {
@@ -61,26 +61,26 @@ fn elements([moon, sun]: [Vector; 2], gast: f64) -> Result<([f64; FIELDS], [f64;
             normalize_degrees(gast - ra),
             (MOON_KM + zeta * tan_f1) / EARTH_KM,
             (MOON_KM - zeta * tan_f2) / EARTH_KM,
+            zeta / EARTH_KM,
         ],
         [tan_f1, tan_f2],
     ))
 }
 
-fn fit(values: &[f64], step: f64, degree: usize) -> Result<[f64; COEFFICIENTS], Error> {
-    let x = |i: usize| i as f64 * step - HALF_SPAN_HOURS;
+fn fit(xs: &[f64], y: impl Fn(usize) -> f64, degree: usize) -> Result<[f64; COEFFICIENTS], Error> {
     let n = degree + 1;
     let mut powers = [0.0; 2 * DEGREE + 1];
     for (power, sum) in powers.iter_mut().take(2 * degree + 1).enumerate() {
-        for i in 0..values.len() {
-            *sum += x(i).powf(power as f64);
+        for &x in xs {
+            *sum += x.powf(power as f64);
         }
     }
     let mut matrix = [[0.0; COEFFICIENTS]; COEFFICIENTS];
     let mut rhs = [0.0; COEFFICIENTS];
     for (row, a) in matrix.iter_mut().take(n).enumerate() {
         a[..n].copy_from_slice(&powers[row..row + n]);
-        for (i, y) in values.iter().enumerate() {
-            rhs[row] += y * x(i).powf(row as f64);
+        for (i, &x) in xs.iter().enumerate() {
+            rhs[row] += y(i) * x.powf(row as f64);
         }
     }
     for column in 0..n {
@@ -118,11 +118,21 @@ fn fit(values: &[f64], step: f64, degree: usize) -> Result<[f64; COEFFICIENTS], 
     Ok(rhs)
 }
 
-pub(super) struct Polynomial {
+pub(in crate::solar_eclipse) struct Polynomial {
     center: JulianDate,
     coefficients: [[f64; COEFFICIENTS]; FIELDS],
     tan_f: [f64; 2],
     degree: usize,
+}
+
+pub(in crate::solar_eclipse) struct RouteElements {
+    pub x: f64,
+    pub y: f64,
+    pub d_deg: f64,
+    pub mu_deg: f64,
+    pub l2: f64,
+    pub zeta: f64,
+    pub tan_f2: f64,
 }
 
 impl Polynomial {
@@ -150,9 +160,9 @@ impl Polynomial {
         mut sample: impl FnMut(JulianDate) -> Result<([Vector; 2], f64), Error>,
     ) -> Result<Self, Error> {
         let mut values = [[0.0; SAMPLES]; FIELDS];
+        let xs: [f64; SAMPLES] = std::array::from_fn(|i| i as f64 * step - HALF_SPAN_HOURS);
         let mut tan_f = [0.0; 2];
-        for i in 0..samples {
-            let offset = i as f64 * step - HALF_SPAN_HOURS;
+        for (i, &offset) in xs[..samples].iter().enumerate() {
             let (position, gast) = sample(shift_days(center, offset / 24.0)?)?;
             let (mut fields, cone) = elements(position, gast)?;
             if offset == 0.0 {
@@ -167,8 +177,8 @@ impl Polynomial {
             }
         }
         let mut coefficients = [[0.0; COEFFICIENTS]; FIELDS];
-        for (out, y) in coefficients.iter_mut().zip(values) {
-            *out = fit(&y[..samples], step, degree)?;
+        for (out, y) in coefficients.iter_mut().zip(values).take(LOCAL_FIELDS) {
+            *out = fit(&xs[..samples], |i| y[i], degree)?;
         }
         Ok(Self {
             center,
@@ -178,8 +188,64 @@ impl Polynomial {
         })
     }
 
-    fn at(&self, t: f64) -> [f64; FIELDS] {
-        let mut values = self.coefficients.map(|p| {
+    pub(in crate::solar_eclipse) fn fit_for_path(
+        center: JulianDate,
+        span_hours: f64,
+        mut sample: impl FnMut(JulianDate) -> Result<([Vector; 2], f64), Error>,
+    ) -> Result<Self, Error> {
+        // The map span is usually not aligned to whole hours. C++ starts at
+        // -span/2, steps one hour and appends t=0 if that grid missed it.
+        let half_span = span_hours * 0.5;
+        let mut xs = Vec::new();
+        let mut t = -half_span;
+        while t <= half_span + 1e-9 {
+            xs.push(if t.abs() < 1e-12 { 0.0 } else { t });
+            t += 1.0;
+        }
+        if !xs.contains(&0.0) {
+            xs.push(0.0);
+        }
+        let mut values: Vec<[f64; FIELDS]> = Vec::with_capacity(xs.len());
+        let mut tan_f = [0.0; 2];
+        for &offset in &xs {
+            let (position, gast) = sample(shift_days(center, offset / 24.0)?)?;
+            let (mut fields, cone) = elements(position, gast)?;
+            if offset == 0.0 {
+                tan_f = cone;
+            }
+            if let Some(previous) = values.last() {
+                fields[3] = previous[3] + signed_degree_delta(fields[3] - previous[3]);
+            }
+            values.push(fields);
+        }
+        let mut coefficients = [[0.0; COEFFICIENTS]; FIELDS];
+        for (field, out) in coefficients.iter_mut().enumerate() {
+            *out = fit(&xs, |i| values[i][field], DEGREE)?;
+        }
+        Ok(Self {
+            center,
+            coefficients,
+            tan_f,
+            degree: DEGREE,
+        })
+    }
+
+    pub(in crate::solar_eclipse) fn route_at(&self, t: f64) -> RouteElements {
+        let [x, y, d_deg, mu_deg, _, l2, zeta] = self.at(t);
+        RouteElements {
+            x,
+            y,
+            d_deg,
+            mu_deg,
+            l2,
+            zeta,
+            tan_f2: self.tan_f[1],
+        }
+    }
+
+    fn at<const N: usize>(&self, t: f64) -> [f64; N] {
+        let mut values = std::array::from_fn(|i| {
+            let p = &self.coefficients[i];
             p[..=self.degree]
                 .iter()
                 .rev()
@@ -191,7 +257,7 @@ impl Polynomial {
 
     pub(super) fn maximum_seed(&self, site: BesselianSite) -> Result<JulianDate, Error> {
         let metric = |t| {
-            let [x, y, d, mu, ..] = self.at(t);
+            let [x, y, d, mu, ..] = self.at::<LOCAL_FIELDS>(t);
             let h = normalize_degrees(mu + site.longitude_deg) * PI / 180.0;
             let d = d * PI / 180.0;
             let xi = site.rho_cos_phi * h.sin();

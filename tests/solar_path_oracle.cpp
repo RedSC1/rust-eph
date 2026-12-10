@@ -1,0 +1,91 @@
+// Compares the three geographic core curves exposed by the public API.
+#include "taiyin/body_id.h"
+#include "taiyin/corrections.h"
+#include "taiyin/dispatch.h"
+#include "taiyin/runtime/eclipse_search.h"
+#include "taiyin/runtime/runtime.h"
+#include "runtime/eclipse/eclipse_time.h"
+
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
+
+int main(int argc, char** argv) {
+    using namespace taiyin;
+    using namespace taiyin::runtime;
+    if (argc != 2) return 2;
+    const std::string root(argv[1]);
+    const std::string sun = root + "/sun.opm2";
+    const std::string emb = root + "/emb.opm2";
+    const std::string moon = root + "/moon.opm2";
+    const char* paths[] = {sun.c_str(), emb.c_str(), moon.c_str()};
+    EphemerisRuntimeConfig config;
+    config.source_paths = paths;
+    config.source_path_count = 3;
+    config.load_packaged_data = false;
+    config.load_builtin_eop = false;
+    config.strict_discovery = true;
+    if (!initialize_global_ephemeris_runtime(config)) return 3;
+
+    NativeCalcContext context;
+    if (native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB) != TAIYIN_STATUS_OK
+        || native_context_use_solar_deflector(&context) != TAIYIN_STATUS_OK
+        || native_context_set_route_rule(&context, TAIYIN_EPHEMERIS_ROUTE_OPM2) != TAIYIN_STATUS_OK
+        || native_context_set_delta_t_model(&context, dispatch::DELTA_T_ESTIMATED_DEFAULT,
+            dispatch::EPHEMERIS_FAMILY_DE441) != TAIYIN_STATUS_OK) return 4;
+    context.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
+    context.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
+    context.model_context.precession_model_id = dispatch::PRECESSION_VONDRAK2011;
+    context.model_context.nutation_model_id = dispatch::NUTATION_IAU2000B;
+    context.eclipse_moon_radius_model_id = dispatch::ECLIPSE_MOON_MEAN;
+
+    std::cout << std::setprecision(17);
+    int ut1;
+    int64_t day;
+    double fraction;
+    size_t samples;
+    while (std::cin >> ut1 >> day >> fraction >> samples) {
+        const SplitJulianDate seed(day, fraction);
+        size_t count = 0;
+        const auto query = ut1 ? compute_solar_eclipse_route_curves_ut_with_options
+            : compute_solar_eclipse_route_curves_tt_with_options;
+        auto status = query(&context, seed, 0, samples, nullptr, 0, &count, nullptr);
+        if (status != TAIYIN_STATUS_OK) {
+            std::cerr << status << " while measuring route at JD " << day << '\n';
+            return 5;
+        }
+        std::vector<SolarEclipseRouteCurvePoint> points(count);
+        status = query(&context, seed, 0, samples, points.data(), count, &count, nullptr);
+        if (status != TAIYIN_STATUS_OK) return 6;
+
+        SplitJulianDate tt = seed;
+        if (ut1) {
+            status = eclipse_ut_to_tt(context, seed, &tt, nullptr, nullptr);
+            if (status != TAIYIN_STATUS_OK) return 7;
+        }
+        SolarEclipseResult event;
+        status = solve_solar_eclipse_at(&context, tt, TAIYIN_ECLIPSE_INCLUDE_CONTACTS, &event, nullptr);
+        if (status != TAIYIN_STATUS_OK) return 7;
+        std::cout << (event.kind & TAIYIN_ECLIPSE_ALL_SOLAR);
+        const SplitJulianDate epochs[] = {event.maximum_jd_tt,
+            event.contact_jd_tt[TAIYIN_SOLAR_ECLIPSE_CONTACT_P1],
+            event.contact_jd_tt[TAIYIN_SOLAR_ECLIPSE_CONTACT_C1],
+            event.contact_jd_tt[TAIYIN_SOLAR_ECLIPSE_CONTACT_C4],
+            event.contact_jd_tt[TAIYIN_SOLAR_ECLIPSE_CONTACT_P4]};
+        for (const auto& epoch : epochs) {
+            std::cout << ' ' << epoch.day_number << ' ' << epoch.day_fraction;
+        }
+        std::cout << '\n';
+        for (const auto& point : points) {
+            if (point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_CENTER_LINE
+                || point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_CORE_NORTH
+                || point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_CORE_SOUTH) {
+                std::cout << point.curve_kind << ' ' << (point.jd_tt - seed) * 86400.0
+                          << ' ' << (point.jd_ut - seed) * 86400.0
+                          << ' ' << point.latitude_deg << ' ' << point.longitude_deg << '\n';
+            }
+        }
+        std::cout << "end\n";
+    }
+}

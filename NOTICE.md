@@ -103,6 +103,10 @@ The local solar eclipse search and daylight clipping also follow Taiyin's
 `solar_eclipse_search.cpp`, `local_solar_eclipse.cpp`, and
 `solar_visibility.cpp` at public revision `2640110`, under Apache-2.0.
 
+The geographic solar eclipse center line and core limits follow Taiyin's
+`eclipse_search.cpp`, `solar_besselian.cpp`, `solar_route_geometry.cpp`, and
+`solar_shadow_geometry.cpp` at public revision `a4a626a`, under Apache-2.0.
+
 The OPM2 loader follows Taiyin's `src/opm2.cpp` and `src/chebyshev.cpp` under
 the same Apache-2.0 terms, including the packed residual layout, analytic
 velocity, time-domain normalization and reference-frame reconstruction.
