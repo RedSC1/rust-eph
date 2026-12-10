@@ -3,7 +3,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{Ephemeris, Error, JplRelease, JulianDate};
+use luna_ephemeris::{ApparentFrame, Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate};
 
 fn shard() -> Vec<PathBuf> {
     let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").expect("set DE441_OPM2_SHARD"));
@@ -14,6 +14,29 @@ fn shard() -> Vec<PathBuf> {
     .into_iter()
     .map(|name| root.join(format!("{name}.opm2")))
     .collect()
+}
+
+#[test]
+#[ignore = "requires the J2000 DE441 OPM2 shard"]
+fn horizontal_projection_matches_the_framed_apparent_place() {
+    let mut eph = Ephemeris::load_opm2_parts(shard(), JplRelease::De441).unwrap();
+    let ut1 = JulianDate::from_jd(2_460_409.25).unwrap();
+    let tt = eph.ut1_to_tt(ut1).unwrap();
+    let site = GeodeticObserver::wgs84((-104.99_f64).to_radians(), 39.74_f64.to_radians(), 1609.0);
+    let gast = eph.greenwich_apparent_sidereal_time(ut1, tt);
+    let (sin_lat, cos_lat) = site.latitude_rad.sin_cos();
+    for body in [10, 301, 5] {
+        let horiz = eph.horizontal_at(body, ut1, tt, site).unwrap();
+        let framed = eph
+            .topocentric_at(body, ut1, tt, site, ApparentFrame::TrueEquatorOfDate)
+            .unwrap();
+        let hour_angle = gast + site.longitude_rad - framed.longitude_rad;
+        let (sin_dec, cos_dec) = framed.latitude_rad.sin_cos();
+        let altitude = (sin_lat * sin_dec + cos_lat * cos_dec * hour_angle.cos()).asin();
+        assert!((horiz.altitude_rad - altitude).abs() < 2.0e-14);
+        assert_eq!(horiz.distance_km, framed.distance_km);
+        assert_eq!(horiz.light_time_seconds, framed.light_time_seconds);
+    }
 }
 
 #[test]

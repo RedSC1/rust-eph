@@ -240,15 +240,16 @@ impl Ephemeris {
         observer: GeodeticObserver,
     ) -> Result<HorizonGeometry, Error> {
         let site = ObserverAtEpoch::new(observer, ut1, self.of_date_rotations(tt))?;
-        let place = self.apparent_at_offset(
+        let place = self.apparent_cartesian_at_offset(
             target,
             tt,
             ApparentFrame::TrueEquatorOfDate,
             Some(site.icrf),
         )?;
+        let position_km = place.position_km();
         let local = site
             .east_north_up
-            .map(|basis| dot(basis, place.position_km));
+            .map(|basis| dot(basis, position_km));
         let (azimuth_rad, altitude_rad) = horizontal_angles(local);
         Ok(HorizonGeometry {
             position: HorizontalPosition {
@@ -257,7 +258,7 @@ impl Ephemeris {
                 distance_km: place.distance_km,
                 light_time_seconds: place.light_time_seconds,
             },
-            target_equator: place.position_km,
+            target_equator: position_km,
             up_equator: site.east_north_up[2],
         })
     }

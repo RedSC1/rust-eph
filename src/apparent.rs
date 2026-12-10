@@ -43,6 +43,18 @@ pub struct FramedApparentPosition {
     pub light_time_seconds: f64,
 }
 
+pub(crate) struct ApparentCartesian {
+    direction: Vector,
+    pub(crate) distance_km: f64,
+    pub(crate) light_time_seconds: f64,
+}
+
+impl ApparentCartesian {
+    pub(crate) fn position_km(&self) -> Vector {
+        self.direction.map(|component| component * self.distance_km)
+    }
+}
+
 fn add(a: Vector, b: Vector) -> Vector {
     std::array::from_fn(|i| a[i] + b[i])
 }
@@ -230,8 +242,6 @@ impl Ephemeris {
         self.apparent_at_offset(target, tt, frame, None)
     }
 
-    /// Add the observer's geocentric ICRF offset at reception before applying
-    /// light time, deflection and aberration. The offset is relative to Earth.
     pub(crate) fn apparent_at_offset(
         &mut self,
         target: i32,
@@ -239,6 +249,31 @@ impl Ephemeris {
         frame: ApparentFrame,
         offset: Option<State>,
     ) -> Result<FramedApparentPosition, Error> {
+        let cartesian = self.apparent_cartesian_at_offset(target, tt, frame, offset)?;
+        let [x, y, z] = cartesian.direction;
+        let mut longitude = y.atan2(x).rem_euclid(std::f64::consts::TAU);
+        if longitude == std::f64::consts::TAU {
+            longitude = 0.0;
+        }
+        Ok(FramedApparentPosition {
+            frame,
+            position_km: cartesian.position_km(),
+            distance_km: cartesian.distance_km,
+            longitude_rad: longitude,
+            latitude_rad: z.atan2(x.hypot(y)),
+            light_time_seconds: cartesian.light_time_seconds,
+        })
+    }
+
+    /// The Cartesian part of the apparent solve. A reception ICRF offset is
+    /// relative to Earth and applied before light time, deflection and aberration.
+    pub(crate) fn apparent_cartesian_at_offset(
+        &mut self,
+        target: i32,
+        tt: JulianDate,
+        frame: ApparentFrame,
+        offset: Option<State>,
+    ) -> Result<ApparentCartesian, Error> {
         if target == EARTH {
             return Err(Error::UndefinedDirection);
         }
@@ -271,22 +306,15 @@ impl Ephemeris {
             observer.velocity_km_s,
             target != SUN,
         )?;
-        let [x, y, z] = if frame == ApparentFrame::Icrf {
+        let direction = if frame == ApparentFrame::Icrf {
             icrf
         } else {
             // The output frame is at reception TT, not emission TDB.
             self.of_date_rotations(tt).rotate(frame, icrf)
         };
-        let mut longitude = y.atan2(x).rem_euclid(std::f64::consts::TAU);
-        if longitude == std::f64::consts::TAU {
-            longitude = 0.0;
-        }
-        Ok(FramedApparentPosition {
-            frame,
-            position_km: [x * distance, y * distance, z * distance],
+        Ok(ApparentCartesian {
+            direction,
             distance_km: distance,
-            longitude_rad: longitude,
-            latitude_rad: z.atan2(x.hypot(y)),
             light_time_seconds: delay,
         })
     }
