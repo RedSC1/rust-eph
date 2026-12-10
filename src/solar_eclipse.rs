@@ -47,6 +47,13 @@ pub struct SolarEclipse {
     pub contacts: SolarEclipseContacts,
 }
 
+#[derive(Clone, Copy)]
+struct SearchWindow {
+    start: JulianDate,
+    end: JulianDate,
+    ut1: bool,
+}
+
 struct CorrectionSample {
     tt: JulianDate,
     frame: Matrix,
@@ -297,12 +304,24 @@ fn meeus_solar_seed(k: i32) -> Result<JulianDate, Error> {
 }
 
 impl Ephemeris {
-    fn solve_solar_seed(&mut self, seed: JulianDate) -> Result<Option<SolarEclipse>, Error> {
+    fn solve_solar_seed(
+        &mut self,
+        seed: JulianDate,
+        window: Option<SearchWindow>,
+    ) -> Result<Option<SolarEclipse>, Error> {
         let mut series = CorrectionSeries::new(self, seed)?;
         let maximum = greatest(seed, |t| axis_distance2(series.at(t)?))?;
         let at_peak = series.shadow(maximum)?;
         let penumbra = at_peak.cone(true)?;
         if penumbra < 0.0 {
+            return Ok(None);
+        }
+        // Check the refined maximum in the caller's time scale, not the
+        // approximate seed. Contacts may lie outside the search window.
+        let use_ut1 = window.is_some_and(|w| w.ut1);
+        let output = |eph: &Self, t| if use_ut1 { eph.tt_to_ut1(t) } else { Ok(t) };
+        let output_maximum = output(series.eph, maximum)?;
+        if window.is_some_and(|w| output_maximum <= w.start || output_maximum > w.end) {
             return Ok(None);
         }
         let axis = at_peak.central()?;
@@ -345,8 +364,13 @@ impl Ephemeris {
         };
         Ok(Some(SolarEclipse {
             kind,
-            maximum,
-            contacts: SolarEclipseContacts { p1, c1, c4, p4 },
+            maximum: output_maximum,
+            contacts: SolarEclipseContacts {
+                p1: output(series.eph, p1)?,
+                c1: c1.map(|t| output(series.eph, t)).transpose()?,
+                c4: c4.map(|t| output(series.eph, t)).transpose()?,
+                p4: output(series.eph, p4)?,
+            },
         }))
     }
 
@@ -379,21 +403,9 @@ impl Ephemeris {
             if seed.seconds_since(end_tt) > MEEUS_SEARCH_PADDING_DAYS * DAY {
                 break;
             }
-            let Some(mut e) = self.solve_solar_seed(seed)? else {
-                continue;
-            };
-            let output = |t| if ut1 { self.tt_to_ut1(t) } else { Ok(t) };
-            e.maximum = output(e.maximum)?;
-            if e.maximum <= start || e.maximum > end {
-                continue;
+            if let Some(e) = self.solve_solar_seed(seed, Some(SearchWindow { start, end, ut1 }))? {
+                return Ok(Some(e));
             }
-            e.contacts = SolarEclipseContacts {
-                p1: output(e.contacts.p1)?,
-                c1: e.contacts.c1.map(output).transpose()?,
-                c4: e.contacts.c4.map(output).transpose()?,
-                p4: output(e.contacts.p4)?,
-            };
-            return Ok(Some(e));
         }
         self.solar_eclipse_geometric(coverage_end)?;
         Ok(None)

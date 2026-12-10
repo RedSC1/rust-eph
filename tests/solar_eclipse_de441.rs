@@ -59,6 +59,27 @@ fn short_hybrid_is_not_missed_on_opm2() {
 }
 
 #[test]
+#[ignore = "requires the J2000 DE441 OPM2 shard"]
+fn solar_search_preserves_peak_window_in_tt_and_ut1() {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("DE441_OPM2_SHARD").expect("set DE441_OPM2_SHARD"),
+    );
+    let paths = ["sun", "emb", "moon"].map(|name| root.join(format!("{name}.opm2")));
+    let mut eph = Ephemeris::load_opm2_parts(paths, JplRelease::De441).unwrap();
+    for ut1 in [false, true] {
+        let start = jd(2_456_599.5);
+        let end = jd(2_456_601.5);
+        let e = search(&mut eph, start, end, ut1).unwrap().unwrap();
+        let before = e.maximum.add_seconds(-0.001).unwrap();
+        assert_eq!(search(&mut eph, start, before, ut1).unwrap(), None);
+        assert_eq!(search(&mut eph, e.maximum, end, ut1).unwrap(), None);
+        // The same contacts are returned even when both fall outside the window.
+        assert!(e.contacts.p1 < before && e.maximum < e.contacts.p4);
+        assert_eq!(search(&mut eph, before, e.maximum, ut1).unwrap(), Some(e));
+    }
+}
+
+#[test]
 #[ignore = "requires DE441 and the separately built C++ eclipse oracle"]
 fn remote_global_solar_eclipses_match_taiyin() {
     // The non-interpolated oracle brackets within ±1 s of the C++ public
