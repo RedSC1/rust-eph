@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <string>
 
 namespace taiyin {
 namespace runtime {
@@ -41,7 +42,7 @@ static Status solve_given_seed(const NativeCalcContext* ctx,
     const bool central = d >= 0.0;
     SolarConeEarthTangency core;
     if (!maximize_solar_circular_cone_earth_discriminant(
-            -e.x, e.y, e.zeta, moon_radius_km(ctx->eclipse_moon_radius_model_id)
+            -e.x, e.y, e.zeta, eclipse_moon_radius_km(ctx->eclipse_moon_radius_model_id)
                 / TAIYIN_WGS84_A_KM, e.l2,
             TAIYIN_PI / 2.0 + e.d_deg * TAIYIN_PI / 180.0, kEarthAxisRatio, &core)) {
         return TAIYIN_EPHEMERIS_ERROR_EVAL_FAILED;
@@ -101,6 +102,16 @@ int main(int argc, char** argv) {
     using namespace taiyin;
     using namespace taiyin::runtime;
     if (argc != 2) return 1;
+    if (std::string(argv[1]) == "--meeus") {
+        int k;
+        std::cout << std::setprecision(17);
+        while (std::cin >> k) {
+            const auto seed = solar_meeus_new_moon_jd(k);
+            std::cout << solar_meeus_filter_passes(k) << ' ' << seed.day_number
+                      << ' ' << seed.day_fraction << '\n';
+        }
+        return std::cin.eof() ? 0 : 5;
+    }
     const char* paths[] = {argv[1]};
     EphemerisRuntimeConfig cfg;
     cfg.source_paths = paths;
@@ -117,7 +128,6 @@ int main(int argc, char** argv) {
     ctx.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
     ctx.model_context.precession_model_id = dispatch::PRECESSION_VONDRAK2011;
     ctx.model_context.nutation_model_id = dispatch::NUTATION_IAU2000B;
-    ctx.eclipse_moon_radius_model_id = dispatch::ECLIPSE_MOON_ALMANAC;
     std::cout << std::setprecision(17);
     int64_t day;
     double fraction;

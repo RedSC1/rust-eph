@@ -134,13 +134,17 @@ fn explicit_parts_do_not_retry_a_failed_selected_record() {
     assert_eq!(eph.state(4, 0, 5.0).unwrap().position_km[0], 100.0);
     assert_eq!(eph.state(4, 0, 15.0).unwrap().position_km[0], 200.0);
     assert_eq!(eph.state(4, 0, 25.0).unwrap().position_km[0], 210.0);
+    assert_eq!(eph.state(4, 0, 5.0).unwrap().position_km[0], 100.0);
+    // Handle an unreadable selected record on a cache miss. Replacing or
+    // truncating a live kernel is otherwise outside the loader's contract.
+    let mut uncached = Ephemeris::load_spk_parts([&older, &newer], JplRelease::De441).unwrap();
     OpenOptions::new()
         .write(true)
         .open(&newer)
         .unwrap()
         .set_len(3072)
         .unwrap();
-    assert!(matches!(eph.state(4, 0, 15.0), Err(Error::Io(_))));
+    assert!(matches!(uncached.state(4, 0, 15.0), Err(Error::Io(_))));
     assert!(matches!(
         Ephemeris::load_spk(newer, JplRelease::De441),
         Err(Error::InvalidSpk(_))

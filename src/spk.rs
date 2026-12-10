@@ -8,6 +8,7 @@ use crate::{Epoch, Error, State};
 const DAF_RECORD_BYTES: usize = 1024;
 const SUMMARY_BYTES: usize = 40; // ND=2, NI=6 (two i32s per DAF word)
 const MAX_TYPE2_RECORD_WORDS: u64 = 4096;
+const TYPE2_CACHE_RECORDS: usize = 16;
 
 #[derive(Clone, Copy)]
 enum Endian {
@@ -49,10 +50,49 @@ pub(crate) struct Kernel {
     file: File,
     endian: Endian,
     targets: BTreeMap<i32, Vec<Segment>>,
-    scratch: Vec<u8>,
+    records: RecordCache,
 }
 
-fn read_at(file: &mut File, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
+#[derive(Default)]
+struct CachedRecord {
+    offset: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+// One small cache per open file. Key by the exact byte range after selecting
+// the SPK segment and record normally; only the file read is skipped on a hit.
+#[derive(Default)]
+struct RecordCache {
+    entries: [CachedRecord; TYPE2_CACHE_RECORDS],
+    next: usize,
+}
+
+impl RecordCache {
+    fn read(
+        &mut self,
+        file: &mut (impl Read + Seek),
+        offset: u64,
+        size: usize,
+    ) -> Result<&[u8], Error> {
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|entry| entry.offset == Some(offset) && entry.bytes.len() == size)
+        {
+            return Ok(&self.entries[i].bytes);
+        }
+
+        let entry = &mut self.entries[self.next];
+        entry.offset = None; // Do not serve a partially overwritten record after an I/O error.
+        entry.bytes.resize(size, 0);
+        read_at(file, offset, &mut entry.bytes)?;
+        entry.offset = Some(offset);
+        self.next = (self.next + 1) % TYPE2_CACHE_RECORDS;
+        Ok(&entry.bytes)
+    }
+}
+
+fn read_at(file: &mut (impl Read + Seek), offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buffer)?;
     Ok(())
@@ -182,7 +222,7 @@ impl Kernel {
             file,
             endian,
             targets,
-            scratch: Vec::new(),
+            records: RecordCache::default(),
         })
     }
 
@@ -202,14 +242,11 @@ impl Kernel {
     pub fn evaluate(&mut self, s: Segment, et: Epoch) -> Result<State, Error> {
         let rec = record_index(s.init, s.interval, s.count, et);
         let bytes = (s.words * 8) as usize;
-        self.scratch.resize(bytes, 0);
-        read_at(
-            &mut self.file,
-            s.data_byte + rec * bytes as u64,
-            &mut self.scratch,
-        )?;
-        let mid = self.endian.f64(&self.scratch, 0);
-        let radius = self.endian.f64(&self.scratch, 8);
+        let record = self
+            .records
+            .read(&mut self.file, s.data_byte + rec * bytes as u64, bytes)?;
+        let mid = self.endian.f64(record, 0);
+        let radius = self.endian.f64(record, 8);
         let x = et.seconds_from(mid) / radius;
         if !radius.is_finite() || radius <= 0.0 || !x.is_finite() || x.abs() > 1.0 + 1e-12 {
             return Err(Error::InvalidSpk(
@@ -220,7 +257,7 @@ impl Kernel {
         let mut out = State::default();
         for axis in 0..3 {
             let offset = 16 + axis * n * 8;
-            let coeff = |i| self.endian.f64(&self.scratch, offset + i * 8);
+            let coeff = |i| self.endian.f64(record, offset + i * 8);
             let (position, derivative) = chebyshev(n, coeff, x);
             let velocity = derivative / radius;
             if !position.is_finite() || !velocity.is_finite() {
@@ -259,6 +296,89 @@ fn chebyshev(n: usize, coeff: impl Fn(usize) -> f64, x: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Cursor, Result as IoResult};
+
+    struct CountedReader {
+        data: Cursor<Vec<u8>>,
+        seeks: usize,
+    }
+
+    impl Read for CountedReader {
+        fn read(&mut self, output: &mut [u8]) -> IoResult<usize> {
+            self.data.read(output)
+        }
+    }
+
+    impl Seek for CountedReader {
+        fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
+            self.seeks += 1;
+            self.data.seek(pos)
+        }
+    }
+
+    #[test]
+    fn neighboring_records_stay_cached_when_epochs_cross_the_seam() {
+        let mut file = CountedReader {
+            data: Cursor::new((0..16).collect()),
+            seeks: 0,
+        };
+        let mut cache = RecordCache::default();
+        for _ in 0..32 {
+            assert_eq!(
+                cache.read(&mut file, 0, 8).unwrap(),
+                [0, 1, 2, 3, 4, 5, 6, 7]
+            );
+            assert_eq!(
+                cache.read(&mut file, 8, 8).unwrap(),
+                [8, 9, 10, 11, 12, 13, 14, 15]
+            );
+        }
+        assert_eq!(file.seeks, 2);
+    }
+
+    #[test]
+    fn record_cache_keys_on_exact_range_and_has_bounded_capacity() {
+        let mut file = CountedReader {
+            data: Cursor::new((0..64).collect()),
+            seeks: 0,
+        };
+        let mut cache = RecordCache::default();
+        assert_eq!(cache.read(&mut file, 0, 2).unwrap(), [0, 1]);
+        assert_eq!(cache.read(&mut file, 0, 3).unwrap(), [0, 1, 2]);
+        assert_eq!(cache.read(&mut file, 1, 2).unwrap(), [1, 2]);
+        assert_eq!(cache.read(&mut file, 0, 2).unwrap(), [0, 1]);
+        assert_eq!(file.seeks, 3);
+        for offset in 2..TYPE2_CACHE_RECORDS as u64 - 1 {
+            assert_eq!(cache.read(&mut file, offset, 1).unwrap(), [offset as u8]);
+        }
+        assert_eq!(file.seeks, TYPE2_CACHE_RECORDS);
+        cache.read(&mut file, 32, 3).unwrap();
+        // The oldest range was evicted, but another range at that offset remains.
+        assert_eq!(cache.read(&mut file, 0, 3).unwrap(), [0, 1, 2]);
+        assert_eq!(cache.read(&mut file, 0, 2).unwrap(), [0, 1]);
+        assert_eq!(file.seeks, TYPE2_CACHE_RECORDS + 2);
+    }
+
+    #[test]
+    fn record_cache_does_not_keep_partial_reads() {
+        let len = TYPE2_CACHE_RECORDS as u64 + 1;
+        let mut file = CountedReader {
+            data: Cursor::new((0..len as u8).collect()),
+            seeks: 0,
+        };
+        let mut cache = RecordCache::default();
+        for offset in 0..len - 1 {
+            cache.read(&mut file, offset, 2).unwrap();
+        }
+        for _ in 0..2 {
+            assert!(matches!(
+                cache.read(&mut file, len - 1, 2),
+                Err(Error::Io(_))
+            ));
+        }
+        assert_eq!(cache.read(&mut file, 0, 2).unwrap(), [0, 1]);
+        assert_eq!(file.seeks, TYPE2_CACHE_RECORDS + 3);
+    }
 
     #[test]
     fn clenshaw_derivative_and_constant() {

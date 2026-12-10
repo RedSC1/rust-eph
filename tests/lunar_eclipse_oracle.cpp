@@ -5,6 +5,7 @@
 #include "taiyin/runtime/runtime.h"
 #include "taiyin/geodetic_constants.h"
 #include "runtime/eclipse/eclipse_time.h"
+#include "runtime/eclipse/eclipse_radius_model.h"
 #include "runtime/eclipse/lunar_shadow_geometry.h"
 #include "runtime/eclipse/solar_shadow_geometry.h"
 
@@ -80,11 +81,9 @@ static double solar_residual(const NativeCalcContext& ctx, SplitJulianDate tt, s
         return point.line_discriminant;
     }
     SolarConeEarthTangency point;
-    dispatch::EclipseMoonRadiusModelEntry moon_model;
-    if (!dispatch::find_eclipse_moon_radius_model(ctx.eclipse_moon_radius_model_id, &moon_model))
-        throw std::runtime_error("C++ Moon radius unavailable");
     if (!maximize_solar_circular_cone_earth_discriminant(
-            -e.x, e.y, e.zeta, moon_model.radius_km / TAIYIN_WGS84_A_KM,
+            -e.x, e.y, e.zeta,
+            eclipse_moon_radius_km(ctx.eclipse_moon_radius_model_id) / TAIYIN_WGS84_A_KM,
             e.l1, pole_angle, ratio, &point) || !point.valid)
         throw std::runtime_error("C++ solar cone failed");
     return point.normalized_discriminant;
@@ -133,18 +132,21 @@ static void print_row(
 }
 
 static void print_solar_row(const NativeCalcContext& ctx, std::uint32_t kind,
-    const SplitJulianDate& start, const SplitJulianDate* contacts, bool ut1) {
+    const SplitJulianDate& start, const SplitJulianDate* contacts, bool ut1, bool direct) {
     std::cout << kind;
     for (size_t j = 0; j < TAIYIN_SOLAR_ECLIPSE_CONTACT_COUNT; ++j)
         std::cout << ' ' << offset_seconds(contacts[j], start);
-    for (size_t j = 0; j < TAIYIN_SOLAR_ECLIPSE_CONTACT_COUNT; ++j)
-        std::cout << ' ' << exact_offset(ctx, contacts[j], start, j, true, ut1);
+    if (direct) {
+        for (size_t j = 0; j < TAIYIN_SOLAR_ECLIPSE_CONTACT_COUNT; ++j)
+            std::cout << ' ' << exact_offset(ctx, contacts[j], start, j, true, ut1);
+    }
     std::cout << '\n';
 }
 
 int main(int argc, char** argv) {
     if (argc != 2 && argc != 3) return 1;
-    const bool solar = argc == 3 && std::string(argv[2]) == "--solar";
+    const bool solar_direct = argc == 3 && std::string(argv[2]) == "--solar";
+    const bool solar = solar_direct || (argc == 3 && std::string(argv[2]) == "--solar-public");
     const bool lunar_direct = argc == 3 && std::string(argv[2]) == "--lunar-direct";
     if (argc == 3 && !solar && !lunar_direct) return 1;
     EphemerisRuntimeConfig config;
@@ -167,7 +169,6 @@ int main(int argc, char** argv) {
             dispatch::EPHEMERIS_FAMILY_DE441, tide_id)) return 3;
     ctx.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
     ctx.eclipse_shadow_model_id = dispatch::ECLIPSE_SHADOW_NASA_DANJON;
-    ctx.eclipse_moon_radius_model_id = dispatch::ECLIPSE_MOON_ALMANAC;
     ctx.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
     ctx.model_context.precession_model_id = dispatch::PRECESSION_VONDRAK2011;
     ctx.model_context.nutation_model_id = dispatch::NUTATION_IAU2000B;
@@ -191,14 +192,14 @@ int main(int argc, char** argv) {
             std::cout << status << ' ' << count << '\n';
             if (status != TAIYIN_STATUS_OK) continue;
             for (size_t i = 0; i < count; ++i)
-                print_solar_row(ctx, solar_tt[i].kind, start, solar_tt[i].contact_jd_tt, false);
+                print_solar_row(ctx, solar_tt[i].kind, start, solar_tt[i].contact_jd_tt, false, solar_direct);
         } else if (solar && scale == 'U') {
             const auto status = search_solar_eclipses_ut(&ctx, start, end, 0, flags,
                 solar_ut, cap, &count, &diagnostic);
             std::cout << status << ' ' << count << '\n';
             if (status != TAIYIN_STATUS_OK) continue;
             for (size_t i = 0; i < count; ++i)
-                print_solar_row(ctx, solar_ut[i].kind, start, solar_ut[i].contact_jd_ut, true);
+                print_solar_row(ctx, solar_ut[i].kind, start, solar_ut[i].contact_jd_ut, true, solar_direct);
         } else if (scale == 'T') {
             const auto status = search_lunar_eclipses_tt(&ctx, start, end, 0, flags,
                 tt_results, cap, &count, &diagnostic);

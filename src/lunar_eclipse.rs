@@ -4,13 +4,12 @@
 
 use crate::event_root::{refine_root, require_interval, sample, Sample};
 use crate::frames::dot;
-use crate::{Ephemeris, Error, JulianDate, LunarPhase};
+use crate::{Ephemeris, Error, JulianDate, LunarPhase, MOON_MEAN_RADIUS_KM as MOON_RADIUS_KM};
 
 const SUN: i32 = 10;
 const MOON: i32 = 301;
 const EARTH_RADIUS_KM: f64 = 6378.137;
 const SUN_RADIUS_KM: f64 = 695_700.0;
-const MOON_RADIUS_KM: f64 = 0.2725076 * 6378.1366;
 const SHADOW_ENLARGEMENT: f64 = 1.01;
 const CONTACT_HALF_WINDOW_S: f64 = 6.0 * 3600.0;
 const CONTACT_STEP_S: f64 = 30.0 * 60.0;

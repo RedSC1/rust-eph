@@ -35,11 +35,50 @@ fn global_solar_eclipses_match_taiyin() {
         (2_460_408.5, 2_460_410.5, true, Some(Total)),   // 2024-04-08
         (2_460_230.5, 2_460_232.5, true, Some(Annular)), // 2023-10-14
         (2_460_053.5, 2_460_056.5, false, Some(Hybrid)), // 2023-04-20
+        (2_456_599.5, 2_456_601.5, false, Some(Hybrid)), // 2013-11-03
         (2_460_427.5, 2_460_442.5, false, None),         // ordinary May 2024 new moon
         (1_400_000.5, 1_401_095.5, true, None),          // ancient UT1
     ];
+    compare_solar_windows(&windows, true);
+}
+
+#[test]
+#[ignore = "requires the J2000 DE441 OPM2 shard"]
+fn short_hybrid_is_not_missed_on_opm2() {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("DE441_OPM2_SHARD").expect("set DE441_OPM2_SHARD"),
+    );
+    let paths = ["sun", "emb", "moon"].map(|name| root.join(format!("{name}.opm2")));
+    let mut eph = Ephemeris::load_opm2_parts(paths, JplRelease::De441).unwrap();
+    let e = eph
+        .search_solar_eclipse_tt(jd(2_456_599.5), jd(2_456_601.5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.kind, SolarEclipseKind::Hybrid);
+    assert!(e.contacts.c1.unwrap() < e.maximum && e.maximum < e.contacts.c4.unwrap());
+}
+
+#[test]
+#[ignore = "requires DE441 and the separately built C++ eclipse oracle"]
+fn remote_global_solar_eclipses_match_taiyin() {
+    // The non-interpolated oracle brackets within ±1 s of the C++ public
+    // result, so compare just the public interpolated paths at these epochs.
+    compare_solar_windows(
+        &[
+            (-3_090_000.5, -3_089_270.5, false, None), // remote past TT
+            (7_990_000.5, 7_990_730.5, false, None),   // remote future TT
+        ],
+        false,
+    );
+}
+
+fn compare_solar_windows(
+    windows: &[(f64, f64, bool, Option<SolarEclipseKind>)],
+    direct_check: bool,
+) {
+    use SolarEclipseKind::*;
     let mut inputs = String::new();
-    for (a, b, ut1, _) in windows {
+    for &(a, b, ut1, _) in windows {
         let (day0, frac0) = jd(a).parts();
         let (day1, frac1) = jd(b).parts();
         let scale = if ut1 { 'U' } else { 'T' };
@@ -48,7 +87,11 @@ fn global_solar_eclipses_match_taiyin() {
     let mut oracle =
         Command::new(std::env::var_os("LUNA_ECLIPSE_ORACLE").expect("set LUNA_ECLIPSE_ORACLE"))
             .arg(bsp())
-            .arg("--solar")
+            .arg(if direct_check {
+                "--solar"
+            } else {
+                "--solar-public"
+            })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -68,7 +111,7 @@ fn global_solar_eclipses_match_taiyin() {
     let (mut counts, mut public, mut direct, mut oracle_delta) =
         ([0; 4], [0_f64; 5], [0_f64; 5], [0_f64; 5]);
     let mut worst_direct = [None; 5];
-    for (a, b, ut1, expected) in windows {
+    for &(a, b, ut1, expected) in windows {
         let (start, end) = (jd(a), jd(b));
         let mut header = rows.next().unwrap().split_whitespace();
         assert_eq!(header.next(), Some("0"), "C++ failed in {a}–{b}");
@@ -95,7 +138,7 @@ fn global_solar_eclipses_match_taiyin() {
                 .split_whitespace()
                 .map(|x| x.parse::<f64>().unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(values.len(), 11);
+            assert_eq!(values.len(), if direct_check { 11 } else { 6 });
             let k = match e.kind {
                 Partial => 0,
                 Total => 1,
@@ -115,23 +158,31 @@ fn global_solar_eclipses_match_taiyin() {
                     assert!(previous.is_none_or(|prev| prev <= t), "{e:?}");
                     previous = Some(t);
                     let seconds = t.seconds_since(start);
-                    let (p, d) = (values[1 + i], values[6 + i]);
-                    assert!(p.is_finite() && d.is_finite(), "{e:?}");
-                    public[i] = public[i].max((seconds - p).abs());
-                    let dt = (seconds - d).abs();
-                    if dt > direct[i] {
-                        direct[i] = dt;
-                        worst_direct[i] = Some(e.maximum.parts());
+                    let p = values[1 + i];
+                    assert!(p.is_finite(), "{e:?}");
+                    let public_difference = (seconds - p).abs();
+                    public[i] = public[i].max(public_difference);
+                    let tolerance = if i == 2 { 0.00025 } else { 0.0015 };
+                    assert!(
+                        public_difference < tolerance,
+                        "public C++ contact {i}: {public_difference:e} s, {e:?}"
+                    );
+                    if direct_check {
+                        let d = values[6 + i];
+                        assert!(d.is_finite(), "{e:?}");
+                        let dt = (seconds - d).abs();
+                        if dt > direct[i] {
+                            direct[i] = dt;
+                            worst_direct[i] = Some(e.maximum.parts());
+                        }
+                        oracle_delta[i] = oracle_delta[i].max((p - d).abs());
+                        assert!(dt < 0.020, "direct C++ contact {i}: {dt} s, {e:?}");
                     }
-                    oracle_delta[i] = oracle_delta[i].max((p - d).abs());
-                    assert!((seconds - p).abs() < 0.10, "public C++ contact {i}: {e:?}");
-                    // The public searches have different seeds, and use the
-                    // original 20 ms contact bracket. The separate same-seed
-                    // test isolates the geometry against the interpolated C++
-                    // residual; this column is the non-interpolated reference.
-                    assert!(dt < 0.035, "direct C++ contact {i}: {dt} s, {e:?}");
                 } else {
-                    assert!(values[1 + i].is_nan() && values[6 + i].is_nan(), "{e:?}");
+                    assert!(values[1 + i].is_nan(), "{e:?}");
+                    if direct_check {
+                        assert!(values[6 + i].is_nan(), "{e:?}");
+                    }
                 }
             }
         }
@@ -141,8 +192,13 @@ fn global_solar_eclipses_match_taiyin() {
         );
     }
     assert!(rows.next().is_none());
-    assert!(counts.into_iter().all(|count| count > 0));
-    println!("Solar eclipses [partial total annular hybrid]: {counts:?}; maxima [P1 C1 greatest C4 P4] in seconds: public C++ {public:?}; direct C++ {direct:?}; public/direct C++ {oracle_delta:?}; direct worst JD {worst_direct:?}");
+    if direct_check {
+        assert!(counts.into_iter().all(|count| count > 0));
+        println!("Solar eclipses [partial total annular hybrid]: {counts:?}; maxima [P1 C1 greatest C4 P4] in seconds: public C++ {public:?}; direct C++ {direct:?}; public/direct C++ {oracle_delta:?}; direct worst JD {worst_direct:?}");
+    } else {
+        assert!(counts.into_iter().sum::<usize>() > 0);
+        println!("Remote solar eclipses [partial total annular hybrid]: {counts:?}; public differences in seconds [P1 C1 greatest C4 P4] {public:?}");
+    }
 }
 
 #[test]
@@ -165,6 +221,14 @@ fn global_solar_bounds_and_error_contract() {
     let bsp_start = jd(2_451_545.0).add_seconds(-479_654_827_200.0).unwrap();
     assert!(matches!(
         eph.search_solar_eclipse_tt(bsp_start, bsp_start.add_seconds(86_400.0).unwrap()),
+        Err(Error::OutOfCoverage(_))
+    ));
+    let bsp_end = jd(2_451_545.0).add_seconds(479_387_937_600.0).unwrap();
+    assert!(matches!(
+        eph.search_solar_eclipse_tt(
+            bsp_end.add_seconds(60.0).unwrap(),
+            bsp_end.add_seconds(120.0).unwrap()
+        ),
         Err(Error::OutOfCoverage(_))
     ));
 }

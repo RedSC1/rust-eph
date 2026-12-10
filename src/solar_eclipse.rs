@@ -2,17 +2,20 @@
 mod geometry;
 
 use std::collections::VecDeque;
+use std::f64::consts::PI;
 
 use crate::apparent::ApparentDeltas;
 use crate::event_root::require_interval;
 use crate::frames::{dot, equator_at, j2000_days, Matrix, Vector};
-use crate::{Ephemeris, Error, JulianDate, LunarPhase};
+use crate::{Ephemeris, Error, JulianDate};
 
 use geometry::{axis_distance2, Shadow};
 
 const DAY: f64 = 86_400.0;
+const CONTACT_BRACKET_DAYS: f64 = 0.001 / DAY;
 const CORRECTION_STEP_S: f64 = 3.0 * 3_600.0;
-const CANDIDATE_PADDING_S: f64 = 0.5 * DAY;
+const MEEUS_SEARCH_PADDING_DAYS: f64 = 5.0;
+const COVERAGE_PROBE_PADDING_S: f64 = 0.5 * DAY;
 const FAILURE: Error = Error::SolarEclipseDidNotConverge;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -207,7 +210,7 @@ fn contact(
     let mut last_replaced = 0;
     for _ in 0..40 {
         let span = hi.seconds_since(lo) / DAY;
-        if span <= 0.02 / DAY {
+        if span <= CONTACT_BRACKET_DAYS {
             break;
         }
         let mut fraction = 0.5;
@@ -241,41 +244,59 @@ fn contact(
     ))
 }
 
-fn lunar_index(t: JulianDate) -> f64 {
-    ((j2000_days(t) - 5.09765) / 29.530588853).round()
+fn meeus_index(t: JulianDate) -> i32 {
+    // Taiyin's solar_meeus_k_for_jd. JulianDate's range fits comfortably in i32.
+    (j2000_days(t) / 365.2425 * 12.3685).floor() as i32
 }
 
-fn node_filter(k: f64) -> bool {
-    // Same cheap C++ eclipse-season gate, applied to the already found
-    // conjunction. It does not supply the event's seed or any positions.
+fn degrees_normalized(x: f64) -> f64 {
+    let r = x % 360.0;
+    if r < 0.0 {
+        r + 360.0
+    } else {
+        r
+    }
+}
+
+fn meeus_filter(k: i32) -> bool {
+    let k = f64::from(k);
     let t = k / 1236.85;
     let t2 = t * t;
     let t3 = t2 * t;
     let t4 = t3 * t;
-    let f = (160.7108 + 390.67050274 * k - 0.0016341 * t2 - 0.00000227 * t3 + 0.000000011 * t4)
-        .rem_euclid(180.0);
-    f <= 23.0 || f >= 157.0
+    let f = degrees_normalized(
+        160.7108 + 390.67050274 * k - 0.0016341 * t2 - 0.00000227 * t3 + 0.000000011 * t4,
+    );
+    let f = if f > 180.0 { f - 180.0 } else { f };
+    f <= 23.0 || f >= 180.0 - 23.0
+}
+
+fn meeus_solar_seed(k: i32) -> Result<JulianDate, Error> {
+    // Same approximation as Taiyin's solar_meeus_new_moon_jd. It only
+    // chooses a starting epoch; the SPK/OPM2 solver determines the event.
+    let k = f64::from(k);
+    let t = k / 1236.85;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let t4 = t3 * t;
+    let m = degrees_normalized(2.5534 + 29.10535669 * k - 0.0000218 * t2 - 0.00000011 * t3);
+    let m_prime = degrees_normalized(
+        201.5643 + 385.81693528 * k + 0.1017438 * t2 + 0.00001239 * t3 + 0.000000058 * t4,
+    );
+    let e = 1.0 - 0.002516 * t - 0.0000074 * t2;
+    let mean = 0.09765 + 29.530588853 * k + 0.0001337 * t2 - 0.000000150 * t3 + 0.00000000073 * t4;
+    let correction = -0.4075 * (m_prime * PI / 180.0).sin() + 0.1721 * e * (m * PI / 180.0).sin();
+    // Normalize the mean before adding the correction, as in SplitJulianDate.
+    let whole = mean.floor();
+    let fraction = (mean - whole) + correction;
+    let day_shift = fraction.floor();
+    JulianDate::from_parts(
+        2_451_550 + whole as i64 + day_shift as i64,
+        fraction - day_shift,
+    )
 }
 
 impl Ephemeris {
-    fn canonical_solar_seed(&mut self, k: f64) -> Result<JulianDate, Error> {
-        // Find the conjunction with the same public phase solver, but on
-        // fixed bounds for this lunation. Starting again at the returned
-        // greatest phase must not move the interpolation grid by roundoff.
-        let t = k / 1236.85;
-        let t2 = t * t;
-        let middle = JulianDate::from_parts(2_451_550, 0.09765)?.add_seconds(
-            (29.530588853 * k + 0.0001337 * t2 - 0.000000150 * t2 * t + 0.00000000073 * t2 * t2)
-                * DAY,
-        )?;
-        self.search_lunar_phase_tt(
-            middle.add_seconds(-2.0 * DAY)?,
-            middle.add_seconds(2.0 * DAY)?,
-            LunarPhase::NewMoon,
-        )?
-        .ok_or(FAILURE)
-    }
-
     fn solve_solar_seed(&mut self, seed: JulianDate) -> Result<Option<SolarEclipse>, Error> {
         let mut series = CorrectionSeries::new(self, seed)?;
         let maximum = greatest(seed, |t| axis_distance2(series.at(t)?))?;
@@ -305,9 +326,8 @@ impl Ephemeris {
         } else if let (Some(c1), Some(c4)) = (c1, c4) {
             let mut has_total = false;
             let mut has_annular = false;
-            for tt in [maximum, c1.add_seconds(10.0)?, c4.add_seconds(-10.0)?] {
-                let pair = series.at(tt)?;
-                if Shadow::from_pair(pair)?.central_is_total(pair)? {
+            for (tt, at_contact) in [(maximum, false), (c1, true), (c4, true)] {
+                if series.shadow(tt)?.central_is_total(at_contact)? {
                     has_total = true;
                 } else {
                     has_annular = true;
@@ -339,17 +359,26 @@ impl Ephemeris {
         require_interval(start, end)?;
         let start_tt = if ut1 { self.ut1_to_tt(start)? } else { start };
         let end_tt = if ut1 { self.ut1_to_tt(end)? } else { end };
-        let mut phase_start = start_tt.add_seconds(-CANDIDATE_PADDING_S)?;
-        let phase_end = end_tt.add_seconds(CANDIDATE_PADDING_S)?;
-        while let Some(new_moon) =
-            self.search_lunar_phase_tt(phase_start, phase_end, LunarPhase::NewMoon)?
-        {
-            phase_start = new_moon;
-            let k = lunar_index(new_moon);
-            if !node_filter(k) {
+        // The cheap seasonal filter can reject every lunation without
+        // touching the ephemeris. Keep the bounded Rust API's coverage
+        // checks at the padded start, and at the end if nothing is found.
+        let coverage_start = start_tt.add_seconds(-COVERAGE_PROBE_PADDING_S)?;
+        let coverage_end = end_tt.add_seconds(COVERAGE_PROBE_PADDING_S)?;
+        self.solar_eclipse_geometric(coverage_start)?;
+
+        // Taiyin's bounded search: filter the lunation first and only then
+        // construct a Meeus seed. Neither step needs an ephemeris evaluation.
+        for k in (meeus_index(start_tt) - 1)..=(meeus_index(end_tt) + 1) {
+            if !meeus_filter(k) {
                 continue;
             }
-            let seed = self.canonical_solar_seed(k)?;
+            let seed = meeus_solar_seed(k)?;
+            if start_tt.seconds_since(seed) > MEEUS_SEARCH_PADDING_DAYS * DAY {
+                continue;
+            }
+            if seed.seconds_since(end_tt) > MEEUS_SEARCH_PADDING_DAYS * DAY {
+                break;
+            }
             let Some(mut e) = self.solve_solar_seed(seed)? else {
                 continue;
             };
@@ -366,14 +395,17 @@ impl Ephemeris {
             };
             return Ok(Some(e));
         }
+        self.solar_eclipse_geometric(coverage_end)?;
         Ok(None)
     }
 
     /// First global solar eclipse with greatest eclipse in `(start, end]` (TT).
     ///
-    /// Looks for new moons up to 12 hours outside this window. Contacts may
-    /// fall outside the window. Candidate refinement and correction sampling
-    /// may require additional coverage. Missing data is an error, not `None`.
+    /// Screens lunations with the Meeus filter before evaluating candidates.
+    /// Contacts may fall outside the window. The search checks the ephemeris
+    /// half a day before the start and (if no event is found) half a day
+    /// after the end. Missing data at either check or any required sample is
+    /// an error, not `None`.
     pub fn search_solar_eclipse_tt(
         &mut self,
         start: JulianDate,

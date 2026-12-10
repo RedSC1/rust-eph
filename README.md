@@ -34,6 +34,8 @@ cargo run --release --example state -- /path/to/de441.bsp 4 399 0
   substitution of a system barycenter for a physical center.
 - Supports IEEE DAF/SPK Type 2 in frame 1. File offsets are 64 bit; the loader
   reads segment metadata, then individual polynomial records as needed.
+  Each opened file reuses up to 16 recently loaded coefficient records.
+  Leave SPK files unchanged while they are open.
   `De441` is chosen by the caller, not inferred from a filename or verified by
   the generic SPK header. Do not mix different solutions as parts.
 
@@ -60,8 +62,9 @@ Neptune's barycenter relative to the SSB without the Earth/Moon files.
 `state` also accepts TDB seconds past J2000, with either source.
 
 This reader supports uncompressed OPM2 container version 1, including the raw
-Chebyshev, shared-shape and lunar coefficient-reference models. Files are
-decoded at load time; supply only the files and shards you need. DE441 is
+Chebyshev, shared-shape and lunar coefficient-reference models. Coefficients
+are unpacked and dequantized once at load time; supply only the files and
+shards you need. DE441 is
 currently the only time preset; a tagged DE442 product is rejected. Use the
 last supplied covering file to resolve overlapping data for the same pair.
 There is no directory discovery, SPK fallback or automatic physical-center
@@ -267,9 +270,9 @@ eclipses, use the returned `maximum` as the start of the next search.
 `search_lunar_eclipse_ut1` accepts UT1 limits and returns all times in UT1.
 
 This uses the existing full-moon search for candidates, Taiyin's default
-NASA Danjon shadow enlargement and a circular lunar limb with the
-Astronomical Almanac radius. It solves greatest eclipse and contacts from
-actual apparent Sun/Moon positions, not from fitted shadow elements.
+NASA Danjon shadow enlargement and a circular lunar limb with the same
+1737.4 km mean radius as the solar solver. It solves greatest eclipse and
+contacts from actual apparent Sun/Moon positions, not from fitted shadow elements.
 The full moon can be up to 12 hours outside the requested interval, and
 contacts can also be outside it. If a required sample is outside the loaded
 SPK's coverage, the search returns an error, not a different model or
@@ -284,12 +287,21 @@ are crossings of the shadow axis with Earth, not local totality contacts.
 There are no C contacts if the eclipse is noncentral. No observer, path,
 local eclipse, topographic limb correction or ephemeris fallback is supplied.
 
-The existing new-moon search finds the conjunction. The direct solver
-then follows Taiyin's circular-limb WGS84 geometry, 3-hour linear sampling
+The search uses Taiyin's Meeus lunation and eclipse-season filter, then
+seeds the direct solver at the approximate conjunction. The seed does not
+replace the loaded ephemeris. The direct solver follows Taiyin's
+circular-limb WGS84 geometry, 3-hour linear sampling
 of apparent-place corrections and the equatorial matrix, nine-step
-greatest-eclipse refinement, and the 20 ms contact bracket. Only the
+greatest-eclipse refinement, and the 1 ms contact bracket. Only the
 correction deltas and matrix are interpolated: Sun/Moon geometric positions
-are evaluated at the query epoch. Missing required samples are errors.
+are evaluated at the query epoch. The search checks coverage half a day
+before the start, and half a day after the end if no eclipse is found.
+Missing required samples are errors.
+
+Global solar eclipses use the 1737.4 km mean lunar radius, matching
+Taiyin's default solar model. The total/annular test uses the signed core
+radius at greatest eclipse and at the center-line tangencies, so it can
+detect a short annular phase at the beginning or end of a hybrid eclipse.
 
 ## Tropical houses
 
@@ -494,19 +506,19 @@ the ΔT policy, or apply observed EOP corrections.
 
 ## Verification
 
-The same-seed solar test feeds each Rust new moon to the original C++
-direct-solver helpers on the same DE441 BSP. Across 116 seeds (32 partial,
-23 total, 28 annular, 2 hybrid and 31 without an eclipse), the greatest
-eclipse differed by at most **51 µs**. One production contact differed by
-**10.53 ms**: the two solvers stopped in different 20 ms brackets. A stricter
-test-only solve of the same interpolated scalars put all four contact
-zeroes within **0.17 µs**. The production bracket was not changed.
+On the same DE441 BSP, the Rust and C++ public searches matched 85 eclipse
+results, including remote dates and all four eclipse kinds. Their largest
+sampled differences were **0.830 ms** for a contact and **28 µs** for
+greatest eclipse. The separate test feeding 115 identical Meeus seeds to
+both geometry solvers found a maximum contact difference of **0.831 ms**.
+The Meeus filter agreed on all 1,204 sampled lunations; with C++ floating-point
+contraction disabled, the seed times also matched exactly on the tested host.
 
 ```sh
 c++ -std=c++11 -O3 -DNDEBUG -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
     tests/solar_seed_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/luna-solar-seed
 DE441_BSP=/path/to/de441.bsp LUNA_SOLAR_SEED_ORACLE=/tmp/luna-solar-seed \
-    cargo test --release --lib global_solar_same_seed_matches_cpp -- --ignored --nocapture
+    cargo test --release --lib solar_eclipse::tests -- --include-ignored --nocapture
 ```
 
 The OPM2 evaluator was checked against Taiyin's C++ OPM2 route on the same
@@ -578,10 +590,16 @@ DE441_BSP=/absolute/path/to/de441.bsp LUNA_ECLIPSE_ORACLE=/tmp/luna-eclipse-orac
 
 The tests matched 78 results (28 penumbral, 18 partial, 32 total, including
 repeated events in different time-scale windows). Greatest eclipse differed
-by at most **0.04 ms** and the applicable contacts by **14.5 ms**. The contact
+by at most **0.04 ms** and the applicable contacts by **16.0 ms**. The contact
 comparison is against Taiyin's fitted shadow elements, not an estimate of
 observational accuracy. Tests also cover an ordinary full moon, exact
 window endpoints, and missing SPK coverage.
+
+Compared with the former Almanac lunar radius, none of these 78 results
+changed classification or greatest-eclipse time. The median absolute
+contact shift was around one second for each contact type. Near a grazing
+boundary the same radius change can move a contact farther: the largest
+shift in this sample was **29.85 s** for the 2027-07-18 penumbral eclipse.
 
 To reproduce the independent Taiyin evaluator comparison with a built Taiyin
 static astronomy library:

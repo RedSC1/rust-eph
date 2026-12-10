@@ -6,13 +6,12 @@ use std::sync::OnceLock;
 
 use crate::apparent::direction;
 use crate::frames::{cross, dot, Vector};
-use crate::Error;
+use crate::{Error, MOON_MEAN_RADIUS_KM as MOON_KM};
 
 const EARTH_A: f64 = 6_378.137;
 const EARTH_RATIO: f64 = 1.0 - 1.0 / 298.257_223_563;
 const INV_RATIO2: f64 = 1.0 / (EARTH_RATIO * EARTH_RATIO);
 const SUN_KM: f64 = 695_700.0;
-const MOON_KM: f64 = 0.272_507_6 * 6_378.136_6;
 const MOON_RATIO: f64 = MOON_KM / EARTH_A;
 const FAILURE: Error = Error::SolarEclipseDidNotConverge;
 
@@ -226,11 +225,9 @@ pub(super) struct Shadow {
     zeta: f64,
     l1: f64,
     pub(super) l2: f64,
+    tan_f2: f64,
     cos: f64,
     sin: f64,
-    axis: Vector,
-    x_hat: Vector,
-    y_hat: Vector,
 }
 
 impl Shadow {
@@ -253,11 +250,9 @@ impl Shadow {
             zeta: zeta / EARTH_A,
             l1: (MOON_KM + zeta * tan_f1) / EARTH_A,
             l2: (MOON_KM - zeta * tan_f2) / EARTH_A,
+            tan_f2,
             cos: w.cos(),
             sin: w.sin(),
-            axis,
-            x_hat,
-            y_hat,
         })
     }
 
@@ -281,30 +276,44 @@ impl Shadow {
         .maximum()
     }
 
-    pub(super) fn central_is_total(&self, [moon, sun]: [Vector; 2]) -> Result<bool, Error> {
-        let Some(t) = self.axis()?.nearest_parameter() else {
-            return Ok(self.l2 >= 0.0);
+    pub(super) fn central_is_total(&self, at_contact: bool) -> Result<bool, Error> {
+        let axis = self.axis()?;
+        // At C1/C4 use the limiting surface point, even if the reported
+        // contact (a bracket midpoint) is a fraction of a millisecond outside.
+        let t = if at_contact {
+            Some(-axis.b / axis.a)
+        } else {
+            axis.nearest_parameter()
         };
-        // The C++ hybrid classifier obtains geodetic coordinates for this
-        // point and maps them back to a true-equatorial observer at height 0.
-        // Here the same WGS84 surface point is already available; longitude
-        // and GAST cancel in that round trip. Keep the same atan2 disc radii.
-        let z = 2.0 - 2.0 * t;
-        let point = std::array::from_fn(|i| {
-            (self.x * self.x_hat[i] + self.y * self.y_hat[i] - z * self.axis[i]) * EARTH_A
-        });
-        let topocentric_moon = sub(moon, point);
-        let topocentric_sun = sub(sun, point);
-        Ok(
-            MOON_KM.atan2(dot(topocentric_moon, topocentric_moon).sqrt())
-                >= SUN_KM.atan2(dot(topocentric_sun, topocentric_sun).sqrt()),
-        )
+        let z = t.map_or(0.0, |p| 2.0 - 2.0 * p);
+        Ok(self.l2 + z * self.tan_f2 >= 0.0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tangent_keeps_the_core_sign_when_the_contact_is_rounded() {
+        let mut shadow = Shadow {
+            x: 0.9999,
+            y: 0.0,
+            zeta: 60.0,
+            l1: 0.55,
+            l2: -1e-6,
+            tan_f2: 0.0046,
+            cos: 1.0,
+            sin: 0.0,
+        };
+        // The near-side intersection is already total, but the limiting
+        // tangent point is still annular.
+        assert!(shadow.central_is_total(false).unwrap());
+        assert!(!shadow.central_is_total(true).unwrap());
+        shadow.x = 1.0001;
+        assert!(shadow.central().unwrap() < 0.0);
+        assert!(!shadow.central_is_total(true).unwrap());
+    }
 
     #[test]
     fn oblate_axis_and_grazing_shadow_are_distinct() {
@@ -314,11 +323,9 @@ mod tests {
             zeta: 60.0,
             l1: 0.55,
             l2: 0.003,
+            tan_f2: 0.0046,
             cos: 0.0,
             sin: 1.0,
-            axis: [1.0, 0.0, 0.0],
-            x_hat: [0.0, 1.0, 0.0],
-            y_hat: [0.0, 0.0, 1.0],
         };
         assert!(v.central().unwrap().abs() < 2e-15);
         v.y += 0.001;

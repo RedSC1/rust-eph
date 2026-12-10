@@ -112,7 +112,13 @@ impl<'a> Bits<'a> {
     }
 }
 
-fn coefficients(payload: &[u8], count: usize, segments: usize) -> Result<Vec<i64>, Error> {
+fn coefficients(
+    payload: &[u8],
+    steps: &[f64],
+    reference: Option<&[f64]>,
+    segments: usize,
+) -> Result<Vec<f64>, Error> {
+    let count = steps.len();
     if u16_at(payload, 0)? != 3
         || u16_at(payload, 2)? as usize != count
         || u32_at(payload, 4)? as usize != 3 * count
@@ -153,17 +159,23 @@ fn coefficients(payload: &[u8], count: usize, segments: usize) -> Result<Vec<i64
     output
         .try_reserve_exact(len)
         .map_err(|_| Error::InvalidOpm2("coefficient allocation failed"))?;
-    output.resize(len, 0);
+    output.resize(len, 0.0);
     let mut start = 0;
     for axis in 0..3 {
         let end = start + lengths[axis];
         let mut reader = Bits::new(&packed[start..end]);
         // Disk order is axis / coefficient / segment. Keep the same
-        // per-segment layout as the C++ evaluator after decoding.
-        for term in 0..count {
+        // per-segment layout as the C++ evaluator after decoding. Store the
+        // doubles directly instead of reconstructing the same coefficients
+        // at every epoch. The multiply and reference addition stay separate.
+        for (term, &step) in steps.iter().enumerate() {
             let width = widths[axis * count + term].into();
             for segment in 0..segments {
-                output[(segment * 3 + axis) * count + term] = reader.signed(width)?;
+                let delta = reader.signed(width)? as f64 * step;
+                output[(segment * 3 + axis) * count + term] = match reference {
+                    Some(base) => base[axis * count + term] + delta,
+                    None => delta,
+                };
             }
         }
         start = end;
@@ -179,7 +191,6 @@ enum Model {
     },
     Lunar {
         coefficients: [[f64; 4]; 3],
-        reference: Vec<f64>,
         origin: f64,
         unit_days: f64,
         period_years: f64,
@@ -187,9 +198,9 @@ enum Model {
 }
 
 impl Model {
-    fn parse(id: u32, payload: &[u8], count: usize) -> Result<Self, Error> {
+    fn parse(id: u32, payload: &[u8], count: usize) -> Result<(Self, Option<Vec<f64>>), Error> {
         match id {
-            1 if payload.is_empty() => Ok(Self::Raw),
+            1 if payload.is_empty() => Ok((Self::Raw, None)),
             1 => Err(BAD),
             2..=4 => {
                 let values = floats(payload)?;
@@ -198,10 +209,13 @@ impl Model {
                     if let Some(n) = values.len().checked_sub(rows * 2) {
                         if n >= 2 && n % 2 == 0 {
                             let frame = values[n..].chunks_exact(2).map(|c| [c[0], c[1]]).collect();
-                            return Ok(Self::Shared {
-                                shapes: [values[..n / 2].to_vec(), values[n / 2..n].to_vec()],
-                                frame,
-                            });
+                            return Ok((
+                                Self::Shared {
+                                    shapes: [values[..n / 2].to_vec(), values[n / 2..n].to_vec()],
+                                    frame,
+                                },
+                                None,
+                            ));
                         }
                     }
                 }
@@ -222,15 +236,17 @@ impl Model {
                     return Err(BAD);
                 }
                 let values = floats(&payload[32..])?;
-                Ok(Self::Lunar {
-                    coefficients: std::array::from_fn(|i| {
-                        std::array::from_fn(|j| values[4 * i + j])
-                    }),
-                    reference: values[12..].to_vec(),
-                    origin,
-                    unit_days,
-                    period_years,
-                })
+                Ok((
+                    Self::Lunar {
+                        coefficients: std::array::from_fn(|i| {
+                            std::array::from_fn(|j| values[4 * i + j])
+                        }),
+                        origin,
+                        unit_days,
+                        period_years,
+                    },
+                    Some(values[12..].to_vec()),
+                ))
             }
             _ => Err(Error::UnsupportedOpm2("model", id)),
         }
@@ -259,8 +275,8 @@ struct File {
     left_pad: f64,
     domain_days: f64,
     frame_mid: (f64, f64),
-    steps: Vec<f64>,
-    quantized: Vec<i64>,
+    terms_per_axis: usize,
+    coefficients: Vec<f64>,
     model: Model,
 }
 
@@ -336,8 +352,8 @@ impl File {
         if steps.iter().any(|&x| x <= 0.0) {
             return Err(BAD);
         }
-        let quantized = coefficients(get(b"RCOF")?, count, segments)?;
-        let model = Model::parse(u32_at(ephe, 16)?, get(b"MODL")?, count)?;
+        let (model, reference) = Model::parse(u32_at(ephe, 16)?, get(b"MODL")?, count)?;
+        let coefficients = coefficients(get(b"RCOF")?, &steps, reference.as_deref(), segments)?;
         // Match the contracted GRID arithmetic of the C++ reference.
         // A separately rounded multiplication shifts the Mercury grid
         // by tens of microseconds at remote dates.
@@ -369,8 +385,8 @@ impl File {
             left_pad,
             domain_days,
             frame_mid,
-            steps,
-            quantized,
+            terms_per_axis: count,
+            coefficients,
             model,
         })
     }
@@ -404,27 +420,12 @@ impl File {
         let tau =
             2.0 * (days_from(t, self.starts[segment]) + self.left_pad) / self.domain_days - 1.0;
         let scale = 2.0 / self.domain_days;
-        let n = self.steps.len();
-        let mut inline = [0.0; 128];
-        let mut overflow;
-        let scratch = if n <= inline.len() {
-            &mut inline[..n]
-        } else {
-            overflow = vec![0.0; n];
-            &mut overflow
-        };
+        let n = self.terms_per_axis;
         let mut p = [0.0; 3];
         let mut v = [0.0; 3];
         for axis in 0..3 {
             let start = (3 * segment + axis) * n;
-            for j in 0..n {
-                let delta = self.quantized[start + j] as f64 * self.steps[j];
-                scratch[j] = match &self.model {
-                    Model::Lunar { reference, .. } => reference[axis * n + j] + delta,
-                    _ => delta,
-                };
-            }
-            let (pos, rate) = cheb(scratch, tau);
+            let (pos, rate) = cheb(&self.coefficients[start..start + n], tau);
             (p[axis], v[axis]) = if let Model::Shared { shapes, .. } = &self.model {
                 if axis < 2 {
                     let (base, base_rate) = cheb(&shapes[axis], tau);

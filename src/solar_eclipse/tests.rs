@@ -18,7 +18,7 @@ fn narrow_contacts_do_not_get_swallowed_by_the_initial_bracket() {
         })
         .unwrap()
         .unwrap();
-        assert!((t.seconds_since(peak) - dir * half).abs() <= 0.01);
+        assert!((t.seconds_since(peak) - dir * half).abs() <= 0.5 * CONTACT_BRACKET_DAYS * DAY);
     }
     assert!(contact(peak, -f64::EPSILON, 1.0, |_| unreachable!())
         .unwrap()
@@ -39,15 +39,13 @@ fn global_solar_same_seed_matches_cpp() {
         (-3_090_000.5, -3_089_270.5),
         (7_990_000.5, 7_990_730.5),
     ] {
-        let mut at = jd(start);
-        while let Some(t) = eph
-            .search_lunar_phase_tt(at, jd(end), LunarPhase::NewMoon)
-            .unwrap()
-        {
-            at = t;
-            let k = lunar_index(t);
-            if node_filter(k) {
-                seeds.push(eph.canonical_solar_seed(k).unwrap());
+        let (start, end) = (jd(start), jd(end));
+        for k in (meeus_index(start) - 1)..=(meeus_index(end) + 1) {
+            if meeus_filter(k) {
+                let seed = meeus_solar_seed(k).unwrap();
+                if start <= seed && seed <= end {
+                    seeds.push(seed);
+                }
             }
         }
     }
@@ -117,7 +115,7 @@ fn global_solar_same_seed_matches_cpp() {
             if let Some(t) = time {
                 let diff = (t.seconds_since(seed) - r[1 + i]).abs();
                 max[i] = max[i].max(diff);
-                let tol = if i == 2 { 0.00025 } else { 0.020 };
+                let tol = if i == 2 { 0.00025 } else { 0.001 };
                 assert!(diff < tol, "{seed:?} contact {i}: {diff:e} s");
                 if i != 2 {
                     let j = if i < 2 { i } else { i - 1 };
@@ -161,4 +159,58 @@ fn global_solar_same_seed_matches_cpp() {
     assert!(counts.iter().all(|n| *n > 0));
     println!("{} same-seed cases {counts:?} [partial total annular hybrid none]; max seconds [P1 C1 greatest C4 P4] {max:?}; candidate solve, without I/O/seed search: C++ {:.1} µs, Rust {:.1} µs (mean)", seeds.len(), cpp_s * 1e6 / seeds.len() as f64, rust_s * 1e6 / seeds.len() as f64);
     println!("same tightly bracketed interpolated contacts, max seconds {refined_max:?}; worst production contact (seed, index, difference, Rust midpoint error, C++ midpoint error): {worst:?}");
+}
+
+#[test]
+#[ignore = "requires the separately built C++ same-seed oracle"]
+fn meeus_predicate_and_seed_match_cpp() {
+    let mut oracle = Command::new(
+        std::env::var_os("LUNA_SOLAR_SEED_ORACLE").expect("set LUNA_SOLAR_SEED_ORACLE"),
+    )
+    .arg("--meeus")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let lunations: Vec<_> = [
+        -187_600..=-187_400,
+        -35_700..=-35_500,
+        -200..=400,
+        187_400..=187_600,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut input = String::new();
+    for k in &lunations {
+        writeln!(input, "{k}").unwrap();
+    }
+    let mut stdin = oracle.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let result = oracle.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
+    assert!(result.status.success());
+    let output = std::str::from_utf8(&result.stdout).unwrap();
+    assert_eq!(output.lines().count(), lunations.len());
+    let mut maximum: f64 = 0.0;
+    for (k, row) in lunations.into_iter().zip(output.lines()) {
+        let mut fields = row.split_whitespace();
+        assert_eq!(
+            fields.next().unwrap(),
+            if meeus_filter(k) { "1" } else { "0" }
+        );
+        let day = fields.next().unwrap().parse().unwrap();
+        let fraction = fields.next().unwrap().parse().unwrap();
+        assert!(fields.next().is_none());
+        let expected = JulianDate::from_parts(day, fraction).unwrap();
+        let actual = meeus_solar_seed(k).unwrap();
+        let diff = actual.seconds_since(expected).abs();
+        maximum = maximum.max(diff);
+        // Compilers may fuse multiply/add in the C++ seed polynomial.
+        // At large |k|, one ULP in these multi-million-day offsets is
+        // tens of microseconds, even with the later split-JD normalization.
+        let tolerance = if k.abs() <= 400 { 1e-6 } else { 2e-4 };
+        assert!(diff < tolerance, "k={k}: {diff:e} s");
+    }
+    println!("Meeus seed maximum difference: {maximum:e} s");
 }

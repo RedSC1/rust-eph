@@ -201,6 +201,7 @@ struct Leg {
 }
 
 impl Ephemeris {
+    /// Opens one SPK. Leave the file unchanged while this instance uses it.
     pub fn load_spk(path: impl AsRef<Path>, release: JplRelease) -> Result<Self, Error> {
         Self::load_spk_parts([path], release)
     }
@@ -208,6 +209,8 @@ impl Ephemeris {
     /// Opens the parts of one declared solution, in caller-supplied order.
     /// At an overlap, the last supplied file wins, and within a file the last
     /// matching segment wins. An evaluation error is not retried elsewhere.
+    /// Metadata and recently used records are cached; do not change a file in
+    /// place while it is open.
     pub fn load_spk_parts<P: AsRef<Path>>(
         paths: impl IntoIterator<Item = P>,
         release: JplRelease,
