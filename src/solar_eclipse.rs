@@ -1,23 +1,19 @@
-//! Global contacts of the lunar shadow with an oblate Earth, using the
-//! loaded SPK at each epoch. No observer or geographic path is needed.
+//! Global circular-limb solar eclipses using the Taiyin direct solver.
+mod geometry;
 
-use std::f64::consts::TAU;
+use std::collections::VecDeque;
 
-use crate::apparent::direction;
-use crate::event_root::{refine_root, require_interval, sample, Sample};
-use crate::frames::{cross, dot};
-use crate::{ApparentFrame, Ephemeris, Error, JulianDate, LunarPhase};
+use crate::apparent::ApparentDeltas;
+use crate::event_root::require_interval;
+use crate::frames::{dot, equator_at, j2000_days, Matrix, Vector};
+use crate::{Ephemeris, Error, JulianDate, LunarPhase};
 
-const SUN: i32 = 10;
-const MOON: i32 = 301;
-const EARTH_A_KM: f64 = 6_378.137;
-const EARTH_AXIS_RATIO: f64 = 1.0 - 1.0 / 298.257_223_563;
-// Almanac radius is defined with the reference 6378.1366 km, not the
-// WGS84 radius used to normalize the intersection coordinates.
-const MOON_RADIUS: f64 = 0.272_507_6 * 6_378.1366 / EARTH_A_KM;
-const SUN_RADIUS: f64 = 695_700.0 / EARTH_A_KM;
-const QUARTER_DAY_S: f64 = 21_600.0;
-const CANDIDATE_PADDING_S: f64 = 2.0 * QUARTER_DAY_S;
+use geometry::{axis_distance2, Shadow};
+
+const DAY: f64 = 86_400.0;
+const CORRECTION_STEP_S: f64 = 3.0 * 3_600.0;
+const CANDIDATE_PADDING_S: f64 = 0.5 * DAY;
+const FAILURE: Error = Error::SolarEclipseDidNotConverge;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SolarEclipseKind {
@@ -48,206 +44,290 @@ pub struct SolarEclipse {
     pub contacts: SolarEclipseContacts,
 }
 
-type Vec3 = [f64; 3];
-
-#[derive(Clone, Copy)]
-enum Boundary {
-    Penumbra,
-    Axis,
-    Core,
+struct CorrectionSample {
+    tt: JulianDate,
+    frame: Matrix,
+    bodies: [ApparentDeltas; 2],
 }
 
-#[derive(Clone, Copy)]
-struct Shadow {
-    /// Unit vector from the Sun through the Moon.
-    axis: Vec3,
-    /// Axis point in the fundamental plane (through the geocenter).
-    closest: Vec3,
-    moon_axial: f64,
-    penumbra_slope: f64,
-    core_slope: f64,
-}
-
-fn scaled_to_unit_sphere([x, y, z]: Vec3) -> Vec3 {
-    [x, y, z / EARTH_AXIS_RATIO]
-}
-
-/// Minimize the Earth ellipsoid's quadratic form along a straight line.
-/// Return the signed clearance (positive outside), parameter of closest
-/// approach, and squared length of the scaled line direction.
-fn line_clearance(origin: Vec3, along: Vec3) -> (f64, f64, f64) {
-    let o = scaled_to_unit_sphere(origin);
-    let v = scaled_to_unit_sphere(along);
-    let a = dot(v, v);
-    let s = -dot(o, v) / a;
-    let p = std::array::from_fn(|i| o[i] + s * v[i]);
-    (dot(p, p) - 1.0, s, a)
-}
-
-impl Shadow {
-    fn from_vectors(moon_km: Vec3, sun_km: Vec3) -> Result<Self, Error> {
-        let moon = moon_km.map(|x| x / EARTH_A_KM);
-        let difference = std::array::from_fn(|i| (moon_km[i] - sun_km[i]) / EARTH_A_KM);
-        let (axis, separation) = direction(difference)?;
-        let moon_axial = -dot(moon, axis);
-        if !(moon_axial.is_finite() && moon_axial > 1.0) {
-            return Err(Error::SolarEclipseDidNotConverge);
-        }
+impl CorrectionSample {
+    fn at(eph: &mut Ephemeris, tt: JulianDate) -> Result<Self, Error> {
         Ok(Self {
-            axis,
-            closest: std::array::from_fn(|i| moon[i] + moon_axial * axis[i]),
-            moon_axial,
-            penumbra_slope: (SUN_RADIUS + MOON_RADIUS) / separation,
-            core_slope: -(SUN_RADIUS - MOON_RADIUS) / separation,
+            tt,
+            frame: equator_at(j2000_days(tt), eph.precession_model(), eph.nutation_model()).equator,
+            bodies: eph.solar_eclipse_deltas(tt)?,
         })
     }
+}
 
-    fn distance2(self) -> f64 {
-        dot(self.closest, self.closest)
+/// The position-only linear FastApparentCorrectionSeries from Taiyin:
+/// start with ±12 h at 3 h spacing, extend by a whole sample when needed;
+/// interpolate correction deltas and the output matrix, not body positions.
+struct CorrectionSeries<'a> {
+    eph: &'a mut Ephemeris,
+    samples: VecDeque<CorrectionSample>,
+}
+
+impl<'a> CorrectionSeries<'a> {
+    fn new(eph: &'a mut Ephemeris, seed: JulianDate) -> Result<Self, Error> {
+        let mut samples = VecDeque::with_capacity(9);
+        for i in -4..=4 {
+            samples.push_back(CorrectionSample::at(
+                eph,
+                seed.add_seconds(f64::from(i) * CORRECTION_STEP_S)?,
+            )?);
+        }
+        Ok(Self { eph, samples })
     }
 
-    fn radius(self, slope: f64, axial: f64) -> f64 {
-        MOON_RADIUS + (self.moon_axial + axial) * slope
+    fn at(&mut self, tt: JulianDate) -> Result<[Vector; 2], Error> {
+        let required_start = tt.add_seconds(-CORRECTION_STEP_S)?;
+        let required_end = tt.add_seconds(CORRECTION_STEP_S)?;
+        while required_start < self.samples[0].tt {
+            let t = self.samples[0].tt.add_seconds(-CORRECTION_STEP_S)?;
+            self.samples.push_front(CorrectionSample::at(self.eph, t)?);
+        }
+        while required_end > self.samples.back().expect("nine or more samples").tt {
+            let t = self
+                .samples
+                .back()
+                .expect("nine or more samples")
+                .tt
+                .add_seconds(CORRECTION_STEP_S)?;
+            self.samples.push_back(CorrectionSample::at(self.eph, t)?);
+        }
+        let upper = self.samples.partition_point(|sample| sample.tt < tt);
+        let (lo, hi) = (&self.samples[upper - 1], &self.samples[upper]);
+        // C++'s two-point Lagrange interpolation, evaluated at x=0 after
+        // translating both sample epochs to the query.
+        let (a, b) = (lo.tt.seconds_since(tt) / DAY, hi.tt.seconds_since(tt) / DAY);
+        let (w0, w1) = (-b / (a - b), -a / (b - a));
+        let mix = |x: f64, y: f64| x * w0 + y * w1;
+        let frame: Matrix =
+            std::array::from_fn(|i| std::array::from_fn(|j| mix(lo.frame[i][j], hi.frame[i][j])));
+        let mut pair = self.eph.solar_eclipse_geometric(tt)?;
+        for (body, p) in pair.iter_mut().enumerate() {
+            for correction in 0..3 {
+                for (axis, component) in p.iter_mut().enumerate() {
+                    *component += mix(
+                        lo.bodies[body][correction][axis],
+                        hi.bodies[body][correction][axis],
+                    );
+                }
+            }
+            *p = frame.map(|row| dot(row, *p));
+        }
+        Ok(pair)
     }
 
-    fn residual(self, boundary: Boundary) -> Result<f64, Error> {
-        let slope = match boundary {
-            Boundary::Axis => return Ok(line_clearance(self.closest, self.axis).0),
-            Boundary::Penumbra => self.penumbra_slope,
-            Boundary::Core => self.core_slope,
-        };
-        let pole = if self.axis[2].abs() < 0.9 {
-            [0.0, 0.0, 1.0]
+    fn shadow(&mut self, tt: JulianDate) -> Result<Shadow, Error> {
+        Shadow::from_pair(self.at(tt)?)
+    }
+
+    fn discriminant(&mut self, tt: JulianDate, central: bool) -> Result<f64, Error> {
+        let e = self.shadow(tt)?;
+        if central {
+            e.central()
         } else {
-            [0.0, 1.0, 0.0]
-        };
-        let (x, _) = direction(cross(pole, self.axis))?;
-        let y = cross(self.axis, x);
-        let radius = self.radius(slope, 0.0);
-        let clearance = |theta: f64| {
-            let (sin, cos) = theta.sin_cos();
-            let n: Vec3 = std::array::from_fn(|i| cos * x[i] + sin * y[i]);
-            let origin = std::array::from_fn(|i| self.closest[i] + radius * n[i]);
-            let along = std::array::from_fn(|i| self.axis[i] + slope * n[i]);
-            let (value, axial, _) = line_clearance(origin, along);
-            if axial > -self.moon_axial {
-                value
-            } else {
-                f64::INFINITY
-            }
-        };
-        // Locate the cone generator that comes closest to the ellipsoid,
-        // then refine azimuth within its neighboring sectors.
-        const SECTORS: u32 = 24;
-        let step = TAU / f64::from(SECTORS);
-        let mut best = f64::INFINITY;
-        let mut angle = 0.0;
-        for i in 0..SECTORS {
-            let t = f64::from(i) * step;
-            let value = clearance(t);
-            if value < best {
-                best = value;
-                angle = t;
-            }
+            e.cone(true)
         }
-        if !best.is_finite() {
-            return Err(Error::SolarEclipseDidNotConverge);
-        }
-        const GOLDEN: f64 = 0.618_033_988_749_894_9;
-        let (mut lo, mut hi) = (angle - step, angle + step);
-        let (mut l, mut r) = (hi - GOLDEN * (hi - lo), lo + GOLDEN * (hi - lo));
-        let (mut fl, mut fr) = (clearance(l), clearance(r));
-        for _ in 0..28 {
-            if fl < fr {
-                (hi, r, fr) = (r, l, fl);
-                l = hi - GOLDEN * (hi - lo);
-                fl = clearance(l);
-            } else {
-                (lo, l, fl) = (l, r, fr);
-                r = lo + GOLDEN * (hi - lo);
-                fr = clearance(r);
-            }
-        }
-        Ok(best.min(fl).min(fr))
-    }
-
-    fn sunward_core_radius(self) -> f64 {
-        let (clearance, s, a) = line_clearance(self.closest, self.axis);
-        // At tangency use the repeated root; the returned contact epoch
-        // itself can be just outside the ellipsoid by the root tolerance.
-        let entry = s - ((-clearance).max(0.0) / a).sqrt();
-        self.radius(self.core_slope, entry)
     }
 }
 
 fn greatest(
-    new_moon: JulianDate,
-    shadow_at: &mut dyn FnMut(JulianDate) -> Result<Shadow, Error>,
+    mut t: JulianDate,
+    mut distance2: impl FnMut(JulianDate) -> Result<f64, Error>,
 ) -> Result<JulianDate, Error> {
-    let (day, fraction) = new_moon.parts();
-    let anchor = JulianDate::from_parts(day, (fraction * 4.0).floor() / 4.0)?;
-    let start = anchor.add_seconds(-QUARTER_DAY_S)?;
-    let mut rate = |t: JulianDate| {
-        let mut at = |dt| Ok::<_, Error>(shadow_at(t.add_seconds(dt)?)?.distance2());
-        // Symmetric fourth-order derivative; normalization is irrelevant
-        // when finding its zero.
-        Ok(8.0 * (at(30.0)? - at(-30.0)?) - (at(60.0)? - at(-60.0)?))
-    };
-    let mut left = sample(start, &mut rate)?;
-    for i in 1..=3 {
-        let right = sample(start.add_seconds(f64::from(i) * QUARTER_DAY_S)?, &mut rate)?;
-        if left.f == 0.0 && right.f > 0.0 {
-            return Ok(left.t);
+    // refine_direct_greatest: the original nine parabolic steps in TT days.
+    const STEPS: [f64; 9] = [
+        0.5,
+        0.125,
+        0.03125,
+        1.0 / 1440.0,
+        0.5 / 1440.0,
+        0.25 / 1440.0,
+        0.125 / 1440.0,
+        0.0625 / 1440.0,
+        0.03125 / 1440.0,
+    ];
+    for step in STEPS {
+        let fm = distance2(t.add_seconds(-step * DAY)?)?;
+        let f0 = distance2(t)?;
+        let fp = distance2(t.add_seconds(step * DAY)?)?;
+        let curvature = fm - 2.0 * f0 + fp;
+        if curvature.is_finite() && curvature.abs() > 1.0e-12 {
+            let offset = (0.5 * (fm - fp) / curvature * step).clamp(-step, step);
+            if offset.is_finite() {
+                t = t.add_seconds(offset * DAY)?;
+            }
         }
-        if left.f < 0.0 && right.f >= 0.0 {
-            return refine_root(left, right, &mut rate);
-        }
-        left = right;
     }
-    Err(Error::SolarEclipseDidNotConverge)
+    Ok(t)
 }
 
 fn contact(
     peak: JulianDate,
-    inside: f64,
-    boundary: Boundary,
+    at_peak: f64,
     direction: f64,
-    shadow_at: &mut dyn FnMut(JulianDate) -> Result<Shadow, Error>,
-) -> Result<JulianDate, Error> {
-    if inside == 0.0 {
-        return Ok(peak);
+    mut evaluate: impl FnMut(JulianDate) -> Result<f64, Error>,
+) -> Result<Option<JulianDate>, Error> {
+    if !at_peak.is_finite() {
+        return Err(FAILURE);
     }
-    if inside > 0.0 {
-        return Err(Error::SolarEclipseDidNotConverge);
+    if at_peak < 0.0 {
+        return Ok(None);
     }
-    let mut evaluate = |tt| shadow_at(tt)?.residual(boundary);
-    let mut inner = Sample { t: peak, f: inside };
+    let (mut inner, mut fi) = (peak, at_peak);
+    let mut bracket = None;
     for hours in [0.5, 1.0, 2.0, 4.0, 8.0, 12.0] {
-        let outer = sample(peak.add_seconds(direction * hours * 3600.0)?, &mut evaluate)?;
-        if outer.f == 0.0 {
-            return Ok(outer.t);
+        let t = peak.add_seconds(direction * hours / 24.0 * DAY)?;
+        let f = evaluate(t)?;
+        if !f.is_finite() {
+            return Err(FAILURE);
         }
-        if outer.f > 0.0 {
-            let (a, b) = if direction > 0.0 {
-                (inner, outer)
-            } else {
-                (outer, inner)
-            };
-            return refine_root(a, b, &mut evaluate);
+        if f <= 0.0 {
+            bracket = Some((t, f));
+            break;
         }
-        inner = outer;
+        (inner, fi) = (t, f);
     }
-    Err(Error::SolarEclipseDidNotConverge)
+    let Some((outer, fo)) = bracket else {
+        return Ok(None);
+    };
+    let (mut lo, mut hi, mut flo, mut fhi) = if direction < 0.0 {
+        (outer, inner, fo, fi)
+    } else {
+        (inner, outer, fi, fo)
+    };
+    if flo * fhi > 0.0 {
+        return Err(FAILURE);
+    }
+    // Taiyin's mixed secant/bisection with Illinois damping. Use the
+    // midpoint of the final interval, not the first post-crossing epoch.
+    let mut last_replaced = 0;
+    for _ in 0..40 {
+        let span = hi.seconds_since(lo) / DAY;
+        if span <= 0.02 / DAY {
+            break;
+        }
+        let mut fraction = 0.5;
+        if fhi != flo {
+            let f = -flo / (fhi - flo);
+            if f.is_finite() && f > 0.05 && f < 0.95 {
+                fraction = f;
+            }
+        }
+        let candidate = lo.add_seconds(fraction * span * DAY)?;
+        let f = evaluate(candidate)?;
+        if !f.is_finite() {
+            return Err(FAILURE);
+        }
+        if flo * f <= 0.0 {
+            (hi, fhi) = (candidate, f);
+            if last_replaced == 1 {
+                flo *= 0.5;
+            }
+            last_replaced = 1;
+        } else {
+            (lo, flo) = (candidate, f);
+            if last_replaced == -1 {
+                fhi *= 0.5;
+            }
+            last_replaced = -1;
+        }
+    }
+    Ok(Some(
+        lo.add_seconds(0.5 * (hi.seconds_since(lo) / DAY) * DAY)?,
+    ))
+}
+
+fn lunar_index(t: JulianDate) -> f64 {
+    ((j2000_days(t) - 5.09765) / 29.530588853).round()
+}
+
+fn node_filter(k: f64) -> bool {
+    // Same cheap C++ eclipse-season gate, applied to the already found
+    // conjunction. It does not supply the event's seed or any positions.
+    let t = k / 1236.85;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let t4 = t3 * t;
+    let f = (160.7108 + 390.67050274 * k - 0.0016341 * t2 - 0.00000227 * t3 + 0.000000011 * t4)
+        .rem_euclid(180.0);
+    f <= 23.0 || f >= 157.0
 }
 
 impl Ephemeris {
-    fn solar_shadow_at(&mut self, tt: JulianDate) -> Result<Shadow, Error> {
-        // A true-of-date equator is needed for flattening. Longitude
-        // (and so GAST) cancels for a rotationally symmetric ellipsoid.
-        let frame = ApparentFrame::TrueEquatorOfDate;
-        let moon = self.apparent_tt_in_frame(MOON, tt, frame)?.position_km;
-        let sun = self.apparent_tt_in_frame(SUN, tt, frame)?.position_km;
-        Shadow::from_vectors(moon, sun)
+    fn canonical_solar_seed(&mut self, k: f64) -> Result<JulianDate, Error> {
+        // Find the conjunction with the same public phase solver, but on
+        // fixed bounds for this lunation. Starting again at the returned
+        // greatest phase must not move the interpolation grid by roundoff.
+        let t = k / 1236.85;
+        let t2 = t * t;
+        let middle = JulianDate::from_parts(2_451_550, 0.09765)?.add_seconds(
+            (29.530588853 * k + 0.0001337 * t2 - 0.000000150 * t2 * t + 0.00000000073 * t2 * t2)
+                * DAY,
+        )?;
+        self.search_lunar_phase_tt(
+            middle.add_seconds(-2.0 * DAY)?,
+            middle.add_seconds(2.0 * DAY)?,
+            LunarPhase::NewMoon,
+        )?
+        .ok_or(FAILURE)
+    }
+
+    fn solve_solar_seed(&mut self, seed: JulianDate) -> Result<Option<SolarEclipse>, Error> {
+        let mut series = CorrectionSeries::new(self, seed)?;
+        let maximum = greatest(seed, |t| axis_distance2(series.at(t)?))?;
+        let at_peak = series.shadow(maximum)?;
+        let penumbra = at_peak.cone(true)?;
+        if penumbra < 0.0 {
+            return Ok(None);
+        }
+        let axis = at_peak.central()?;
+        let reaches = at_peak.cone(false)? >= 0.0;
+        let p1 =
+            contact(maximum, penumbra, -1.0, |t| series.discriminant(t, false))?.ok_or(FAILURE)?;
+        let p4 =
+            contact(maximum, penumbra, 1.0, |t| series.discriminant(t, false))?.ok_or(FAILURE)?;
+        let (c1, c4) = if axis >= 0.0 {
+            let left =
+                contact(maximum, axis, -1.0, |t| series.discriminant(t, true))?.ok_or(FAILURE)?;
+            let right =
+                contact(maximum, axis, 1.0, |t| series.discriminant(t, true))?.ok_or(FAILURE)?;
+            (Some(left), Some(right))
+        } else {
+            (None, None)
+        };
+
+        let kind = if !reaches {
+            SolarEclipseKind::Partial
+        } else if let (Some(c1), Some(c4)) = (c1, c4) {
+            let mut has_total = false;
+            let mut has_annular = false;
+            for tt in [maximum, c1.add_seconds(10.0)?, c4.add_seconds(-10.0)?] {
+                let pair = series.at(tt)?;
+                if Shadow::from_pair(pair)?.central_is_total(pair)? {
+                    has_total = true;
+                } else {
+                    has_annular = true;
+                }
+            }
+            match (has_total, has_annular) {
+                (true, true) => SolarEclipseKind::Hybrid,
+                (true, false) => SolarEclipseKind::Total,
+                _ => SolarEclipseKind::Annular,
+            }
+        } else if at_peak.l2 >= 0.0 {
+            SolarEclipseKind::Total
+        } else {
+            SolarEclipseKind::Annular
+        };
+        Ok(Some(SolarEclipse {
+            kind,
+            maximum,
+            contacts: SolarEclipseContacts { p1, c1, c4, p4 },
+        }))
     }
 
     fn search_global_solar_eclipse(
@@ -265,61 +345,26 @@ impl Ephemeris {
             self.search_lunar_phase_tt(phase_start, phase_end, LunarPhase::NewMoon)?
         {
             phase_start = new_moon;
-            let mut shadow_at = |tt| self.solar_shadow_at(tt);
-            let peak = greatest(new_moon, &mut shadow_at)?;
-            let shadow = shadow_at(peak)?;
-            let penumbra = shadow.residual(Boundary::Penumbra)?;
-            if penumbra > 0.0 {
+            let k = lunar_index(new_moon);
+            if !node_filter(k) {
                 continue;
             }
-            let maximum = if ut1 { self.tt_to_ut1(peak)? } else { peak };
-            if maximum <= start || maximum > end {
+            let seed = self.canonical_solar_seed(k)?;
+            let Some(mut e) = self.solve_solar_seed(seed)? else {
                 continue;
-            }
-            let mut shadow_at = |tt| self.solar_shadow_at(tt);
-            let axis = shadow.residual(Boundary::Axis)?;
-            let (kind, c1, c4) = if axis <= 0.0 {
-                let left = contact(peak, axis, Boundary::Axis, -1.0, &mut shadow_at)?;
-                let right = contact(peak, axis, Boundary::Axis, 1.0, &mut shadow_at)?;
-                // Check the signed umbra radius on the sunward Earth surface
-                // at central ingress, greatest eclipse, and central egress.
-                let radii = [
-                    shadow_at(left)?.sunward_core_radius(),
-                    shadow.sunward_core_radius(),
-                    shadow_at(right)?.sunward_core_radius(),
-                ];
-                let kind = match (
-                    radii.iter().any(|&r| r >= 0.0),
-                    radii.iter().any(|&r| r < 0.0),
-                ) {
-                    (true, true) => SolarEclipseKind::Hybrid,
-                    (true, false) => SolarEclipseKind::Total,
-                    _ => SolarEclipseKind::Annular,
-                };
-                (kind, Some(left), Some(right))
-            } else {
-                let kind = if shadow.residual(Boundary::Core)? > 0.0 {
-                    SolarEclipseKind::Partial
-                } else if shadow.radius(shadow.core_slope, 0.0) >= 0.0 {
-                    SolarEclipseKind::Total
-                } else {
-                    SolarEclipseKind::Annular
-                };
-                (kind, None, None)
             };
-            let p1 = contact(peak, penumbra, Boundary::Penumbra, -1.0, &mut shadow_at)?;
-            let p4 = contact(peak, penumbra, Boundary::Penumbra, 1.0, &mut shadow_at)?;
             let output = |t| if ut1 { self.tt_to_ut1(t) } else { Ok(t) };
-            return Ok(Some(SolarEclipse {
-                kind,
-                maximum,
-                contacts: SolarEclipseContacts {
-                    p1: output(p1)?,
-                    c1: c1.map(output).transpose()?,
-                    c4: c4.map(output).transpose()?,
-                    p4: output(p4)?,
-                },
-            }));
+            e.maximum = output(e.maximum)?;
+            if e.maximum <= start || e.maximum > end {
+                continue;
+            }
+            e.contacts = SolarEclipseContacts {
+                p1: output(e.contacts.p1)?,
+                c1: e.contacts.c1.map(output).transpose()?,
+                c4: e.contacts.c4.map(output).transpose()?,
+                p4: output(e.contacts.p4)?,
+            };
+            return Ok(Some(e));
         }
         Ok(None)
     }
@@ -327,8 +372,8 @@ impl Ephemeris {
     /// First global solar eclipse with greatest eclipse in `(start, end]` (TT).
     ///
     /// Looks for new moons up to 12 hours outside this window. Contacts may
-    /// fall outside the window. All required epochs must be covered by the
-    /// loaded ephemeris; missing data is an error, not `None`.
+    /// fall outside the window. Candidate refinement and correction sampling
+    /// may require additional coverage. Missing data is an error, not `None`.
     pub fn search_solar_eclipse_tt(
         &mut self,
         start: JulianDate,
@@ -349,26 +394,4 @@ impl Ephemeris {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn oblate_limb_and_noncentral_cones() {
-        let mut shadow = Shadow {
-            axis: [1.0, 0.0, 0.0],
-            closest: [0.0, 0.0, EARTH_AXIS_RATIO],
-            moon_axial: 60.0,
-            penumbra_slope: 0.0047,
-            core_slope: -0.0045,
-        };
-        assert!(shadow.residual(Boundary::Axis).unwrap().abs() < 1e-14);
-        shadow.closest[2] += 0.001;
-        assert!(shadow.residual(Boundary::Axis).unwrap() > 0.0);
-        assert!(shadow.residual(Boundary::Core).unwrap() < 0.0);
-        shadow.closest[2] += 0.1;
-        assert!(shadow.residual(Boundary::Core).unwrap() > 0.0);
-        assert!(shadow.residual(Boundary::Penumbra).unwrap() < 0.0);
-        shadow.closest[2] += 0.5;
-        assert!(shadow.residual(Boundary::Penumbra).unwrap() > 0.0);
-    }
-}
+mod tests;

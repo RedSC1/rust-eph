@@ -1,4 +1,4 @@
-use crate::time::tdb_from_tt;
+use crate::time::{tdb_from_tt, Epoch};
 use crate::{ApparentFrame, Ephemeris, Error, JulianDate, State};
 
 const SSB: i32 = 0;
@@ -12,6 +12,13 @@ const LIGHT_TIME_TOLERANCE: f64 = 1e-13 * 86_400.0;
 const LONGITUDE_RATE_STEP_SECONDS: f64 = 30.0;
 
 type Vector = [f64; 3];
+
+/// ICRF deltas from geometric -> light time -> deflection -> aberration.
+/// Only the solar eclipse interpolation samples these; other callers still
+/// solve their corrections at the requested instant.
+pub(crate) type ApparentDeltas = [Vector; 3];
+
+const ECLIPSE_TARGETS: [i32; 2] = [301, SUN];
 
 /// Geocentric apparent position in ICRF axes, not the true equator of date.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +121,78 @@ fn short_arc([x0, y0]: [f64; 2], [x1, y1]: [f64; 2]) -> f64 {
 }
 
 impl Ephemeris {
+    fn astrometric_direction(
+        &mut self,
+        target: i32,
+        reception: Epoch,
+        observer: Vector,
+        geometric: Vector,
+    ) -> Result<(Vector, Vector, f64, f64), Error> {
+        let (_, initial_distance) = direction(geometric)?;
+        let mut delay = initial_distance * LIGHT_SECONDS_PER_KM;
+        for _ in 0..8 {
+            let emitted = self.state_at_epoch(target, SSB, reception.shifted(-delay))?;
+            let source = sub(emitted.position_km, observer);
+            let (p, distance) = direction(source)?;
+            let next_delay = distance * LIGHT_SECONDS_PER_KM;
+            if (next_delay - delay).abs() <= LIGHT_TIME_TOLERANCE {
+                return Ok((source, p, distance, next_delay));
+            }
+            delay = next_delay;
+        }
+        Err(Error::LightTimeDidNotConverge)
+    }
+
+    pub(crate) fn solar_eclipse_geometric(&mut self, tt: JulianDate) -> Result<[Vector; 2], Error> {
+        let reception = tdb_from_tt(tt);
+        let earth = self.state_at_epoch(EARTH, SSB, reception)?.position_km;
+        let moon = self
+            .state_at_epoch(ECLIPSE_TARGETS[0], SSB, reception)?
+            .position_km;
+        let sun = self.state_at_epoch(SUN, SSB, reception)?.position_km;
+        Ok([sub(moon, earth), sub(sun, earth)])
+    }
+
+    pub(crate) fn solar_eclipse_deltas(
+        &mut self,
+        tt: JulianDate,
+    ) -> Result<[ApparentDeltas; 2], Error> {
+        let reception = tdb_from_tt(tt);
+        let earth = self.state_at_epoch(EARTH, SSB, reception)?;
+        let moon = self
+            .state_at_epoch(ECLIPSE_TARGETS[0], SSB, reception)?
+            .position_km;
+        let sun = self.state_at_epoch(SUN, SSB, reception)?.position_km;
+        let from_sun = sub(earth.position_km, sun);
+        let (_, sun_distance) = direction(from_sun)?;
+        let mut out = [[[0.0; 3]; 3]; 2];
+        for (i, (target, body)) in ECLIPSE_TARGETS.into_iter().zip([moon, sun]).enumerate() {
+            let geometric = sub(body, earth.position_km);
+            let (source, p, distance, _) =
+                self.astrometric_direction(target, reception, earth.position_km, geometric)?;
+            let direction = if target == SUN {
+                p
+            } else {
+                solar_deflection(p, source, from_sun)?
+            };
+            let deflected = if target == SUN {
+                source
+            } else {
+                scale(direction, distance)
+            };
+            let aberrated = scale(
+                annual_aberration(direction, earth.velocity_km_s, sun_distance)?,
+                distance,
+            );
+            out[i] = [
+                sub(source, geometric),
+                sub(deflected, source),
+                sub(aberrated, deflected),
+            ];
+        }
+        Ok(out)
+    }
+
     /// Geocentric apparent place from a TT Julian date: iterative light time,
     /// solar deflection and relativistic annual aberration. Does not include
     /// frame-of-date rotation, Shapiro delay, topocentric parallax or refraction.
@@ -167,44 +246,37 @@ impl Ephemeris {
             self.state_at_epoch(SUN, SSB, reception)?.position_km
         };
         let observer_from_sun = sub(observer.position_km, sun_pos);
-        let (_, initial_distance) = direction(sub(target_pos, observer.position_km))?;
-        let mut delay = initial_distance * LIGHT_SECONDS_PER_KM;
-        for _ in 0..8 {
-            let emitted = self.state_at_epoch(target, SSB, reception.shifted(-delay))?;
-            let source = sub(emitted.position_km, observer.position_km);
-            let (p, distance) = direction(source)?;
-            let next_delay = distance * LIGHT_SECONDS_PER_KM;
-            if (next_delay - delay).abs() <= LIGHT_TIME_TOLERANCE {
-                let icrf = correct_apparent_direction(
-                    p,
-                    source,
-                    observer_from_sun,
-                    observer.velocity_km_s,
-                    target != SUN,
-                )?;
-                let [x, y, z] = if frame == ApparentFrame::Icrf {
-                    icrf
-                } else {
-                    // The frame belongs to the observer's reception TT,
-                    // not the target's light-time-shifted emission TDB.
-                    self.of_date_rotations(tt).rotate(frame, icrf)
-                };
-                let mut longitude = y.atan2(x).rem_euclid(std::f64::consts::TAU);
-                if longitude == std::f64::consts::TAU {
-                    longitude = 0.0;
-                }
-                return Ok(FramedApparentPosition {
-                    frame,
-                    position_km: [x * distance, y * distance, z * distance],
-                    distance_km: distance,
-                    longitude_rad: longitude,
-                    latitude_rad: z.atan2(x.hypot(y)),
-                    light_time_seconds: next_delay,
-                });
-            }
-            delay = next_delay;
+        let (source, p, distance, delay) = self.astrometric_direction(
+            target,
+            reception,
+            observer.position_km,
+            sub(target_pos, observer.position_km),
+        )?;
+        let icrf = correct_apparent_direction(
+            p,
+            source,
+            observer_from_sun,
+            observer.velocity_km_s,
+            target != SUN,
+        )?;
+        let [x, y, z] = if frame == ApparentFrame::Icrf {
+            icrf
+        } else {
+            // The output frame is at reception TT, not emission TDB.
+            self.of_date_rotations(tt).rotate(frame, icrf)
+        };
+        let mut longitude = y.atan2(x).rem_euclid(std::f64::consts::TAU);
+        if longitude == std::f64::consts::TAU {
+            longitude = 0.0;
         }
-        Err(Error::LightTimeDidNotConverge)
+        Ok(FramedApparentPosition {
+            frame,
+            position_km: [x * distance, y * distance, z * distance],
+            distance_km: distance,
+            longitude_rad: longitude,
+            latitude_rad: z.atan2(x.hypot(y)),
+            light_time_seconds: delay,
+        })
     }
 
     /// Same apparent place as `apparent_tt`, with the instant supplied in UT1.

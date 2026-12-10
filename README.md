@@ -275,6 +275,22 @@ contacts can also be outside it. If a required sample is outside the loaded
 SPK's coverage, the search returns an error, not a different model or
 `None`. There is no observer-dependent visibility or lunar topography here.
 
+## Global solar eclipses
+
+`search_solar_eclipse_tt` and `search_solar_eclipse_ut1` return the first
+partial, total, annular or hybrid eclipse with greatest eclipse in
+`(start, end]`. P1/P4 mark first and last contact of the penumbra with Earth; C1/C4
+are crossings of the shadow axis with Earth, not local totality contacts.
+There are no C contacts if the eclipse is noncentral. No observer, path,
+local eclipse, topographic limb correction or ephemeris fallback is supplied.
+
+The existing new-moon search finds the conjunction. The direct solver
+then follows Taiyin's circular-limb WGS84 geometry, 3-hour linear sampling
+of apparent-place corrections and the equatorial matrix, nine-step
+greatest-eclipse refinement, and the 20 ms contact bracket. Only the
+correction deltas and matrix are interpolated: Sun/Moon geometric positions
+are evaluated at the query epoch. Missing required samples are errors.
+
 ## Tropical houses
 
 ```rust
@@ -477,6 +493,21 @@ The orientation selection does not change ICRF positions, SPK selection,
 the ΔT policy, or apply observed EOP corrections.
 
 ## Verification
+
+The same-seed solar test feeds each Rust new moon to the original C++
+direct-solver helpers on the same DE441 BSP. Across 116 seeds (32 partial,
+23 total, 28 annular, 2 hybrid and 31 without an eclipse), the greatest
+eclipse differed by at most **51 µs**. One production contact differed by
+**10.53 ms**: the two solvers stopped in different 20 ms brackets. A stricter
+test-only solve of the same interpolated scalars put all four contact
+zeroes within **0.17 µs**. The production bracket was not changed.
+
+```sh
+c++ -std=c++11 -O3 -DNDEBUG -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
+    tests/solar_seed_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/luna-solar-seed
+DE441_BSP=/path/to/de441.bsp LUNA_SOLAR_SEED_ORACLE=/tmp/luna-solar-seed \
+    cargo test --release --lib global_solar_same_seed_matches_cpp -- --ignored --nocapture
+```
 
 The OPM2 evaluator was checked against Taiyin's C++ OPM2 route on the same
 51 DE441-derived shards and 59,400 geometric states. The maximum position

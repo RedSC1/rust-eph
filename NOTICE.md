@@ -89,6 +89,11 @@ revision `9505df2`. Luna uses its existing full-moon search and solves the
 contacts directly against the moving shadow. The optional C++ eclipse
 test adapter is a reference only, not a Rust runtime dependency.
 
+The global solar eclipse direct solver follows Taiyin's
+`solar_eclipse_besselian_solver.cpp`, `solar_shadow_geometry.cpp` and the
+position-only correction interpolation in `fast_apparent.cpp` under the
+same Apache-2.0 terms. Luna uses its existing new-moon search for conjunctions.
+
 The OPM2 loader follows Taiyin's `src/opm2.cpp` and `src/chebyshev.cpp` under
 the same Apache-2.0 terms, including the packed residual layout, analytic
 velocity, time-domain normalization and reference-frame reconstruction.

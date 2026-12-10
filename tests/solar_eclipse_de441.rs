@@ -125,7 +125,11 @@ fn global_solar_eclipses_match_taiyin() {
                     }
                     oracle_delta[i] = oracle_delta[i].max((p - d).abs());
                     assert!((seconds - p).abs() < 0.10, "public C++ contact {i}: {e:?}");
-                    assert!(dt < 0.001, "direct C++ contact {i}: {dt} s, {e:?}");
+                    // The public searches have different seeds, and use the
+                    // original 20 ms contact bracket. The separate same-seed
+                    // test isolates the geometry against the interpolated C++
+                    // residual; this column is the non-interpolated reference.
+                    assert!(dt < 0.035, "direct C++ contact {i}: {dt} s, {e:?}");
                 } else {
                     assert!(values[1 + i].is_nan() && values[6 + i].is_nan(), "{e:?}");
                 }
