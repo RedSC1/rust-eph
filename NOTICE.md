@@ -94,6 +94,11 @@ The global solar eclipse direct solver follows Taiyin's
 position-only correction interpolation in `fast_apparent.cpp` under the
 same Apache-2.0 terms. Luna uses its existing new-moon search for conjunctions.
 
+The local circular-limb solar eclipse solver follows Taiyin's
+`local_solar_eclipse.cpp` and `solar_besselian.cpp` at public revision
+`6c6a454` under the same Apache-2.0 terms. The test oracle links to Taiyin
+only for same-file verification.
+
 The OPM2 loader follows Taiyin's `src/opm2.cpp` and `src/chebyshev.cpp` under
 the same Apache-2.0 terms, including the packed residual layout, analytic
 velocity, time-domain normalization and reference-frame reconstruction.

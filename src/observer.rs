@@ -5,9 +5,9 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use crate::frames::{dot, multiply, rx, ry, rz, OfDateRotations};
 use crate::{ApparentFrame, Ephemeris, Error, FramedApparentPosition, JulianDate, State};
 
-const WGS84_A_M: f64 = 6_378_137.0;
-const WGS84_F: f64 = 1.0 / 298.257_223_563;
-const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
+pub(crate) const WGS84_A_M: f64 = 6_378_137.0;
+pub(crate) const WGS84_F: f64 = 1.0 / 298.257_223_563;
+pub(crate) const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
 const DAY_SECONDS: f64 = 86_400.0;
 const ERA_RATE_RAD_S: f64 = TAU * 1.002_737_811_911_354_6 / DAY_SECONDS;
 

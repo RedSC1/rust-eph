@@ -1,0 +1,462 @@
+//! Taiyin's local geometric eclipse solver (circular Sun and Moon limbs).
+mod besselian;
+
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use super::{CorrectionSample, CorrectionSeries, SolarEclipseKind, DAY, FAILURE};
+use crate::apparent::AU_KM;
+use crate::frames::{dot, Vector};
+use crate::observer::{WGS84_A_M, WGS84_E2, WGS84_F};
+use crate::rise_set::{MOON_MEAN_RADIUS_KM as MOON_KM, SUN_MEAN_RADIUS_KM as SUN_KM};
+use crate::{EarthRotationCorrections, Ephemeris, Error, GeodeticObserver, JulianDate};
+use besselian::{BesselianSite, Polynomial};
+
+const EARTH_KM: f64 = WGS84_A_M / 1000.0;
+
+/// Local geometric contacts, in the time scale used for the calculation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalSolarEclipseContacts {
+    /// First exterior tangency (start of the partial phase).
+    pub c1: JulianDate,
+    /// First interior tangency; absent for a partial eclipse.
+    pub c2: Option<JulianDate>,
+    /// Last interior tangency; absent for a partial eclipse.
+    pub c3: Option<JulianDate>,
+    /// Last exterior tangency (end of the partial phase).
+    pub c4: JulianDate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalSolarEclipse {
+    pub kind: SolarEclipseKind,
+    /// Time of greatest geometric eclipse at the site, in the input scale.
+    pub maximum: JulianDate,
+    pub contacts: LocalSolarEclipseContacts,
+    /// Fraction of the Sun's diameter covered (Moon/Sun radius ratio in the central phase).
+    pub magnitude: f64,
+    /// Fraction of the solar disc area that is covered at maximum.
+    pub obscuration: f64,
+    /// Unrefracted altitude of the solar center at maximum, in radians.
+    pub sun_altitude_rad: f64,
+    /// Time between the two interior contacts, if present.
+    pub central_duration_seconds: Option<f64>,
+}
+
+fn shift_days(tt: JulianDate, days: f64) -> Result<JulianDate, Error> {
+    let (day, fraction) = tt.parts();
+    let fractional_day = fraction + days;
+    let whole = fractional_day.floor();
+    JulianDate::from_parts(day + whole as i64, fractional_day - whole)
+}
+
+fn days_from(later: JulianDate, earlier: JulianDate) -> f64 {
+    let (d1, f1) = later.parts();
+    let (d0, f0) = earlier.parts();
+    (d1 - d0) as f64 + (f1 - f0)
+}
+
+fn degrees(x: f64) -> f64 {
+    x * 180.0 / PI
+}
+
+fn norm(v: Vector) -> f64 {
+    dot(v, v).sqrt()
+}
+
+fn sub(a: Vector, b: Vector) -> Vector {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+struct Site {
+    lon: f64,
+    lat: f64,
+    ecef_m: Vector,
+}
+
+impl Site {
+    fn new(observer: GeodeticObserver) -> Result<Self, Error> {
+        let GeodeticObserver {
+            longitude_rad: lon,
+            latitude_rad: lat,
+            height_m,
+            earth_rotation,
+        } = observer;
+        if !lon.is_finite()
+            || !(-FRAC_PI_2..=FRAC_PI_2).contains(&lat)
+            || !height_m.is_finite()
+            || height_m <= -WGS84_A_M * (1.0 - WGS84_F)
+            || earth_rotation != EarthRotationCorrections::default()
+        {
+            return Err(Error::InvalidObserver);
+        }
+        let (sin_lat, cos_lat) = (lat.sin(), lat.cos());
+        let n = WGS84_A_M / (1.0 - WGS84_E2 * sin_lat * sin_lat).sqrt();
+        let ecef_m = [
+            (n + height_m) * cos_lat * lon.cos(),
+            (n + height_m) * cos_lat * lon.sin(),
+            (n * (1.0 - WGS84_E2) + height_m) * sin_lat,
+        ];
+        if !ecef_m.iter().all(|v| v.is_finite()) {
+            return Err(Error::InvalidObserver);
+        }
+        Ok(Self { lon, lat, ecef_m })
+    }
+
+    fn besselian(&self) -> BesselianSite {
+        let [x, y, z] = self.ecef_m;
+        BesselianSite {
+            rho_cos_phi: x.hypot(y) / (EARTH_KM * 1000.0),
+            rho_sin_phi: z / (EARTH_KM * 1000.0),
+            longitude_deg: degrees(self.lon),
+        }
+    }
+
+    fn geometry(&self, [moon, sun]: [Vector; 2], gast: f64) -> Result<LocalGeometry, Error> {
+        // The Taiyin eclipse path applies parallax to the already apparent
+        // geocentric pair, not the general-purpose topocentric pipeline.
+        let [x, y, z] = self.ecef_m;
+        let (s, c) = (gast.sin(), gast.cos());
+        let obs = [
+            (x * c - y * s) / 1000.0,
+            (x * s + y * c) / 1000.0,
+            z / 1000.0,
+        ];
+        let sun = sub(sun, obs);
+        let moon = sub(moon, obs);
+        let sun_distance = norm(sun);
+        let moon_distance = norm(moon);
+        let separation = degrees(
+            (dot(sun, moon) / (sun_distance * moon_distance))
+                .clamp(-1.0, 1.0)
+                .acos(),
+        );
+        let sr = degrees(SUN_KM.atan2(sun_distance));
+        let mr = degrees(MOON_KM.atan2(moon_distance));
+        if !separation.is_finite() || !(sr > 0.0 && mr > 0.0) {
+            return Err(FAILURE);
+        }
+        Ok(LocalGeometry {
+            separation,
+            sr,
+            mr,
+            sun,
+            lst: gast + self.lon,
+        })
+    }
+}
+
+struct LocalGeometry {
+    separation: f64,
+    sr: f64,
+    mr: f64,
+    sun: Vector,
+    lst: f64,
+}
+
+impl LocalGeometry {
+    fn contact(&self, inner: bool) -> f64 {
+        self.separation
+            - if inner {
+                (self.sr - self.mr).abs()
+            } else {
+                self.sr + self.mr
+            }
+    }
+
+    fn overlap_magnitude(&self) -> f64 {
+        (self.mr + self.sr - self.separation) / (2.0 * self.sr)
+    }
+
+    fn magnitude(&self) -> f64 {
+        if self.contact(true) <= 0.0 {
+            self.mr / self.sr
+        } else {
+            (self.sr + self.mr - self.separation) / (2.0 * self.sr)
+        }
+    }
+
+    fn obscuration(&self) -> f64 {
+        let (d, sr, mr) = (self.separation, self.sr, self.mr);
+        if d >= sr + mr {
+            return 0.0;
+        }
+        if d <= (mr - sr).abs() {
+            return if mr >= sr { 1.0 } else { (mr * mr) / (sr * sr) };
+        }
+        let (d, sr, mr) = (d * PI / 180.0, sr * PI / 180.0, mr * PI / 180.0);
+        let a = sr
+            * sr
+            * ((d * d + sr * sr - mr * mr) / (2.0 * d * sr))
+                .clamp(-1.0, 1.0)
+                .acos();
+        let b = mr
+            * mr
+            * ((d * d + mr * mr - sr * sr) / (2.0 * d * mr))
+                .clamp(-1.0, 1.0)
+                .acos();
+        let lens = a + b
+            - 0.5
+                * ((-d + sr + mr) * (d + sr - mr) * (d - sr + mr) * (d + sr + mr))
+                    .max(0.0)
+                    .sqrt();
+        lens / (PI * sr * sr)
+    }
+
+    fn altitude(&self, latitude: f64) -> f64 {
+        let [x, y, z] = self.sun.map(|km| km / AU_KM);
+        let (sh, ch) = (self.lst.sin(), self.lst.cos());
+        let (sl, cl) = (latitude.sin(), latitude.cos());
+        let east = -sh * x + ch * y;
+        let north = -sl * ch * x - sl * sh * y + cl * z;
+        let up = cl * ch * x + cl * sh * y + sl * z;
+        up.atan2((east * east + north * north).sqrt())
+    }
+}
+
+fn exact_pair(eph: &mut Ephemeris, tt: JulianDate) -> Result<[Vector; 2], Error> {
+    let corrections = CorrectionSample::at(eph, tt)?;
+    let mut pair = eph.solar_eclipse_geometric(tt)?;
+    for (v, deltas) in pair.iter_mut().zip(corrections.bodies) {
+        for delta in deltas {
+            for (component, correction) in v.iter_mut().zip(delta) {
+                *component += correction;
+            }
+        }
+        *v = corrections.frame.map(|row| dot(row, *v));
+    }
+    Ok(pair)
+}
+
+fn gast_at(eph: &mut Ephemeris, tt: JulianDate) -> Result<f64, Error> {
+    let ut1 = eph.tt_to_ut1(tt)?;
+    Ok(eph.greenwich_apparent_sidereal_time(ut1, tt))
+}
+
+fn geometry(
+    series: &mut CorrectionSeries<'_>,
+    site: &Site,
+    tt: JulianDate,
+) -> Result<LocalGeometry, Error> {
+    let pair = series.at(tt)?;
+    site.geometry(pair, gast_at(series.eph, tt)?)
+}
+
+fn refine_maximum(
+    mut t: JulianDate,
+    mut magnitude: impl FnMut(JulianDate) -> Result<f64, Error>,
+) -> Result<JulianDate, Error> {
+    let mut step = 1.0 / 96.0;
+    for _ in 0..10 {
+        let fm = magnitude(shift_days(t, -step)?)?;
+        let f0 = magnitude(t)?;
+        let fp = magnitude(shift_days(t, step)?)?;
+        let curvature = fp + fm - 2.0 * f0;
+        if curvature < 0.0 && curvature.abs() >= 1e-15 {
+            let offset = step * (fm - fp) / (2.0 * curvature);
+            if offset.is_finite() {
+                t = shift_days(t, offset.clamp(-2.0 * step, 2.0 * step))?;
+            }
+        }
+        step *= 0.5;
+    }
+    Ok(t)
+}
+
+fn correct_contact(
+    mut t: JulianDate,
+    eval: &mut impl FnMut(JulianDate) -> Result<f64, Error>,
+) -> Result<Option<JulianDate>, Error> {
+    const DERIVATIVE_STEP: f64 = 0.5 / DAY;
+    for _ in 0..2 {
+        let f0 = eval(t)?;
+        let fm = eval(shift_days(t, -DERIVATIVE_STEP)?)?;
+        let fp = eval(shift_days(t, DERIVATIVE_STEP)?)?;
+        if !f0.is_finite() || !fm.is_finite() || !fp.is_finite() {
+            return Ok(None);
+        }
+        let slope = (fp - fm) / (2.0 * DERIVATIVE_STEP);
+        if !slope.is_finite() || slope.abs() < 1e-12 {
+            return Ok(None);
+        }
+        let correction = -f0 / slope;
+        if !correction.is_finite() || correction.abs() > 30.0 / DAY {
+            return Ok(None);
+        }
+        t = shift_days(t, correction)?;
+        if correction.abs() < 0.01 / DAY {
+            break;
+        }
+    }
+    Ok(Some(t))
+}
+
+fn refine_contact(
+    seed: JulianDate,
+    inner: bool,
+    mut eval: impl FnMut(JulianDate) -> Result<f64, Error>,
+) -> Result<JulianDate, Error> {
+    if let Some(t) = correct_contact(seed, &mut eval)? {
+        return Ok(t);
+    }
+    // Same recovery as the original solver for a poor polynomial seed.
+    let radius = if inner { 2.0 / 1440.0 } else { 20.0 / 1440.0 };
+    let step = if inner { 2.0 / DAY } else { 5.0 / DAY };
+    let mut previous_t = shift_days(seed, -radius)?;
+    let mut previous_v = eval(previous_t)?;
+    let mut offset = -radius + step;
+    let mut bracket = None;
+    while offset <= radius + step * 0.5 {
+        let t = shift_days(seed, offset)?;
+        let v = eval(t)?;
+        if previous_v.is_finite() && v.is_finite() && previous_v * v <= 0.0 {
+            bracket = Some((previous_t, t, previous_v));
+            break;
+        }
+        previous_t = t;
+        previous_v = v;
+        offset += step;
+    }
+    let (mut lo, mut hi, mut flo) = bracket.ok_or(FAILURE)?;
+    for _ in 0..24 {
+        let width = days_from(hi, lo);
+        if width * DAY <= 0.02 {
+            break;
+        }
+        let mid = shift_days(lo, 0.5 * width)?;
+        let fm = eval(mid)?;
+        if !fm.is_finite() {
+            return Err(FAILURE);
+        }
+        if flo * fm <= 0.0 {
+            hi = mid;
+        } else {
+            lo = mid;
+            flo = fm;
+        }
+    }
+    let root = shift_days(lo, 0.5 * days_from(hi, lo))?;
+    Ok(correct_contact(root, &mut eval)?.unwrap_or(root))
+}
+
+impl Ephemeris {
+    /// Solve the local geometric eclipse near an approximate global eclipse
+    /// maximum or conjunction in TT. Supply a WGS84 observer with no polar
+    /// motion/LOD corrections. Returns `None` if the discs do not overlap at
+    /// the site. Contact times are not clipped to the horizon; there is no
+    /// atmospheric refraction or terrain-dependent lunar limb profile.
+    ///
+    /// This is a fixed-event solve, not a date-range search. Use a nearby
+    /// global maximum from [`Self::search_solar_eclipse_tt`] as the seed.
+    pub fn solve_local_solar_eclipse_tt(
+        &mut self,
+        seed: JulianDate,
+        observer: GeodeticObserver,
+    ) -> Result<Option<LocalSolarEclipse>, Error> {
+        let site = Site::new(observer)?;
+        let besselian_site = site.besselian();
+        let polynomial =
+            Polynomial::fit(seed, |tt| Ok((exact_pair(self, tt)?, gast_at(self, tt)?)))?;
+        let local_seed = polynomial.maximum_seed(besselian_site)?;
+        // Local initialization is +/-3 h at 3 h spacing, not the global
+        // solver's +/-12 h; contacts extend the same sample grid as needed.
+        let mut series = CorrectionSeries::with_sample_radius(self, local_seed, 1)?;
+        let maximum = refine_maximum(local_seed, |tt| {
+            Ok(geometry(&mut series, &site, tt)?.overlap_magnitude())
+        })?;
+        let peak = geometry(&mut series, &site, maximum)?;
+        let magnitude = peak.magnitude();
+        if magnitude <= 0.0 {
+            return Ok(None);
+        }
+
+        let mut kind = SolarEclipseKind::Partial;
+        if peak.contact(true) <= 0.0 {
+            let mut total = peak.mr >= peak.sr;
+            let mut annular = !total;
+            for offset in [-1.0 / 24.0, 1.0 / 24.0] {
+                let sample = geometry(&mut series, &site, shift_days(maximum, offset)?)?;
+                if sample.contact(true) <= 0.0 {
+                    if sample.mr >= sample.sr {
+                        total = true;
+                    } else {
+                        annular = true;
+                    }
+                }
+            }
+            kind = if total && annular {
+                SolarEclipseKind::Hybrid
+            } else if peak.mr >= peak.sr {
+                SolarEclipseKind::Total
+            } else {
+                SolarEclipseKind::Annular
+            };
+        }
+
+        // The fixed-event C++ path rebuilds this same polynomial at maximum
+        // for the outer and inner pairs, using the same correction series.
+        let contacts =
+            Polynomial::fit(maximum, |tt| Ok((series.at(tt)?, gast_at(series.eph, tt)?)))?;
+        let mut solve_pair = |inner| {
+            let (before, after) = contacts.contact_seeds(besselian_site, maximum, inner)?;
+            let mut scalar = |tt| Ok(geometry(&mut series, &site, tt)?.contact(inner));
+            let before = refine_contact(before, inner, &mut scalar)?;
+            let after = refine_contact(after, inner, &mut scalar)?;
+            Ok::<_, Error>((before, after))
+        };
+        let (c1, c4) = solve_pair(false)?;
+        let inner = if kind == SolarEclipseKind::Partial {
+            None
+        } else {
+            let (c2, c3) = solve_pair(true)?;
+            (c3 >= c2).then_some((c2, c3))
+        };
+        Ok(Some(LocalSolarEclipse {
+            kind,
+            maximum,
+            magnitude,
+            obscuration: peak.obscuration(),
+            sun_altitude_rad: peak.altitude(site.lat),
+            contacts: LocalSolarEclipseContacts {
+                c1,
+                c2: inner.map(|(c2, _)| c2),
+                c3: inner.map(|(_, c3)| c3),
+                c4,
+            },
+            central_duration_seconds: inner.map(|(c2, c3)| days_from(c3, c2) * DAY),
+        }))
+    }
+
+    /// Same geometric solve as [`Self::solve_local_solar_eclipse_tt`], with
+    /// UT1 input and output. Uses the loaded DE solution's Delta T preset.
+    pub fn solve_local_solar_eclipse_ut1(
+        &mut self,
+        seed: JulianDate,
+        observer: GeodeticObserver,
+    ) -> Result<Option<LocalSolarEclipse>, Error> {
+        let tt = self.ut1_to_tt(seed)?;
+        let Some(mut e) = self.solve_local_solar_eclipse_tt(tt, observer)? else {
+            return Ok(None);
+        };
+        e.maximum = self.tt_to_ut1(e.maximum)?;
+        e.contacts.c1 = self.tt_to_ut1(e.contacts.c1)?;
+        e.contacts.c2 = e.contacts.c2.map(|t| self.tt_to_ut1(t)).transpose()?;
+        e.contacts.c3 = e.contacts.c3.map(|t| self.tt_to_ut1(t)).transpose()?;
+        e.contacts.c4 = self.tt_to_ut1(e.contacts.c4)?;
+        Ok(Some(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_contact_refinement_recovers_a_poor_seed() {
+        let root = JulianDate::from_parts(2_460_409, 0.9999).unwrap();
+        for (inner, offset_seconds) in [(false, 480.0), (true, 40.0)] {
+            let seed = root.add_seconds(offset_seconds).unwrap();
+            let recovered = refine_contact(seed, inner, |tt| Ok(tt.seconds_since(root))).unwrap();
+            assert!(recovered.seconds_since(root).abs() < 1e-8);
+        }
+    }
+}

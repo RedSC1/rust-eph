@@ -1,5 +1,8 @@
 //! Global circular-limb solar eclipses using the Taiyin direct solver.
 mod geometry;
+mod local;
+
+pub use local::{LocalSolarEclipse, LocalSolarEclipseContacts};
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
@@ -80,8 +83,16 @@ struct CorrectionSeries<'a> {
 
 impl<'a> CorrectionSeries<'a> {
     fn new(eph: &'a mut Ephemeris, seed: JulianDate) -> Result<Self, Error> {
-        let mut samples = VecDeque::with_capacity(9);
-        for i in -4..=4 {
+        Self::with_sample_radius(eph, seed, 4)
+    }
+
+    fn with_sample_radius(
+        eph: &'a mut Ephemeris,
+        seed: JulianDate,
+        radius: i32,
+    ) -> Result<Self, Error> {
+        let mut samples = VecDeque::with_capacity((2 * radius + 1) as usize);
+        for i in -radius..=radius {
             samples.push_back(CorrectionSample::at(
                 eph,
                 seed.add_seconds(f64::from(i) * CORRECTION_STEP_S)?,
@@ -97,11 +108,11 @@ impl<'a> CorrectionSeries<'a> {
             let t = self.samples[0].tt.add_seconds(-CORRECTION_STEP_S)?;
             self.samples.push_front(CorrectionSample::at(self.eph, t)?);
         }
-        while required_end > self.samples.back().expect("nine or more samples").tt {
+        while required_end > self.samples.back().expect("initialized samples").tt {
             let t = self
                 .samples
                 .back()
-                .expect("nine or more samples")
+                .expect("initialized samples")
                 .tt
                 .add_seconds(CORRECTION_STEP_S)?;
             self.samples.push_back(CorrectionSample::at(self.eph, t)?);

@@ -284,8 +284,8 @@ SPK's coverage, the search returns an error, not a different model or
 partial, total, annular or hybrid eclipse with greatest eclipse in
 `(start, end]`. P1/P4 mark first and last contact of the penumbra with Earth; C1/C4
 are crossings of the shadow axis with Earth, not local totality contacts.
-There are no C contacts if the eclipse is noncentral. No observer, path,
-local eclipse, topographic limb correction or ephemeris fallback is supplied.
+There are no C contacts if the eclipse is noncentral. The global search takes
+no observer and does not compute a path or select an ephemeris fallback.
 
 The search uses Taiyin's Meeus lunation and eclipse-season filter, then
 seeds the direct solver at the approximate conjunction. The seed does not
@@ -302,6 +302,38 @@ Global solar eclipses use the 1737.4 km mean lunar radius, matching
 Taiyin's default solar model. The total/annular test uses the signed core
 radius at greatest eclipse and at the center-line tangencies, so it can
 detect a short annular phase at the beginning or end of a hybrid eclipse.
+
+## Solar eclipse at a site
+
+Pass a nearby global maximum to `solve_local_solar_eclipse_ut1` (or use the
+`_tt` variant with a TT seed). The result includes the site's own maximum,
+C1/C4 for the outer contacts and C2/C3 for the inner contacts when present.
+
+```rust
+use luna_ephemeris::{Ephemeris, GeodeticObserver, JplRelease, JulianDate};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["sun.opm2", "emb.opm2", "moon.opm2"], JplRelease::De441,
+    )?;
+    let seed_ut1 = JulianDate::from_jd(2_460_409.262_231_433)?;
+    let dallas = GeodeticObserver::wgs84((-96.797_f64).to_radians(), 32.7767_f64.to_radians(), 131.0);
+    if let Some(local) = eph.solve_local_solar_eclipse_ut1(seed_ut1, dallas)? {
+        println!("{:?} at {:?}, C1 {:?}, C4 {:?}", local.kind, local.maximum, local.contacts.c1, local.contacts.c4);
+    }
+    Ok(())
+}
+```
+
+This is a geometric fixed-event solve. `None` means the discs do not overlap
+at the site; it does not mean the Sun is below the horizon. Contacts are
+not clipped to sunrise or sunset, and `sun_altitude_rad` is unrefracted.
+The solver uses the same apparent-pair convention as Taiyin's local API:
+barycentric light time with Earth at reception, one annual aberration
+correction, then a single site-parallax subtraction. It uses a Besselian
+polynomial for seeds only. Polar-motion/LOD corrections, irregular lunar
+limbs, local date-range search and path generation are not supported here.
+Missing ephemeris data is an error, not a fallback.
 
 ## Tropical houses
 
@@ -519,6 +551,21 @@ c++ -std=c++11 -O3 -DNDEBUG -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
     tests/solar_seed_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/luna-solar-seed
 DE441_BSP=/path/to/de441.bsp LUNA_SOLAR_SEED_ORACLE=/tmp/luna-solar-seed \
     cargo test --release --lib solar_eclipse::tests -- --include-ignored --nocapture
+```
+
+For local eclipses, the same DE441 OPM2 shard is supplied to both engines.
+Across seven local events (including a below-horizon maximum) and two misses,
+the largest differences on the tested host were **29.7 µs** for local maximum
+and **2.4 µs** for a contact. These are implementation differences, not
+physical predictions of contact accuracy. The adapter uses Taiyin's public
+API for daylight cases and omits visibility clipping for the geometric
+below-horizon comparisons.
+
+```sh
+c++ -std=c++11 -O3 -DNDEBUG -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
+    tests/solar_local_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/luna-solar-local
+DE441_OPM2_SHARD=/path/to/de441-opm2 LUNA_SOLAR_LOCAL_ORACLE=/tmp/luna-solar-local \
+    cargo test --release --test solar_local_de441 -- --ignored --nocapture
 ```
 
 The OPM2 evaluator was checked against Taiyin's C++ OPM2 route on the same

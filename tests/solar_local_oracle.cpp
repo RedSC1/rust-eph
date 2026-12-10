@@ -1,0 +1,115 @@
+// Test-only driver. For daylight cases use Taiyin's public fixed-event API;
+// for below-horizon cases use the same solver before visibility clipping.
+#include "taiyin/body_id.h"
+#include "taiyin/corrections.h"
+#include "taiyin/dispatch.h"
+#include "taiyin/runtime/eclipse_search.h"
+#include "taiyin/runtime/runtime.h"
+
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <string>
+
+namespace taiyin {
+namespace runtime {
+struct FastApparentCorrectionSeries;
+Status solve_local_solar_eclipse_at_tt_with_besselian_seed(
+    const NativeCalcContext*, SplitJulianDate, double, double, double, uint64_t,
+    SplitJulianDate, const SolarBesselianPolynomial*, FastApparentCorrectionSeries*,
+    bool, LocalSolarEclipseResult*, EphemerisEvalDiagnostic*) noexcept;
+}
+}
+
+template <typename Result>
+void emit(taiyin::Status status, const Result& out, taiyin::SplitJulianDate seed,
+          taiyin::SplitJulianDate maximum, const taiyin::SplitJulianDate* jd,
+          bool write_contacts) {
+    using namespace taiyin;
+    using namespace taiyin::runtime;
+    std::cout << status;
+    if (status == TAIYIN_STATUS_OK) {
+        std::cout << ' ' << (out.kind & TAIYIN_ECLIPSE_ALL_SOLAR)
+                  << ' ' << (maximum - seed) * 86400.0;
+        for (size_t i = 0; write_contacts && i < 4; ++i) {
+            std::cout << ' ' << (jd[i] - seed) * 86400.0;
+        }
+        std::cout << ' ' << out.magnitude << ' ' << out.obscuration
+                  << ' ' << out.sun_altitude_deg << ' ' << out.duration_seconds;
+    }
+    std::cout << '\n';
+}
+
+int main(int argc, char** argv) {
+    using namespace taiyin;
+    using namespace taiyin::runtime;
+    if (argc != 2) return 2;
+    const std::string root(argv[1]);
+    const std::string sun = root + "/sun.opm2";
+    const std::string emb = root + "/emb.opm2";
+    const std::string moon = root + "/moon.opm2";
+    const char* paths[] = {sun.c_str(), emb.c_str(), moon.c_str()};
+    EphemerisRuntimeConfig config;
+    config.source_paths = paths;
+    config.source_path_count = 3;
+    config.load_packaged_data = false;
+    config.load_builtin_eop = false;
+    config.strict_discovery = true;
+    if (!initialize_global_ephemeris_runtime(config)) return 3;
+
+    std::cout << std::setprecision(17);
+    int mode;
+    int64_t day;
+    double fraction, lon, lat, height;
+    while (std::cin >> mode >> day >> fraction >> lon >> lat >> height) {
+        NativeCalcContext context;
+        const NativeObserverLocation site = native_observer_location_degrees(lon, lat, height);
+        // Deliberately start with a heliocentric context. The public local
+        // solve must choose the barycentric light-time reference itself.
+        if (native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SUN) != TAIYIN_STATUS_OK
+            || native_context_use_solar_deflector(&context) != TAIYIN_STATUS_OK
+            || native_context_set_route_rule(&context, TAIYIN_EPHEMERIS_ROUTE_OPM2) != TAIYIN_STATUS_OK
+            || native_context_set_delta_t_model(&context, dispatch::DELTA_T_ESTIMATED_DEFAULT,
+                dispatch::EPHEMERIS_FAMILY_DE441) != TAIYIN_STATUS_OK
+            || native_context_set_observer_location(&context, site)
+                != TAIYIN_STATUS_OK) return 4;
+        context.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
+        context.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
+        context.model_context.precession_model_id = dispatch::PRECESSION_VONDRAK2011;
+        context.model_context.nutation_model_id = dispatch::NUTATION_IAU2000B;
+        context.eclipse_moon_radius_model_id = dispatch::ECLIPSE_MOON_MEAN;
+
+        const SplitJulianDate seed(day, fraction);
+        const uint64_t contacts = TAIYIN_ECLIPSE_INCLUDE_CONTACTS;
+        if (mode == 1) {
+            LocalSolarEclipseResultUt out{};
+            const auto status = solve_local_solar_eclipse_at_ut(&context, seed, contacts, &out, nullptr);
+            emit(status, out, seed, out.maximum_jd_ut, out.contact_jd_ut, true);
+        } else {
+            LocalSolarEclipseResult out{};
+            Status status;
+            if (mode == 0) {
+                // An old offset must be ignored, not accumulated with the
+                // site parallax. Use an exaggerated one to catch leakage.
+                CartesianState old_offset{};
+                old_offset.position_au.x = 0.01;
+                if (native_context_set_topocentric_observer_offset(&context, old_offset) != TAIYIN_STATUS_OK)
+                    return 5;
+                status = solve_local_solar_eclipse_at_tt(&context, seed, contacts, &out, nullptr);
+            } else {
+                // Mode 2 bypasses clipping, mode 3 skips contacts for a known
+                // miss. C++ otherwise still tries to bracket exterior roots.
+                const auto flags = mode == 2 ? contacts : TAIYIN_ECLIPSE_BACKWARD;
+                if (native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB)
+                        != TAIYIN_STATUS_OK
+                    || native_context_set_observer_location(&context, site) != TAIYIN_STATUS_OK)
+                    return 5;
+                status = solve_local_solar_eclipse_at_tt_with_besselian_seed(
+                    &context, seed, lon, lat, height, flags,
+                    SplitJulianDate(0, std::numeric_limits<double>::quiet_NaN()),
+                    nullptr, nullptr, false, &out, nullptr);
+            }
+            emit(status, out, seed, out.maximum_jd_tt, out.contact_jd_tt, mode != 3);
+        }
+    }
+}

@@ -35,7 +35,10 @@ pub use rise_set::{
     TransitKind, MOON_MEAN_RADIUS_KM, SUN_MEAN_RADIUS_KM,
 };
 pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition};
-pub use solar_eclipse::{SolarEclipse, SolarEclipseContacts, SolarEclipseKind};
+pub use solar_eclipse::{
+    LocalSolarEclipse, LocalSolarEclipseContacts, SolarEclipse, SolarEclipseContacts,
+    SolarEclipseKind,
+};
 pub use time::JulianDate;
 
 use std::fmt;
