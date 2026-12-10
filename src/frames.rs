@@ -452,7 +452,7 @@ mod tests {
         let tt = ut1.add_seconds(69.0).unwrap();
         let mut eph = crate::Ephemeris {
             release: crate::JplRelease::De441,
-            kernels: Vec::new(),
+            source: crate::Source::Spk(Vec::new()),
             precession_model: PrecessionModel::default(),
             nutation_model: NutationModel::default(),
             of_date_cache: None,

@@ -1,8 +1,9 @@
 # Luna Ephemeris
 
-A standalone Rust ephemeris library. Reads explicitly selected DE441 SPK files
-and evaluates geometric states and geocentric or topocentric apparent positions. It has no
-runtime dependencies or bundled SPK data.
+A standalone Rust ephemeris library. Reads explicitly selected DE441 SPK or
+DE441-derived OPM2 files and evaluates geometric states and geocentric or
+topocentric apparent positions. It has no runtime dependencies or bundled
+ephemeris data.
 
 ```rust
 use luna_ephemeris::{Ephemeris, JplRelease};
@@ -35,6 +36,37 @@ cargo run --release --example state -- /path/to/de441.bsp 4 399 0
   reads segment metadata, then individual polynomial records as needed.
   `De441` is chosen by the caller, not inferred from a filename or verified by
   the generic SPK header. Do not mix different solutions as parts.
+
+## Loading OPM2 instead of SPK
+
+```rust
+use luna_ephemeris::{Ephemeris, JplRelease, JulianDate};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["neptune.opm2", "emb.opm2", "moon.opm2"],
+        JplRelease::De441,
+    )?;
+    let tdb = JulianDate::from_parts(2_451_545, 0.0)?;
+    let neptune = eph.state_tdb_jd(8, 399, tdb)?;
+    println!("{:?} km; {:?} km/s", neptune.position_km, neptune.velocity_km_s);
+    Ok(())
+}
+```
+
+The example is geometric; supply `sun.opm2` as well for the apparent-position
+pipeline. A single file can be opened with `load_opm2`, for instance to get
+Neptune's barycenter relative to the SSB without the Earth/Moon files.
+`state` also accepts TDB seconds past J2000, with either source.
+
+This reader supports uncompressed OPM2 container version 1, including the raw
+Chebyshev, shared-shape and lunar coefficient-reference models. Files are
+decoded at load time; supply only the files and shards you need. DE441 is
+currently the only time preset; a tagged DE442 product is rejected. Use the
+last supplied covering file to resolve overlapping data for the same pair.
+There is no directory discovery, SPK fallback or automatic physical-center
+substitution. Earth is reconstructed from the supplied EMB and geocentric Moon
+when a direct Earth entry is absent, as in the Taiyin major-body OPM2 products.
 
 ## TT, UT1 and geocentric apparent position
 
@@ -445,6 +477,24 @@ The orientation selection does not change ICRF positions, SPK selection,
 the ΔT policy, or apply observed EOP corrections.
 
 ## Verification
+
+The OPM2 evaluator was checked against Taiyin's C++ OPM2 route on the same
+51 DE441-derived shards and 59,400 geometric states. The maximum position
+difference was **3.94 mm** and the maximum velocity difference
+**6.28 × 10⁻¹⁴ km/s**. A separate comparison against Python `jplephem` reading the
+original DE441 BSP measured a maximum sampled geocentric directional
+difference of **0.002342 arcsec** across the ten major bodies; this is the
+product's compression residual, not a decoder error or a full-range bound.
+
+The J2000 shard regression also checks each native body plus composed routes
+and epochs at or near internal seams. It requires an external local build:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/opm2_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/luna-opm2-oracle
+DE441_OPM2_SHARD=/path/to/shard-025-jd-2382295 LUNA_OPM2_ORACLE=/tmp/luna-opm2-oracle \
+    cargo test --release --test opm2_de441 -- --ignored --nocapture
+```
 
 `cargo test` runs self-contained tests, including both byte orders, seam and
 endpoint selection, derivative evaluation, and no fallback after an I/O error.

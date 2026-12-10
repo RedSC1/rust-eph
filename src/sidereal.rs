@@ -429,7 +429,7 @@ mod tests {
     fn without_spk() -> Ephemeris {
         Ephemeris {
             release: JplRelease::De441,
-            kernels: Vec::new(),
+            source: crate::Source::Spk(Vec::new()),
             precession_model: PrecessionModel::default(),
             nutation_model: NutationModel::default(),
             of_date_cache: None,

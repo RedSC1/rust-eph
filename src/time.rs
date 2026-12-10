@@ -66,6 +66,24 @@ pub(crate) struct Epoch {
 }
 
 impl Epoch {
+    pub(crate) fn from_split_jd(tdb: JulianDate) -> Self {
+        let (day, fraction) = tdb.parts();
+        Self {
+            base: (day - J2000) as f64 * DAY,
+            offset: fraction * DAY,
+        }
+    }
+
+    pub(crate) fn split_jd(self) -> Result<JulianDate, Error> {
+        let whole_days = (self.base / DAY).trunc();
+        if !whole_days.is_finite() || whole_days.abs() > (MAX_JD_DAY - MIN_JD_DAY) as f64 {
+            return Err(Error::InvalidEpoch);
+        }
+        JulianDate::from_parts(J2000, 0.0)?
+            .add_seconds(whole_days * DAY)?
+            .add_seconds((self.base % DAY) + self.offset)
+    }
+
     pub(crate) fn from_seconds(seconds: f64) -> Self {
         Self {
             base: seconds,

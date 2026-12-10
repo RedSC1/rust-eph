@@ -88,3 +88,8 @@ Taiyin's `lunar_shadow_geometry.cpp` and eclipse model registry at public
 revision `9505df2`. Luna uses its existing full-moon search and solves the
 contacts directly against the moving shadow. The optional C++ eclipse
 test adapter is a reference only, not a Rust runtime dependency.
+
+The OPM2 loader follows Taiyin's `src/opm2.cpp` and `src/chebyshev.cpp` under
+the same Apache-2.0 terms, including the packed residual layout, analytic
+velocity, time-domain normalization and reference-frame reconstruction.
+The optional OPM2 oracle links to Taiyin only for same-file verification.

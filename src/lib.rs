@@ -1,4 +1,4 @@
-//! Geometric and apparent positions from explicitly supplied JPL SPKs.
+//! Geometric and apparent positions from explicitly supplied SPK or OPM2 data.
 
 mod apparent;
 mod delta_t_data;
@@ -13,6 +13,7 @@ mod lunar_eclipse;
 mod lunar_events;
 mod lunar_points;
 mod observer;
+mod opm2;
 mod phenomena;
 mod rise_set;
 mod sidereal;
@@ -73,6 +74,8 @@ pub enum Error {
     Io(io::Error),
     NoFiles,
     InvalidSpk(&'static str),
+    InvalidOpm2(&'static str),
+    UnsupportedOpm2(&'static str, u32),
     UnsupportedSegment { target: i32, kind: i32, frame: i32 },
     InvalidEpoch,
     TimeConversionDidNotConverge,
@@ -99,9 +102,11 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(err) => write!(f, "SPK I/O: {err}"),
-            Self::NoFiles => f.write_str("no SPK files were specified"),
+            Self::Io(err) => write!(f, "ephemeris I/O: {err}"),
+            Self::NoFiles => f.write_str("no ephemeris files were specified"),
             Self::InvalidSpk(reason) => write!(f, "invalid SPK: {reason}"),
+            Self::InvalidOpm2(reason) => write!(f, "invalid OPM2: {reason}"),
+            Self::UnsupportedOpm2(field, id) => write!(f, "unsupported OPM2 {field}: {id}"),
             Self::UnsupportedSegment {
                 target,
                 kind,
@@ -150,9 +155,9 @@ impl fmt::Display for Error {
                 f,
                 "{system:?} has no geometric placement; use cusp-arc placement"
             ),
-            Self::MissingTarget(id) => write!(f, "NAIF target {id} is not in the loaded SPKs"),
+            Self::MissingTarget(id) => write!(f, "NAIF target {id} is not in the loaded ephemeris"),
             Self::OutOfCoverage(id) => {
-                write!(f, "epoch is outside the SPK coverage for target {id}")
+                write!(f, "epoch is outside the ephemeris coverage for target {id}")
             }
         }
     }
@@ -177,11 +182,16 @@ impl From<io::Error> for Error {
 /// models when a query fails.
 pub struct Ephemeris {
     release: JplRelease,
-    kernels: Vec<Kernel>,
+    source: Source,
     precession_model: PrecessionModel,
     nutation_model: NutationModel,
     of_date_cache: Option<OfDateRotations>,
     origin_cache: earth_orientation::OriginCache,
+}
+
+enum Source {
+    Spk(Vec<Kernel>),
+    Opm2(opm2::Set),
 }
 
 #[derive(Clone, Copy)]
@@ -209,14 +219,34 @@ impl Ephemeris {
         if kernels.is_empty() {
             return Err(Error::NoFiles);
         }
-        Ok(Self {
+        Ok(Self::new(Source::Spk(kernels), release))
+    }
+
+    /// Open one uncompressed OPM2 file. It provides only the bodies encoded
+    /// in the file; use [Self::load_opm2_parts] for a multi-body product.
+    pub fn load_opm2(path: impl AsRef<Path>, release: JplRelease) -> Result<Self, Error> {
+        Self::load_opm2_parts([path], release)
+    }
+
+    /// Open explicitly listed OPM2 files of one DE441-derived product.
+    /// The last supplied covering file wins for an overlapping route.
+    /// No directories are scanned and no evaluation retries with SPK.
+    pub fn load_opm2_parts<P: AsRef<Path>>(
+        paths: impl IntoIterator<Item = P>,
+        release: JplRelease,
+    ) -> Result<Self, Error> {
+        Ok(Self::new(Source::Opm2(opm2::Set::open(paths)?), release))
+    }
+
+    fn new(source: Source, release: JplRelease) -> Self {
+        Self {
             release,
-            kernels,
+            source,
             precession_model: PrecessionModel::default(),
             nutation_model: NutationModel::default(),
             of_date_cache: None,
             origin_cache: earth_orientation::OriginCache::default(),
-        })
+        }
     }
 
     pub fn release(&self) -> JplRelease {
@@ -233,18 +263,39 @@ impl Ephemeris {
         self.state_at_epoch(target, center, Epoch::from_seconds(tdb_seconds))
     }
 
+    /// Geometric state at an explicitly split TDB Julian date.
+    /// Like [Self::state], this applies no time-scale or apparent corrections.
+    pub fn state_tdb_jd(
+        &mut self,
+        target: i32,
+        center: i32,
+        tdb: JulianDate,
+    ) -> Result<State, Error> {
+        if target == center {
+            return Ok(State::default());
+        }
+        match &self.source {
+            Source::Opm2(opm) => opm.state(target, center, tdb),
+            Source::Spk(_) => self.state_at_epoch(target, center, Epoch::from_split_jd(tdb)),
+        }
+    }
+
     fn state_at_epoch(&mut self, target: i32, center: i32, et: Epoch) -> Result<State, Error> {
         if target == center {
             return Ok(State::default());
         }
-        let target_chain = self.chain(target, et)?;
-        let center_chain = self.chain(center, et)?;
+        let kernels = match &mut self.source {
+            Source::Opm2(opm) => return opm.state(target, center, et.split_jd()?),
+            Source::Spk(kernels) => kernels,
+        };
+        let target_chain = Self::chain(kernels, target, et)?;
+        let center_chain = Self::chain(kernels, center, et)?;
         let mut out = State::default();
         for (i, (id, _)) in target_chain.iter().enumerate() {
             if let Some(j) = center_chain.iter().position(|(other, _)| id == other) {
                 for (chain, count, sign) in [(&target_chain, i, 1.0), (&center_chain, j, -1.0)] {
                     for leg in chain[..count].iter().filter_map(|(_, leg)| *leg) {
-                        out.accumulate(self.kernels[leg.kernel].evaluate(leg.segment, et)?, sign);
+                        out.accumulate(kernels[leg.kernel].evaluate(leg.segment, et)?, sign);
                     }
                 }
                 return Ok(out);
@@ -257,14 +308,18 @@ impl Ephemeris {
         } else {
             center_root
         };
-        if self.kernels.iter().any(|kernel| kernel.contains(missing)) {
+        if kernels.iter().any(|kernel| kernel.contains(missing)) {
             Err(Error::OutOfCoverage(missing))
         } else {
             Err(Error::MissingTarget(missing))
         }
     }
 
-    fn chain(&self, mut body: i32, et: Epoch) -> Result<Vec<(i32, Option<Leg>)>, Error> {
+    fn chain(
+        kernels: &[Kernel],
+        mut body: i32,
+        et: Epoch,
+    ) -> Result<Vec<(i32, Option<Leg>)>, Error> {
         let mut chain = Vec::new();
         loop {
             if chain.iter().any(|(id, _)| *id == body) {
@@ -273,13 +328,9 @@ impl Ephemeris {
             let leg = if body == 0 {
                 None
             } else {
-                self.kernels
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(kernel, spk)| {
-                        spk.segment(body, et).map(|segment| Leg { kernel, segment })
-                    })
+                kernels.iter().enumerate().rev().find_map(|(kernel, spk)| {
+                    spk.segment(body, et).map(|segment| Leg { kernel, segment })
+                })
             };
             chain.push((body, leg));
             match leg {
