@@ -85,6 +85,13 @@ fn geographic_route_curves_match_cpp() {
         ("2023 annular", 2_460_232.25, true, 400, Some(Annular)),
         ("2023 hybrid", 2_460_054.68, false, 512, Some(Hybrid)),
         ("2013 short hybrid", 2_456_600.03, true, 4096, Some(Hybrid)),
+        (
+            "2000 shallow partial",
+            2_451_727.314_234_363,
+            true,
+            400,
+            Some(Partial),
+        ),
         ("2025 March partial", 2_460_763.95, false, 32, Some(Partial)),
         (
             "2025 September partial",
@@ -130,7 +137,7 @@ fn geographic_route_curves_match_cpp() {
             JulianDate::from_parts(day, fraction).ok()
         };
         let [peak, p1, c1, c4, p4] = std::array::from_fn(|_| read_tt());
-        let mut cpp: [Vec<[f64; 4]>; 5] = std::array::from_fn(|_| Vec::new());
+        let mut cpp: [Vec<[f64; 4]>; 9] = std::array::from_fn(|_| Vec::new());
         for row in rows.by_ref().take_while(|&line| line != "end") {
             let mut fields = row.split_whitespace();
             let index = match fields.next().unwrap() {
@@ -139,6 +146,10 @@ fn geographic_route_curves_match_cpp() {
                 "12" => 2,
                 "9" => 3,
                 "10" => 4,
+                "4" => 5,
+                "5" => 6,
+                "6" => 7,
+                "7" => 8,
                 kind => panic!("unexpected kind {kind}"),
             };
             cpp[index].push(std::array::from_fn(|_| {
@@ -263,11 +274,15 @@ fn geographic_route_curves_match_cpp() {
             path.south_limit.len(),
             path.penumbral_north_limit.len(),
             path.penumbral_south_limit.len(),
+            path.penumbral_horizon.sunrise_a.len(),
+            path.penumbral_horizon.sunrise_b.len(),
+            path.penumbral_horizon.sunset_a.len(),
+            path.penumbral_horizon.sunset_b.len(),
         ];
         if name == "2025 March partial" {
             assert!(path.penumbral_north_limit.is_empty());
             assert!(!path.penumbral_south_limit.is_empty());
-        } else if name == "2025 September partial" {
+        } else if name == "2025 September partial" || name == "2000 shallow partial" {
             assert!(!path.penumbral_north_limit.is_empty());
             assert!(path.penumbral_south_limit.is_empty());
         } else {
@@ -282,14 +297,53 @@ fn geographic_route_curves_match_cpp() {
                 .windows(2)
                 .any(|w| w[1].jd_tt < w[0].jd_tt));
         }
-        let mut worst: [[f64; 3]; 5] = [[0.0; 3]; 5];
-        let mut independent_worst: [[f64; 3]; 5] = [[0.0; 3]; 5];
+        let horizon = &path.penumbral_horizon;
+        if name == "2025 March partial" {
+            assert!(horizon
+                .sunrise_a
+                .windows(2)
+                .any(|w| (w[1].longitude_deg - w[0].longitude_deg).abs() > 180.0));
+        }
+        if name == "2025 September partial" {
+            assert!(horizon.sunrise_b.iter().any(|p| p.latitude_deg < -89.0));
+            assert!(horizon
+                .sunrise_b
+                .windows(2)
+                .any(|w| (w[1].longitude_deg - w[0].longitude_deg).abs() > 180.0));
+        }
+        assert!(
+            !horizon.sunrise_a.is_empty() || !horizon.sunset_a.is_empty(),
+            "{name}"
+        );
+        assert_eq!(
+            horizon.sunrise_a.first(),
+            horizon.sunrise_b.first(),
+            "{name}: shared sunrise join"
+        );
+        if let Some(north) = path.penumbral_north_limit.last() {
+            assert!(
+                horizon.sunset_a.contains(north),
+                "{name}: north limit to sunset A"
+            );
+        }
+        if let Some(south) = path.penumbral_south_limit.last() {
+            assert!(
+                horizon.sunset_b.contains(south),
+                "{name}: south limit to sunset B"
+            );
+        }
+        let mut worst: [[f64; 3]; 9] = [[0.0; 3]; 9];
+        let mut independent_worst: [[f64; 3]; 9] = [[0.0; 3]; 9];
         for (index, ((rust, independent), cpp)) in [
             path.center_line,
             path.north_limit,
             path.south_limit,
             path.penumbral_north_limit,
             path.penumbral_south_limit,
+            path.penumbral_horizon.sunrise_a,
+            path.penumbral_horizon.sunrise_b,
+            path.penumbral_horizon.sunset_a,
+            path.penumbral_horizon.sunset_b,
         ]
         .into_iter()
         .zip([
@@ -298,6 +352,10 @@ fn geographic_route_curves_match_cpp() {
             independent_path.south_limit,
             independent_path.penumbral_north_limit,
             independent_path.penumbral_south_limit,
+            independent_path.penumbral_horizon.sunrise_a,
+            independent_path.penumbral_horizon.sunrise_b,
+            independent_path.penumbral_horizon.sunset_a,
+            independent_path.penumbral_horizon.sunset_b,
         ])
         .zip(cpp)
         .enumerate()
@@ -341,10 +399,16 @@ fn geographic_route_curves_match_cpp() {
             "{name}: independent core curves {independent_worst:?}"
         );
         assert!(
-            independent_worst[3..]
+            independent_worst[3..5]
                 .iter()
                 .all(|w| w[0] < 5e-6 && w[1] < 1e-6 && w[2] < 1e-6),
             "{name}: independent penumbral curves {independent_worst:?}"
+        );
+        assert!(
+            independent_worst[5..]
+                .iter()
+                .all(|w| w[0] < 5e-6 && w[1] < 1e-6 && w[2] < 1e-6),
+            "{name}: independent horizon curves {independent_worst:?}"
         );
         assert!(
             worst

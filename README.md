@@ -322,22 +322,29 @@ if let Some(eclipse) = eph.search_solar_eclipse_tt(start, end)? {
 
 `center_line`, `north_limit`, and `south_limit` describe the central shadow.
 `penumbral_north_limit` and `penumbral_south_limit` describe the outer edges
-of partial visibility. All five are open WGS84 curves, with TT, UT1, and
+of partial visibility. These are open WGS84 curves, with TT, UT1, and
 latitude/longitude in degrees on each point. The sample count (32–4096)
 controls resolution, not the number of returned points.
 
-A partial eclipse returns its available penumbral limits, with all three
-central curves empty. A limit is empty if that side of the shadow does not
-intersect Earth. `None` means there is no eclipse in the selected lunation.
-Do not sort penumbral points by time: projected horizon endpoints are kept
-in Taiyin's curve order. If your renderer does not wrap longitude, split
-the polyline at the antimeridian.
+`penumbral_horizon` contains `sunrise_a`, `sunrise_b`, `sunset_a`, and
+`sunset_b`: the two branches of greatest eclipse at the geographic sunrise
+and sunset edge. These use Taiyin's projected Earth limb and connect to the
+penumbral limits where present. A branch may contain a single connector.
+They are map curves, not rise/set predictions for an individual observer.
+
+A partial eclipse returns the available penumbral curves, with all three
+central curves empty. A north or south limit is empty if that side of the
+shadow does not intersect Earth. `None` means no eclipse in the selected
+lunation. Do not time-sort penumbral limits or horizon branches: connector
+points follow Taiyin's curve order. Split a polyline at the antimeridian if
+your renderer does not wrap longitudes.
 
 Both passes use the same fourth-degree Besselian fit and integer scan
 padding (ten steps on each side). The penumbra uses an evenly spaced P1–P4
-grid. The central pass samples more densely near the ends and follows the
-umbra or antumbra as a hybrid changes phase. Separate horizon closing curves,
-lunar limb profiles, and closed map polygons are not part of this API.
+grid, including for its sunrise/sunset branches. The central pass samples
+more densely near the ends and follows the umbra or antumbra as a hybrid
+changes phase. Central horizon caps, half-magnitude lines, lunar limb
+profiles, and filled map polygons are not part of this API.
 
 ## Solar eclipse at a site
 
@@ -384,7 +391,9 @@ if let Some(eclipse) = eph.search_next_local_solar_eclipse_ut1(start, end, site)
 ```
 
 Visibility follows Taiyin's geometric solar upper limb, without refraction
-or terrain. If the geometric maximum is below the horizon, the visible
+or terrain. For a fixed observer the local search uses the fast rise/set
+solve when it can, and a bracketed search for difficult crossings, including
+at high latitudes. If the geometric maximum is below the horizon, the visible
 maximum can be at sunrise or sunset. Hidden contacts are `None` in
 `visible_contacts`; `geometric` keeps their original times. Missing ephemeris
 data is an error, not a fallback. The local API does not apply polar-motion,
@@ -648,6 +657,12 @@ of March and September 2025, which have only one limit each. Across
 **0.42 µs** in time and **1.02 × 10⁻⁷ degrees** in either coordinate. These
 measure agreement between implementations, not the physical accuracy of the
 path.
+
+For the sunrise/sunset branches, **2,546 points** agreed with Taiyin's
+public path on the same DE441 OPM2 files within **0.42 µs** and
+**1.63 × 10⁻⁷ degrees**. The comparison includes shallow partial eclipses,
+single-sided penumbral limits, and branches reaching the polar region or
+crossing the antimeridian. It checks the order of the seam connectors too.
 
 ```sh
 c++ -std=c++11 -O3 -DNDEBUG -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \

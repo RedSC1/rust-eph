@@ -1,4 +1,9 @@
-//! The center, core-limit and penumbral-limit layers of Taiyin's route curves.
+//! The center, shadow-limit and penumbral horizon layers of Taiyin's route curves.
+
+mod horizon;
+
+use horizon::HorizonSweep;
+pub use horizon::SolarEclipseHorizonCurves;
 
 use std::f64::consts::{PI, TAU};
 
@@ -37,9 +42,39 @@ pub struct SolarEclipsePath {
     pub penumbral_north_limit: Vec<SolarEclipsePathPoint>,
     /// Southern limit of partial visibility, when it intersects Earth.
     pub penumbral_south_limit: Vec<SolarEclipsePathPoint>,
+    /// Penumbral greatest-eclipse curves at the geographic sunrise/sunset edge.
+    pub penumbral_horizon: SolarEclipseHorizonCurves,
 }
 
 type PlanePoint = [f64; 2];
+
+#[derive(Clone, Copy)]
+enum EllipseRoot {
+    Plus,
+    Minus,
+}
+
+fn projected_ellipse_line(
+    [x, y]: PlanePoint,
+    [vx, vy]: PlanePoint,
+    ratio: f64,
+    root: EllipseRoot,
+) -> Option<(PlanePoint, f64)> {
+    let inv_b2 = 1.0 / (ratio * ratio);
+    let a = vx * vx + vy * vy * inv_b2;
+    let b = 2.0 * (x * vx + y * vy * inv_b2);
+    let c = x * x + y * y * inv_b2 - 1.0;
+    let discriminant = b * b - 4.0 * a * c;
+    if !(a > 0.0 && a.is_finite() && discriminant >= 0.0 && discriminant.is_finite()) {
+        return None;
+    }
+    let d = discriminant.sqrt();
+    let t = match root {
+        EllipseRoot::Plus => (-b + d) / (2.0 * a),
+        EllipseRoot::Minus => (-b - d) / (2.0 * a),
+    };
+    Some(([x + vx * t, y + vy * t], vx.hypot(vy) * t.abs()))
+}
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -144,42 +179,34 @@ impl Frame {
 
     fn endpoint(
         self,
-        [x, y]: PlanePoint,
-        [vx, vy]: PlanePoint,
+        origin: PlanePoint,
+        velocity: PlanePoint,
         entering: bool,
     ) -> Option<(Geo, f64)> {
-        let ratio = self.projected_axis_ratio();
-        let inv_b2 = 1.0 / (ratio * ratio);
-        let a = vx * vx + vy * vy * inv_b2;
-        let b = 2.0 * (x * vx + y * vy * inv_b2);
-        let c = x * x + y * y * inv_b2 - 1.0;
-        let discriminant = b * b - 4.0 * a * c;
+        let [vx, vy] = velocity;
         let speed = vx.hypot(vy);
-        if !(a > 0.0
-            && a.is_finite()
-            && discriminant >= 0.0
-            && discriminant.is_finite()
-            && speed > 1e-14)
-        {
+        if speed <= 1e-14 || !speed.is_finite() {
             return None;
         }
-        let root = discriminant.sqrt();
-        let t = if entering {
-            (-b - root) / (2.0 * a)
+        let root = if entering {
+            EllipseRoot::Minus
         } else {
-            (-b + root) / (2.0 * a)
+            EllipseRoot::Plus
         };
+        let ([x, y], distance) =
+            projected_ellipse_line(origin, velocity, self.projected_axis_ratio(), root)?;
         // This signed epoch offset matches the C++ projected horizon rule,
         // which uses the unsigned distance along the projected velocity.
-        let distance = speed * t.abs();
         let mut frame = self;
         frame.gast -= distance / speed * TAU;
-        let p = rotate_x(
-            [x + vx * t, y + vy * t, 0.0],
-            frame.pole.cos(),
-            frame.pole.sin(),
-        );
-        Some((frame.geodetic(p, true)?, -distance / speed))
+        Some((frame.geodetic_on_limb([x, y])?, -distance / speed))
+    }
+
+    fn geodetic_on_limb(self, [x, y]: PlanePoint) -> Option<Geo> {
+        self.geodetic(
+            rotate_x([x, y, 0.0], self.pole.cos(), self.pole.sin()),
+            true,
+        )
     }
 }
 
@@ -304,14 +331,14 @@ impl RouteSample {
 }
 
 impl Ephemeris {
-    /// Center line and north/south core and penumbral limits for the
+    /// Center line, shadow limits and penumbral sunrise/sunset curves for the
     /// lunation of `near_tt`. Use a time close to greatest eclipse, such as
     /// the maximum returned by the global TT search. `Ok(None)` means no
-    /// eclipse. A partial eclipse returns only the available penumbral limits.
+    /// eclipse. A partial eclipse returns only the available penumbral curves.
     /// `samples` (32–4096) controls resolution, not the output lengths.
     ///
     /// Matches Taiyin's circular-limb apparent path. No fallback, terrain,
-    /// lunar limb profile, separate horizon curves or closed map polygons.
+    /// lunar limb profile or closed map polygons.
     pub fn solar_eclipse_path_tt(
         &mut self,
         near_tt: JulianDate,
@@ -365,18 +392,23 @@ impl Ephemeris {
             south_limit: Vec::new(),
             penumbral_north_limit: Vec::with_capacity(samples + 2),
             penumbral_south_limit: Vec::with_capacity(samples + 2),
+            penumbral_horizon: SolarEclipseHorizonCurves::default(),
         };
         // C++ uses the P1–P4 span and uniform sampling for the wide layers.
         // Each limit tracks its own intersections, without the core's swap.
         let (mut penumbral_north_state, mut penumbral_south_state) = (None, None);
+        let mut horizon = HorizonSweep::default();
         for tt in padded_epochs(wide_start, wide_end, samples, GridSpacing::Uniform)? {
             let tt = tt?;
             let sample = RouteSample::at(self, &polynomial, peak, tt)?;
+            horizon.sample(self, &sample, tt, peak)?;
             let north = sample.limit(sample.e.l1, 1.0, &mut penumbral_north_state);
             let south = sample.limit(sample.e.l1, -1.0, &mut penumbral_south_state);
             append_limit(self, &mut path.penumbral_north_limit, tt, north)?;
             append_limit(self, &mut path.penumbral_south_limit, tt, south)?;
         }
+        path.penumbral_horizon =
+            horizon.finish(&path.penumbral_north_limit, &path.penumbral_south_limit);
         if eclipse.kind == SolarEclipseKind::Partial {
             return Ok(path);
         }

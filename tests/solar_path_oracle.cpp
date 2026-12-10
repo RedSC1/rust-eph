@@ -1,4 +1,4 @@
-// Compares the geographic core and penumbral curves from the public API.
+// Compares the geographic core and penumbral curves (including horizons).
 #include "taiyin/body_id.h"
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"
@@ -82,7 +82,11 @@ int main(int argc, char** argv) {
                 || point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_CORE_NORTH
                 || point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_CORE_SOUTH
                 || point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_PENUMBRAL_NORTH
-                || point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_PENUMBRAL_SOUTH) {
+                || point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_PENUMBRAL_SOUTH
+                || point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_SUNRISE_MAX_A
+                || point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_SUNRISE_MAX_B
+                || point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_SUNSET_MAX_A
+                || point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_SUNSET_MAX_B) {
                 std::cout << point.curve_kind << ' ' << (point.jd_tt - seed) * 86400.0
                           << ' ' << (point.jd_ut - seed) * 86400.0
                           << ' ' << point.latitude_deg << ' ' << point.longitude_deg << '\n';

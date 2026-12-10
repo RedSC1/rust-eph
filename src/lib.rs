@@ -37,8 +37,8 @@ pub use rise_set::{
 pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition};
 pub use solar_eclipse::{
     LocalSolarEclipse, LocalSolarEclipseContacts, LocalSolarEclipseSearchResult,
-    LocalSolarVisibleMaximum, SolarEclipse, SolarEclipseContacts, SolarEclipseKind,
-    SolarEclipsePath, SolarEclipsePathPoint, VisibleLocalSolarContacts,
+    LocalSolarVisibleMaximum, SolarEclipse, SolarEclipseContacts, SolarEclipseHorizonCurves,
+    SolarEclipseKind, SolarEclipsePath, SolarEclipsePathPoint, VisibleLocalSolarContacts,
 };
 pub use time::JulianDate;
 

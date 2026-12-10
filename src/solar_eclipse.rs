@@ -7,7 +7,7 @@ pub use local::{
     LocalSolarEclipse, LocalSolarEclipseContacts, LocalSolarEclipseSearchResult,
     LocalSolarVisibleMaximum, VisibleLocalSolarContacts,
 };
-pub use route::{SolarEclipsePath, SolarEclipsePathPoint};
+pub use route::{SolarEclipseHorizonCurves, SolarEclipsePath, SolarEclipsePathPoint};
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
