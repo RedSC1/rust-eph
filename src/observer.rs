@@ -47,6 +47,38 @@ impl GeodeticObserver {
             earth_rotation: EarthRotationCorrections::default(),
         }
     }
+
+    pub(crate) fn validate(self) -> Result<(), Error> {
+        let GeodeticObserver {
+            longitude_rad,
+            latitude_rad,
+            height_m,
+            earth_rotation,
+        } = self;
+        let EarthRotationCorrections {
+            xp_rad,
+            yp_rad,
+            tio_locator_rad,
+            lod_seconds,
+        } = earth_rotation;
+        if !(-FRAC_PI_2..=FRAC_PI_2).contains(&latitude_rad)
+            || ![
+                longitude_rad,
+                height_m,
+                xp_rad,
+                yp_rad,
+                tio_locator_rad,
+                lod_seconds,
+            ]
+            .into_iter()
+            .all(f64::is_finite)
+            || height_m <= -WGS84_A_M * (1.0 - WGS84_F)
+            || lod_seconds.abs() >= DAY_SECONDS
+        {
+            return Err(Error::InvalidObserver);
+        }
+        Ok(())
+    }
 }
 
 /// Unrefracted topocentric apparent direction in the site's local horizon.
@@ -92,6 +124,7 @@ impl ObserverAtEpoch {
         ut1: JulianDate,
         rotations: &OfDateRotations,
     ) -> Result<Self, Error> {
+        observer.validate()?;
         let GeodeticObserver {
             longitude_rad,
             latitude_rad,
@@ -104,23 +137,6 @@ impl ObserverAtEpoch {
             tio_locator_rad,
             lod_seconds,
         } = earth_rotation;
-        if !(-FRAC_PI_2..=FRAC_PI_2).contains(&latitude_rad)
-            || ![
-                longitude_rad,
-                height_m,
-                xp_rad,
-                yp_rad,
-                tio_locator_rad,
-                lod_seconds,
-            ]
-            .into_iter()
-            .all(f64::is_finite)
-            || height_m <= -WGS84_A_M * (1.0 - WGS84_F)
-            || lod_seconds.abs() >= DAY_SECONDS
-        {
-            return Err(Error::InvalidObserver);
-        }
-
         let (slon, clon) = longitude_rad.sin_cos();
         let (slat, clat) = latitude_rad.sin_cos();
         let n = WGS84_A_M / (1.0 - WGS84_E2 * slat * slat).sqrt();
@@ -247,9 +263,7 @@ impl Ephemeris {
             Some(site.icrf),
         )?;
         let position_km = place.position_km();
-        let local = site
-            .east_north_up
-            .map(|basis| dot(basis, position_km));
+        let local = site.east_north_up.map(|basis| dot(basis, position_km));
         let (azimuth_rad, altitude_rad) = horizontal_angles(local);
         Ok(HorizonGeometry {
             position: HorizontalPosition {

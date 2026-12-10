@@ -284,14 +284,50 @@ contact, and U2/U3 for totality. Absent contacts are `None`. To find later
 eclipses, use the returned `maximum` as the start of the next search.
 `search_lunar_eclipse_ut1` accepts UT1 limits and returns all times in UT1.
 
-This uses the existing full-moon search for candidates, Taiyin's default
-NASA Danjon shadow enlargement and a circular lunar limb with the same
-1737.4 km mean radius as the solar solver. It solves greatest eclipse and
-contacts from actual apparent Sun/Moon positions, not from fitted shadow elements.
-The full moon can be up to 12 hours outside the requested interval, and
-contacts can also be outside it. If a required sample is outside the loaded
-SPK's coverage, the search returns an error, not a different model or
-`None`. There is no observer-dependent visibility or lunar topography here.
+This follows Taiyin's global circular-limb solver. Meeus screens and seeds
+candidate lunations; apparent Sun/Moon positions refine greatest eclipse.
+Five samples in the true ecliptic of date fit cubic shadow elements used
+for the contacts. A contact without a valid fitted bracket uses Taiyin's
+local linear shadow-motion solution from the same ephemeris. The default
+NASA Danjon shadow enlargement and 1737.4 km mean lunar radius are unchanged.
+Contacts can fall outside the search interval. If a required sample is
+outside the loaded ephemeris's coverage, the search returns an error.
+For observer-dependent visibility, use the local APIs below.
+
+### Lunar eclipses at a site
+
+`search_next_local_lunar_eclipse_ut1` (or `_tt`) skips globally occurring
+eclipses that are not visible from the supplied WGS84 site. If you already
+have a global result, pass it to `local_lunar_eclipse_visibility_ut1` (or
+`_tt`) to get visibility without searching again.
+
+```rust
+use luna_ephemeris::{GeodeticObserver, JulianDate, Refraction};
+
+let london = GeodeticObserver::wgs84((-0.1276_f64).to_radians(), 51.5072_f64.to_radians(), 15.0);
+let start = JulianDate::from_jd(2_460_924.5)?;
+let end = JulianDate::from_jd(2_460_928.5)?;
+if let Some(local) = eph.search_next_local_lunar_eclipse_ut1(start, end, london, Refraction::None)? {
+    println!("Maximum visible: {}", local.contacts.maximum.visible);
+    println!("Moonrise during eclipse: {:?}", local.moonrise);
+}
+```
+
+The result keeps the global contact times and adds center altitude, azimuth
+and visibility at each contact, plus the first moonrise and moonset within
+the eclipse, if they occur. A site can see part of the eclipse even when its
+maximum is below the horizon. The horizon is 0° at the Moon's center, with no
+terrain or horizon dip; optional Bennett refraction takes local pressure and
+temperature and changes only the visibility results. The search window
+bounds the global maximum, not the contacts. There is no ephemeris fallback.
+
+The explicit `search_next_local_lunar_eclipse_{tt,ut1}_with_visibility` and
+`search_next_local_solar_eclipse_{tt,ut1}_with_visibility` methods share
+`LocalEclipseVisibility`. `VisibleOnly` requires some visible portion, not a
+visible geometric maximum. `IncludeInvisible` also returns entirely hidden
+events with their geometric contacts. For solar searches, match on
+`LocalSolarEclipseSearchMatch::Visible` or `::Invisible`. The shorter search
+methods still return only visible events.
 
 ## Global solar eclipses
 
@@ -360,6 +396,33 @@ grid, including for its sunrise/sunset branches. The central pass samples
 more densely near the ends and follows the umbra or antumbra as a hybrid
 changes phase. Central horizon caps, half-magnitude lines, lunar limb
 profiles, and filled map polygons are not part of this API.
+
+### Closed map polygons
+
+Use `solar_eclipse_map_tt` or `solar_eclipse_map_ut1` for a filled map. The
+result includes the open `path` and up to three closed rings: the umbra or
+antumbra (`core`), the full partial-visibility footprint (`penumbral`), and
+the 0.5 eclipse magnitude contour (`half_magnitude`). A partial eclipse has
+no core ring. A shallow eclipse may also have no half-magnitude ring.
+
+```rust
+if let Some(map) = eph.solar_eclipse_map_tt(JulianDate::from_jd(2_460_409.26)?, 400)? {
+    if let Some(penumbra) = map.penumbral {
+        for vertex in penumbra.vertices {
+            println!("{}, {}", vertex.unwrapped_longitude_deg, vertex.point.latitude_deg);
+        }
+    }
+}
+```
+
+Rings use Taiyin's geographic boundary order, include the central horizon
+caps where present, and repeat the first geographic vertex at the end.
+Every vertex carries its boundary curve, TT, UT1, and both normalized and
+unwrapped longitude. `crosses_antimeridian` tells a renderer when normalized
+longitudes jump across the date line. For a ring that winds around a pole,
+the last unwrapped longitude can differ from the first by 360°. The API does
+not clip rings into separate antimeridian-safe polygons. It keeps the
+circular lunar limb and the ephemeris already loaded by the caller.
 
 ## Solar eclipse at a site
 
@@ -679,6 +742,15 @@ public path on the same DE441 OPM2 files within **0.42 µs** and
 single-sided penumbral limits, and branches reaching the polar region or
 crossing the antimeridian. It checks the order of the seam connectors too.
 
+The closed map comparison covers seven eclipses (total, annular, two hybrids
+and three partials) at 32–4096 samples, plus a lunation without an eclipse.
+Counts, boundary order, and closing vertices matched across **25,880**
+vertices. Given the same event epochs, TT/UT1 agreed within **42 ns** and
+both coordinates within **1.7 × 10⁻⁸ degrees**. With independently solved
+contacts, the largest difference was **0.536 ms** and **2.19 × 10⁻⁴ degrees**
+on the 2023 annular core boundary, where the two global solvers' C1 epochs
+already differ by 0.534 ms.
+
 ```sh
 c++ -std=c++11 -O3 -DNDEBUG -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
     tests/solar_path_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/luna-solar-path
@@ -742,26 +814,38 @@ positions, since Taiyin's bounded event API can report those as no event.
 Across 145 interior TT/UT1 queries, the largest event-time difference among
 the 144 matches was **0.051 ms**, and one query correctly found no event.
 
-Global lunar eclipse verification uses the same DE441 BSP in Luna and
-the C++ search, with the same shadow/radius and the same ΔT for UT1:
+Global lunar eclipse verification uses the same DE441 OPM2 files (or the
+same original BSP) in Luna and C++, with the same shadow/radius and ΔT:
 
 ```sh
 c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
     tests/lunar_eclipse_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" \
     -o /tmp/luna-eclipse-oracle
-DE441_BSP=/absolute/path/to/de441.bsp LUNA_ECLIPSE_ORACLE=/tmp/luna-eclipse-oracle \
-    cargo test --release --test lunar_eclipse_de441 -- --ignored --nocapture
+export LUNA_ECLIPSE_ORACLE=/tmp/luna-eclipse-oracle
+export DE441_OPM2_SHARD=/absolute/path/to/600y  # sun.opm2, emb.opm2, moon.opm2
+cargo test --release --test lunar_eclipse_de441 same_opm2_matches -- --ignored --nocapture
+cargo test --release --test lunar_eclipse_de441 benchmark_same_opm2 -- --ignored --nocapture
+# Optional comparison on the raw BSP:
+DE441_BSP=/absolute/path/to/de441.bsp \
+    cargo test --release --test lunar_eclipse_de441 same_de441_matches -- --ignored --nocapture
 ```
 
-The tests matched 78 results (28 penumbral, 18 partial, 32 total, including
-repeated events in different time-scale windows). Greatest eclipse differed
-by at most **0.04 ms** and the applicable contacts by **16.0 ms**. The contact
-comparison is against Taiyin's fitted shadow elements, not an estimate of
-observational accuracy. Tests also cover an ordinary full moon, exact
-window endpoints, and missing SPK coverage.
+The same-OPM2 comparison matched 78 results (25 penumbral, 21 partial,
+32 total, including repeated events in different time-scale windows).
+Greatest eclipse differed by at most **2.9 µs**, and ingress/egress contacts
+by at most **0.72 µs**. C++'s cubic contacts differed from its own direct
+roots by up to **16.0 ms**; these are solver differences, not observational
+accuracy. Tests also cover an ordinary full moon, exact window endpoints,
+and missing ephemeris coverage.
 
-Compared with the former Almanac lunar radius, none of these 78 results
-changed classification or greatest-eclipse time. The median absolute
+For 69 consecutive eclipses in the modern interval, the local release
+benchmark (30 warm runs, excluding file load) took a median of **4.5 ms**
+in Rust and **10.4 ms** in C++. The earlier Rust full-moon/direct-contact
+solver took about **276 ms** on the same workload.
+
+In an earlier BSP comparison, switching from the Almanac lunar radius to
+the mean radius changed neither classification nor greatest-eclipse time
+in 78 results. The median absolute
 contact shift was around one second for each contact type. Near a grazing
 boundary the same radius change can move a contact farther: the largest
 shift in this sample was **29.85 s** for the 2027-07-18 penumbral eclipse.

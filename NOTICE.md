@@ -83,11 +83,16 @@ Taiyin's `src/runtime/events/phenomena.cpp`. The Rust interface computes no
 magnitudes and requires a caller-supplied radius. Swiss is used by the test
 oracle only.
 
-The global lunar eclipse shadow geometry and circular-limb radii follow
-Taiyin's `lunar_shadow_geometry.cpp` and eclipse model registry at public
-revision `9505df2`. Luna uses its existing full-moon search and solves the
-contacts directly against the moving shadow. The optional C++ eclipse
-test adapter is a reference only, not a Rust runtime dependency.
+The global lunar eclipse implementation follows Taiyin's Apache-2.0
+`lunar_eclipse_search.cpp`, `lunar_shadow_geometry.cpp`, and eclipse model
+registry: Meeus screening, greatest-eclipse refinement and circular-limb
+contacts from five-point cubic shadow elements. Direct shadow roots and
+the optional C++ adapter are test references only.
+
+Observer-dependent lunar eclipse visibility follows Taiyin's
+`src/runtime/eclipse/local_lunar_eclipse.cpp` under the same terms. Luna's
+bounded search skips invisible events; its test oracle uses the C++ local
+projection with the same ephemeris files.
 
 The global solar eclipse direct solver follows Taiyin's
 `solar_eclipse_besselian_solver.cpp`, `solar_shadow_geometry.cpp` and the
@@ -107,6 +112,10 @@ The geographic solar eclipse center line, shadow limits, and penumbral
 sunrise/sunset curves follow Taiyin's `eclipse_search.cpp`,
 `solar_besselian.cpp`, `solar_route_geometry.cpp`, and `solar_shadow_geometry.cpp`
 at public revision `6870867`, under Apache-2.0.
+
+The solar eclipse map rings, central horizon caps and half-magnitude contours
+follow Taiyin's `src/runtime/eclipse/eclipse_search.cpp` and
+`solar_route_geometry.cpp` at public revision `2cef19b`, under the same terms.
 
 The OPM2 loader follows Taiyin's `src/opm2.cpp` and `src/chebyshev.cpp` under
 the same Apache-2.0 terms, including the packed residual layout, analytic

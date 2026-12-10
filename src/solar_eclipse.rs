@@ -4,10 +4,13 @@ mod local;
 mod route;
 
 pub use local::{
-    LocalSolarEclipse, LocalSolarEclipseContacts, LocalSolarEclipseSearchResult,
-    LocalSolarVisibleMaximum, VisibleLocalSolarContacts,
+    LocalSolarEclipse, LocalSolarEclipseContacts, LocalSolarEclipseSearchMatch,
+    LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum, VisibleLocalSolarContacts,
 };
-pub use route::{SolarEclipseHorizonCurves, SolarEclipsePath, SolarEclipsePathPoint};
+pub use route::{
+    SolarEclipseHorizonCurves, SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge,
+    SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon,
+};
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;

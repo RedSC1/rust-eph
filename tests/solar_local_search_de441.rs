@@ -4,9 +4,113 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use luna_ephemeris::{
-    Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate, LocalSolarVisibleMaximum,
-    SolarEclipseKind,
+    Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate, LocalEclipseVisibility,
+    LocalSolarEclipseSearchMatch, LocalSolarVisibleMaximum, SolarEclipseKind,
 };
+
+#[test]
+#[ignore = "requires DE441 OPM2 and the C++ local eclipse oracle"]
+fn explicit_solar_visibility_matches_cpp() {
+    use LocalEclipseVisibility::*;
+    use LocalSolarEclipseSearchMatch::*;
+    let cases = [
+        (
+            2_460_405.0,
+            2_460_412.0,
+            -0.1276_f64,
+            51.5072_f64,
+            0.0,
+            8,
+            false,
+        ),
+        (2_460_405.0, 2_460_412.0, -0.1276, 51.5072, 0.0, 9, false),
+        (2_460_405.0, 2_460_780.0, -0.1276, 51.5072, 0.0, 7, true),
+        (2_457_090.0, 2_457_103.0, -53.67, 66.94, 20.0, 6, true),
+        (2_457_090.0, 2_457_103.0, -53.67, 66.94, 20.0, 9, true),
+    ];
+    let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
+    let paths = ["sun", "emb", "moon"].map(|name| root.join(format!("{name}.opm2")));
+    let mut eph = Ephemeris::load_opm2_parts(paths, JplRelease::De441).unwrap();
+    let mut oracle = Command::new(std::env::var_os("LUNA_SOLAR_LOCAL_ORACLE").unwrap())
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = oracle.stdin.take().unwrap();
+    for &(start, _, lon, lat, height, mode, _) in &cases {
+        let (day, fraction) = JulianDate::from_jd(start).unwrap().parts();
+        writeln!(input, "{mode} {day} {fraction:.17e} {lon} {lat} {height}").unwrap();
+    }
+    drop(input);
+    let output = oracle.wait_with_output().unwrap();
+    assert!(output.status.success(), "C++ oracle {}", output.status);
+    let mut lines = std::str::from_utf8(&output.stdout).unwrap().lines();
+    let mut worst = 0_f64;
+    for (start, end, lon, lat, height, mode, visible) in cases {
+        let start = JulianDate::from_jd(start).unwrap();
+        let end = JulianDate::from_jd(end).unwrap();
+        let observer = GeodeticObserver::wgs84(lon.to_radians(), lat.to_radians(), height);
+        let filter = if mode >= 8 {
+            IncludeInvisible
+        } else {
+            VisibleOnly
+        };
+        let search = if mode % 2 == 1 {
+            Ephemeris::search_next_local_solar_eclipse_ut1_with_visibility
+        } else {
+            Ephemeris::search_next_local_solar_eclipse_tt_with_visibility
+        };
+        let e = search(&mut eph, start, end, observer, filter)
+            .unwrap()
+            .unwrap();
+        let (geo, v) = match e {
+            Visible(result) => {
+                if lon == -53.67 {
+                    assert!(result.visible_maximum > result.geometric.maximum);
+                    assert!(
+                        result.visible_contacts.c1.is_none()
+                            && result.visible_contacts.c4.is_some()
+                    );
+                }
+                (result.geometric, Some(result.visible_maximum))
+            }
+            Invisible(geo) => {
+                assert!(search(&mut eph, start, end, observer, VisibleOnly)
+                    .unwrap()
+                    .is_none());
+                (geo, None)
+            }
+        };
+        assert_eq!(v.is_some(), visible);
+        let values: Vec<f64> = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        assert_eq!(values.len(), 4);
+        for (actual, expected) in [
+            Some(geo.maximum),
+            v,
+            Some(geo.contacts.c1),
+            Some(geo.contacts.c4),
+        ]
+        .into_iter()
+        .zip(values)
+        {
+            if let Some(actual) = actual {
+                let diff = (actual.seconds_since(start) - expected).abs();
+                assert!(diff < 0.0003, "mode {mode}, lon {lon}: {diff} seconds");
+                worst = worst.max(diff);
+            } else {
+                assert!(expected.is_nan());
+            }
+        }
+    }
+    assert!(lines.next().is_none());
+    println!("Explicit local solar: maximum C++/Rust time difference {worst:.9} s");
+}
 
 #[test]
 #[ignore = "requires the J2000 DE441 OPM2 shard and the separately built C++ local eclipse oracle"]

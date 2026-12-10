@@ -15,7 +15,12 @@ pub struct SolarEclipseHorizonCurves {
     pub sunset_b: Vec<SolarEclipsePathPoint>,
 }
 
-fn horizon_point(sample: &RouteSample, ratio: f64, root: EllipseRoot) -> Option<Geo> {
+pub(super) fn horizon_point(
+    sample: &RouteSample,
+    ratio: f64,
+    root: EllipseRoot,
+    radius: f64,
+) -> Option<Geo> {
     let frame = sample.frame;
     let (mut point, mut distance) = (sample.axis, 0.0);
     // The line is normal to the shadow velocity relative to Earth at the
@@ -24,7 +29,7 @@ fn horizon_point(sample: &RouteSample, ratio: f64, root: EllipseRoot) -> Option<
         let [vx, vy] = frame.relative_velocity(point, sample.velocity);
         (point, distance) = projected_ellipse_line(sample.axis, [vy, -vx], ratio, root)?;
     }
-    if distance > sample.e.l1 {
+    if distance > radius {
         return None;
     }
     frame.geodetic_on_limb(point)
@@ -43,6 +48,7 @@ impl HorizonSweep {
         sample: &RouteSample,
         tt: JulianDate,
         peak: JulianDate,
+        radius: f64,
     ) -> Result<(), Error> {
         let ratio = sample.frame.projected_axis_ratio();
         for (i, (root, sunrise, sunset)) in [
@@ -60,7 +66,7 @@ impl HorizonSweep {
         .into_iter()
         .enumerate()
         {
-            if let Some(geo) = horizon_point(sample, ratio, root) {
+            if let Some(geo) = horizon_point(sample, ratio, root, radius) {
                 let branch = if self.in_sunset[i] {
                     sunset
                 } else {

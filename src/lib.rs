@@ -26,7 +26,10 @@ mod time;
 pub use apparent::{ApparentPosition, FramedApparentPosition};
 pub use frames::{ApparentFrame, NutationModel, PrecessionModel};
 pub use houses::{HouseChart, HouseGeometry, HousePosition, HouseSystem};
-pub use lunar_eclipse::{LunarEclipse, LunarEclipseContacts, LunarEclipseKind};
+pub use lunar_eclipse::{
+    LocalLunarEclipse, LocalLunarEclipseContact, LocalLunarEclipseContacts, LunarEclipse,
+    LunarEclipseContacts, LunarEclipseKind,
+};
 pub use lunar_events::{LunarNode, LunarPhase};
 pub use lunar_points::{LunarPoint, LunarPointFrame, LunarPointPosition};
 pub use observer::{EarthRotationCorrections, GeodeticObserver, HorizontalPosition};
@@ -37,11 +40,23 @@ pub use rise_set::{
 };
 pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition};
 pub use solar_eclipse::{
-    LocalSolarEclipse, LocalSolarEclipseContacts, LocalSolarEclipseSearchResult,
-    LocalSolarVisibleMaximum, SolarEclipse, SolarEclipseContacts, SolarEclipseHorizonCurves,
-    SolarEclipseKind, SolarEclipsePath, SolarEclipsePathPoint, VisibleLocalSolarContacts,
+    LocalSolarEclipse, LocalSolarEclipseContacts, LocalSolarEclipseSearchMatch,
+    LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum, SolarEclipse, SolarEclipseContacts,
+    SolarEclipseHorizonCurves, SolarEclipseKind, SolarEclipseMap, SolarEclipseMapBounds,
+    SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint,
+    SolarEclipsePolygon, VisibleLocalSolarContacts,
 };
 pub use time::JulianDate;
+
+/// Horizon filter shared by the explicit local solar and lunar searches.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LocalEclipseVisibility {
+    /// The observer can see at least part of the eclipse.
+    #[default]
+    VisibleOnly,
+    /// Keep events entirely below the horizon as well.
+    IncludeInvisible,
+}
 
 use std::fmt;
 use std::io;

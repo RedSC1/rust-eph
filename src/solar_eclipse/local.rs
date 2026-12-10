@@ -4,7 +4,8 @@ mod horizon;
 mod search;
 
 pub use search::{
-    LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum, VisibleLocalSolarContacts,
+    LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum,
+    VisibleLocalSolarContacts,
 };
 
 use std::f64::consts::{FRAC_PI_2, PI};

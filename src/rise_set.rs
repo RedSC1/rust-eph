@@ -94,7 +94,7 @@ pub struct SolarRiseSet {
 }
 
 impl HorizonOptions {
-    fn geometric_threshold(self) -> Result<f64, Error> {
+    pub(crate) fn geometric_threshold(self) -> Result<f64, Error> {
         let threshold = self.horizon_altitude_rad;
         if !(-FRAC_PI_2 < threshold && threshold < FRAC_PI_2)
             || matches!(self.disc, Disc::UpperLimb { radius_km } if !radius_km.is_finite() || radius_km <= 0.0)
@@ -150,6 +150,15 @@ impl HorizonOptions {
                             .to_radians()
                 }
             }
+        }
+    }
+
+    /// Forward observed altitude, with Taiyin's no-correction region below -1°.
+    pub(crate) fn observed_altitude(self, geometric: f64) -> f64 {
+        if geometric < BENNETT_MIN_TRUE_RAD {
+            geometric
+        } else {
+            self.apparent(geometric)
         }
     }
 

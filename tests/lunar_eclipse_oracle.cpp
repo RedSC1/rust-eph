@@ -1,4 +1,4 @@
-// Test-only reference using the same source DE441 SPK as Luna.
+// Test-only reference using the same strict DE441 SPK or OPM2 as Luna.
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"
 #include "taiyin/runtime/eclipse_search.h"
@@ -10,6 +10,7 @@
 #include "runtime/eclipse/solar_shadow_geometry.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -145,21 +146,27 @@ static void print_solar_row(const NativeCalcContext& ctx, std::uint32_t kind,
 
 int main(int argc, char** argv) {
     if (argc != 2 && argc != 3) return 1;
+    const std::string mode = argc == 3 ? argv[2] : "";
     const bool solar_direct = argc == 3 && std::string(argv[2]) == "--solar";
     const bool solar = solar_direct || (argc == 3 && std::string(argv[2]) == "--solar-public");
-    const bool lunar_direct = argc == 3 && std::string(argv[2]) == "--lunar-direct";
-    if (argc == 3 && !solar && !lunar_direct) return 1;
+    const bool benchmark = mode == "--lunar-opm2-bench";
+    const bool opm2 = benchmark || mode == "--lunar-opm2";
+    const bool lunar_direct = mode == "--lunar-direct" || mode == "--lunar-opm2";
+    if (argc == 3 && !solar && !lunar_direct && !benchmark) return 1;
     EphemerisRuntimeConfig config;
-    const char* paths[] = {argv[1]};
+    const std::string root = argv[1];
+    const std::string sun = root + "/sun.opm2", emb = root + "/emb.opm2", moon = root + "/moon.opm2";
+    const char* paths[] = {opm2 ? sun.c_str() : argv[1], emb.c_str(), moon.c_str()};
     config.source_paths = paths;
-    config.source_path_count = 1;
+    config.source_path_count = opm2 ? 3 : 1;
     config.load_packaged_data = false;
     config.load_builtin_eop = false;
     if (!initialize_global_ephemeris_runtime(config)) return 2;
     NativeCalcContext ctx;
     if (native_context_set_geocentric_observer(&ctx, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB) != TAIYIN_STATUS_OK
         || native_context_use_solar_deflector(&ctx) != TAIYIN_STATUS_OK
-        || native_context_set_route_rule(&ctx, TAIYIN_EPHEMERIS_ROUTE_SPK) != TAIYIN_STATUS_OK
+        || native_context_set_route_rule(&ctx, opm2 ? TAIYIN_EPHEMERIS_ROUTE_OPM2
+                                                    : TAIYIN_EPHEMERIS_ROUTE_SPK) != TAIYIN_STATUS_OK
         || native_context_set_delta_t_model(&ctx, dispatch::DELTA_T_ESTIMATED_DEFAULT,
             dispatch::EPHEMERIS_FAMILY_DE441) != TAIYIN_STATUS_OK) return 3;
     constexpr int tide_id = 1701;
@@ -173,6 +180,30 @@ int main(int argc, char** argv) {
     ctx.model_context.precession_model_id = dispatch::PRECESSION_VONDRAK2011;
     ctx.model_context.nutation_model_id = dispatch::NUTATION_IAU2000B;
     std::cout << std::setprecision(17);
+    if (benchmark) {
+        using Clock = std::chrono::steady_clock;
+        int64_t day;
+        double fraction;
+        size_t count, runs;
+        if (!(std::cin >> day >> fraction >> count >> runs) || !count || !runs) return 6;
+        double checksum = 0;
+        for (size_t run = 0; run <= runs; ++run) {
+            SplitJulianDate cursor(day, fraction);
+            const auto begin = Clock::now();
+            for (size_t i = 0; i < count; ++i) {
+                LunarEclipseResult eclipse;
+                const auto status = search_next_lunar_eclipse_tt(
+                    &ctx, cursor, 0, TAIYIN_ECLIPSE_INCLUDE_CONTACTS, &eclipse, nullptr);
+                if (status != TAIYIN_STATUS_OK || eclipse.maximum_jd_tt <= cursor) return 7;
+                cursor = eclipse.maximum_jd_tt;
+                checksum += eclipse.penumbral_magnitude;
+            }
+            const auto elapsed = Clock::now() - begin;
+            if (run > 0) std::cout << std::chrono::duration<double, std::milli>(elapsed).count() << ' ';
+        }
+        std::cout << checksum << '\n';
+        return 0;
+    }
     constexpr size_t cap = 256;
     LunarEclipseResult tt_results[cap];
     LunarEclipseResultUt ut_results[cap];

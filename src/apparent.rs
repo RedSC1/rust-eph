@@ -155,6 +155,43 @@ impl Ephemeris {
         Err(Error::LightTimeDidNotConverge)
     }
 
+    // Position-only pair used by Taiyin's lunar-shadow sampler. Both bodies
+    // share the observer, solar deflector and reception-TT output matrix;
+    // each still gets its own exact light-time evaluation.
+    pub(crate) fn lunar_shadow_apparent_pair_au(
+        &mut self,
+        tt: JulianDate,
+    ) -> Result<[Vector; 2], Error> {
+        let reception = tdb_from_tt(tt);
+        let earth = self.state_at_epoch(EARTH, SSB, reception)?;
+        let sun = self.state_at_epoch(SUN, SSB, reception)?.position_km;
+        let from_sun = sub(earth.position_km, sun);
+        let mut positions_au = [[0.0; 3]; 2];
+        for (position_au, target) in positions_au.iter_mut().zip(ECLIPSE_TARGETS) {
+            let body = if target == SUN {
+                sun
+            } else {
+                self.state_at_epoch(target, SSB, reception)?.position_km
+            };
+            let (source, p, distance, _) = self.astrometric_direction(
+                target,
+                reception,
+                earth.position_km,
+                sub(body, earth.position_km),
+            )?;
+            let direction = correct_apparent_direction(
+                p,
+                source,
+                from_sun,
+                earth.velocity_km_s,
+                target != SUN,
+            )?;
+            *position_au = scale(direction, distance / AU_KM);
+        }
+        let rotation = self.of_date_rotations(tt);
+        Ok(positions_au.map(|p| rotation.rotate(ApparentFrame::TrueEclipticOfDate, p)))
+    }
+
     pub(crate) fn eclipse_geometric<const N: usize>(
         &mut self,
         tt: JulianDate,

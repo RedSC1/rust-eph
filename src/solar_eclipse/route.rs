@@ -1,9 +1,16 @@
-//! The center, shadow-limit and penumbral horizon layers of Taiyin's route curves.
+//! Geographic curves of Taiyin's solar eclipse routes.
 
+mod core_horizon;
 mod horizon;
+mod map;
 
 use horizon::HorizonSweep;
 pub use horizon::SolarEclipseHorizonCurves;
+use map::MapLayers;
+pub use map::{
+    SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapVertex,
+    SolarEclipsePolygon,
+};
 
 use std::f64::consts::{PI, TAU};
 
@@ -222,13 +229,17 @@ fn push(
     tt: JulianDate,
     geo: Geo,
 ) -> Result<(), Error> {
-    points.push(SolarEclipsePathPoint {
+    points.push(path_point(eph, tt, geo)?);
+    Ok(())
+}
+
+fn path_point(eph: &Ephemeris, tt: JulianDate, geo: Geo) -> Result<SolarEclipsePathPoint, Error> {
+    Ok(SolarEclipsePathPoint {
         jd_tt: tt,
         jd_ut1: eph.tt_to_ut1(tt)?,
         latitude_deg: geo.lat * 180.0 / PI,
         longitude_deg: degrees_normalized(geo.lon * 180.0 / PI + 180.0) - 180.0,
-    });
-    Ok(())
+    })
 }
 
 fn append_limit(
@@ -330,6 +341,48 @@ impl RouteSample {
     }
 }
 
+#[derive(Default)]
+struct WideBoundary {
+    north: Vec<SolarEclipsePathPoint>,
+    south: Vec<SolarEclipsePathPoint>,
+    horizon: SolarEclipseHorizonCurves,
+}
+
+#[derive(Default)]
+struct WideSweep {
+    north: Vec<SolarEclipsePathPoint>,
+    south: Vec<SolarEclipsePathPoint>,
+    north_state: Option<bool>,
+    south_state: Option<bool>,
+    horizon: HorizonSweep,
+}
+
+impl WideSweep {
+    fn sample(
+        &mut self,
+        eph: &Ephemeris,
+        sample: &RouteSample,
+        tt: JulianDate,
+        peak: JulianDate,
+        radius: f64,
+    ) -> Result<(), Error> {
+        self.horizon.sample(eph, sample, tt, peak, radius)?;
+        let north = sample.limit(radius, 1.0, &mut self.north_state);
+        let south = sample.limit(radius, -1.0, &mut self.south_state);
+        append_limit(eph, &mut self.north, tt, north)?;
+        append_limit(eph, &mut self.south, tt, south)
+    }
+
+    fn finish(self) -> WideBoundary {
+        let horizon = self.horizon.finish(&self.north, &self.south);
+        WideBoundary {
+            north: self.north,
+            south: self.south,
+            horizon,
+        }
+    }
+}
+
 impl Ephemeris {
     /// Center line, shadow limits and penumbral sunrise/sunset curves for the
     /// lunation of `near_tt`. Use a time close to greatest eclipse, such as
@@ -344,6 +397,16 @@ impl Ephemeris {
         near_tt: JulianDate,
         samples: usize,
     ) -> Result<Option<SolarEclipsePath>, Error> {
+        self.solar_route_event(near_tt, samples)?
+            .map(|eclipse| self.solar_route_curves(eclipse, samples))
+            .transpose()
+    }
+
+    fn solar_route_event(
+        &mut self,
+        near_tt: JulianDate,
+        samples: usize,
+    ) -> Result<Option<SolarEclipse>, Error> {
         if !(32..=4096).contains(&samples) {
             return Err(Error::InvalidSolarRouteSampleCount);
         }
@@ -351,16 +414,22 @@ impl Ephemeris {
         if !meeus_filter(k) {
             return Ok(None);
         }
-        let Some(eclipse) = self.solve_solar_seed(meeus_solar_seed(k)?, None)? else {
-            return Ok(None);
-        };
-        self.solar_route_curves(eclipse, samples).map(Some)
+        self.solve_solar_seed(meeus_solar_seed(k)?, None)
     }
 
     fn solar_route_curves(
         &mut self,
         eclipse: SolarEclipse,
         samples: usize,
+    ) -> Result<SolarEclipsePath, Error> {
+        self.solar_route_layers(eclipse, samples, None)
+    }
+
+    fn solar_route_layers(
+        &mut self,
+        eclipse: SolarEclipse,
+        samples: usize,
+        mut map: Option<&mut MapLayers>,
     ) -> Result<SolarEclipsePath, Error> {
         let peak = eclipse.maximum;
         let (start, end) = match (eclipse.contacts.c1, eclipse.contacts.c4) {
@@ -385,30 +454,40 @@ impl Ephemeris {
             Ok((pair, self.greenwich_apparent_sidereal_time(ut1, tt)))
         })?;
 
+        // C++ uses the P1–P4 span and uniform sampling for the wide layers.
+        // Each limit tracks its own intersections, without the core's swap.
+        let wide_sweep = || WideSweep {
+            north: Vec::with_capacity(samples + 2),
+            south: Vec::with_capacity(samples + 2),
+            ..WideSweep::default()
+        };
+        let mut penumbra = wide_sweep();
+        let mut half = map.as_ref().map(|_| wide_sweep());
+        for tt in padded_epochs(wide_start, wide_end, samples, GridSpacing::Uniform)? {
+            let tt = tt?;
+            let sample = RouteSample::at(self, &polynomial, peak, tt)?;
+            penumbra.sample(self, &sample, tt, peak, sample.e.l1)?;
+            if let Some(half) = &mut half {
+                half.sample(self, &sample, tt, peak, 0.5 * (sample.e.l1 + sample.e.l2))?;
+            }
+        }
+        let WideBoundary {
+            north,
+            south,
+            horizon,
+        } = penumbra.finish();
         let mut path = SolarEclipsePath {
             kind: eclipse.kind,
             center_line: Vec::new(),
             north_limit: Vec::new(),
             south_limit: Vec::new(),
-            penumbral_north_limit: Vec::with_capacity(samples + 2),
-            penumbral_south_limit: Vec::with_capacity(samples + 2),
-            penumbral_horizon: SolarEclipseHorizonCurves::default(),
+            penumbral_north_limit: north,
+            penumbral_south_limit: south,
+            penumbral_horizon: horizon,
         };
-        // C++ uses the P1–P4 span and uniform sampling for the wide layers.
-        // Each limit tracks its own intersections, without the core's swap.
-        let (mut penumbral_north_state, mut penumbral_south_state) = (None, None);
-        let mut horizon = HorizonSweep::default();
-        for tt in padded_epochs(wide_start, wide_end, samples, GridSpacing::Uniform)? {
-            let tt = tt?;
-            let sample = RouteSample::at(self, &polynomial, peak, tt)?;
-            horizon.sample(self, &sample, tt, peak)?;
-            let north = sample.limit(sample.e.l1, 1.0, &mut penumbral_north_state);
-            let south = sample.limit(sample.e.l1, -1.0, &mut penumbral_south_state);
-            append_limit(self, &mut path.penumbral_north_limit, tt, north)?;
-            append_limit(self, &mut path.penumbral_south_limit, tt, south)?;
+        if let (Some(layers), Some(half)) = (map.as_deref_mut(), half) {
+            layers.half = half.finish();
         }
-        path.penumbral_horizon =
-            horizon.finish(&path.penumbral_north_limit, &path.penumbral_south_limit);
         if eclipse.kind == SolarEclipseKind::Partial {
             return Ok(path);
         }
@@ -470,6 +549,23 @@ impl Ephemeris {
         ] {
             points.sort_by(|a, b| a.jd_tt.partial_cmp(&b.jd_tt).expect("finite Julian dates"));
         }
+        if let Some(layers) = map {
+            if path.north_limit.len() >= 2 && path.south_limit.len() >= 2 {
+                let north = &path.north_limit;
+                let south = &path.south_limit;
+                layers.core_begin =
+                    core_horizon::cap(self, &polynomial, peak, start, samples, south[0], north[0])?;
+                layers.core_end = core_horizon::cap(
+                    self,
+                    &polynomial,
+                    peak,
+                    end,
+                    samples,
+                    north[north.len() - 1],
+                    south[south.len() - 1],
+                )?;
+            }
+        }
         Ok(path)
     }
 
@@ -484,5 +580,7 @@ impl Ephemeris {
     }
 }
 
+#[cfg(test)]
+mod map_tests;
 #[cfg(test)]
 mod tests;

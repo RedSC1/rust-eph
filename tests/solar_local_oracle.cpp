@@ -122,7 +122,29 @@ int main(int argc, char** argv) {
 
         const SplitJulianDate seed(day, fraction);
         const uint64_t contacts = TAIYIN_ECLIPSE_INCLUDE_CONTACTS;
-        if (mode == 5) {
+        if (mode >= 6 && mode <= 9) {
+            const auto visibility = mode >= 8 ? LocalEclipseVisibility::IncludeInvisible
+                                              : LocalEclipseVisibility::VisibleOnly;
+            if (mode & 1) {
+                LocalSolarEclipseSearchResultUt out;
+                const auto status = search_next_local_solar_eclipse_ut_with_visibility(
+                    &context, seed, 0, contacts, visibility, &out, nullptr);
+                if (status != TAIYIN_STATUS_OK) return 12;
+                std::cout << (out.geometric.maximum_jd_ut - seed) * 86400.0 << ' '
+                    << (out.visible_maximum_jd_ut - seed) * 86400.0 << ' '
+                    << (out.geometric.contact_jd_ut[TAIYIN_LOCAL_SOLAR_CONTACT_C1] - seed) * 86400.0 << ' '
+                    << (out.geometric.contact_jd_ut[TAIYIN_LOCAL_SOLAR_CONTACT_C4] - seed) * 86400.0 << '\n';
+            } else {
+                LocalSolarEclipseSearchResult out;
+                const auto status = search_next_local_solar_eclipse_tt_with_visibility(
+                    &context, seed, 0, contacts, visibility, &out, nullptr);
+                if (status != TAIYIN_STATUS_OK) return 13;
+                std::cout << (out.geometric.maximum_jd_tt - seed) * 86400.0 << ' '
+                    << (out.visible_maximum_jd_tt - seed) * 86400.0 << ' '
+                    << (out.geometric.contact_jd_tt[TAIYIN_LOCAL_SOLAR_CONTACT_C1] - seed) * 86400.0 << ' '
+                    << (out.geometric.contact_jd_tt[TAIYIN_LOCAL_SOLAR_CONTACT_C4] - seed) * 86400.0 << '\n';
+            }
+        } else if (mode == 5) {
             LocalSolarEclipseResultUt out{};
             const auto status = search_next_local_solar_eclipse_ut(&context, seed, 0, contacts, &out, nullptr);
             const int failure = emit_search(status, out, context, seed, out.maximum_jd_ut, out.contact_jd_ut,
