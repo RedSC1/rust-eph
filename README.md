@@ -189,6 +189,21 @@ if let RiseSetOutcome::Found(sunrise) = eph.search_rise_set_ut1(10, ut1, end, si
 let upper = eph.search_meridian_transit_ut1(10, ut1, end, site, TransitKind::Upper)?;
 ```
 
+To get sunrise and sunset together in a 24-hour window centered on a UT1
+date, use Taiyin's two-step solar fast path:
+
+```rust
+let center_ut1 = ut1.add_seconds(43_200.0)?;
+let day = eph.solar_rise_set_fast_ut1(center_ut1, site, horizon)?;
+println!("Sunrise: {:?}, sunset: {:?}", day.rise_ut1, day.set_ut1);
+```
+
+This fast method normally needs four solar position evaluations for the pair
+(six with refraction). It approximates the observed direction by applying
+site parallax after the geocentric apparent solve. For the full topocentric
+calculation or a non-daily window, use `search_rise_set_ut1` above. Difficult
+windows use the bounded search with the same ephemeris.
+
 Searches return the first requested event in `(start, end]`. They use the
 same topocentric pipeline, supplied site and selected DE solution's TT−UT1
 preset. Sites with additional Earth rotation corrections keep that sample

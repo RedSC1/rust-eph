@@ -82,6 +82,7 @@ impl HorizonGeometry {
 
 struct ObserverAtEpoch {
     icrf: State,
+    position_equator_km: Vector,
     east_north_up: [Vector; 3], // local basis expressed in the true equator
 }
 
@@ -141,6 +142,7 @@ impl ObserverAtEpoch {
                 position_km: rotations.true_equator_to_icrf(p),
                 velocity_km_s: rotations.true_equator_to_icrf(v),
             },
+            position_equator_km: p,
             east_north_up: [
                 to_equator([-slon, clon, 0.0]),
                 to_equator([-slat * clon, -slat * slon, clat]),
@@ -164,6 +166,32 @@ fn horizontal_angles([east, north, up]: Vector) -> (Option<f64>, f64) {
 }
 
 impl Ephemeris {
+    /// Fast solar horizon geometry follows Taiyin's Fast2 approximation:
+    /// rotate the geocentric apparent Sun, apply parallax, then project the
+    /// daily-motion derivative. The full observed API uses a site offset
+    /// inside the apparent-position solve instead.
+    pub(crate) fn fast_solar_horizon_sample(
+        &mut self,
+        ut1: JulianDate,
+        tt: JulianDate,
+        observer: GeodeticObserver,
+    ) -> Result<(f64, f64, f64), Error> {
+        let site = ObserverAtEpoch::new(observer, ut1, self.of_date_rotations(tt))?;
+        let sun =
+            self.apparent_tt_in_frame(crate::apparent::SUN, tt, ApparentFrame::TrueEquatorOfDate)?;
+        let topocentric =
+            std::array::from_fn::<_, 3, _>(|i| sun.position_km[i] - site.position_equator_km[i]);
+        let range = topocentric[0].hypot(topocentric[1]).hypot(topocentric[2]);
+        let up = site.east_north_up[2];
+        let altitude = (dot(up, topocentric) / range).clamp(-1., 1.).asin();
+        let slope = -TAU * (up[1] * topocentric[0] - up[0] * topocentric[1])
+            / (range * altitude.cos().max(1e-12));
+        if !(range > 0. && altitude.is_finite() && slope.is_finite()) {
+            return Err(Error::UndefinedDirection);
+        }
+        Ok((altitude, range, slope))
+    }
+
     /// Topocentric apparent place with explicit UT1 (rotation) and TT
     /// (ephemeris and orientation). The two dates must describe one instant.
     /// Uses the same light-time and Sun-deflection pipeline as geocentric

@@ -565,6 +565,15 @@ pub(crate) struct Set {
 struct Leg<'a>(&'a File, f64);
 
 impl Set {
+    // The daily horizon predictor assumes a continuous ephemeris. A file
+    // edge can change the winning source (internal Chebyshev seams cannot).
+    pub(crate) fn has_file_boundary(&self, lo: JulianDate, hi: JulianDate) -> bool {
+        self.files.values().flatten().any(|file| {
+            let (start, end) = file.coverage;
+            (lo <= start && start <= hi) || (lo <= end && end <= hi)
+        })
+    }
+
     pub(crate) fn open<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Result<Self, Error> {
         let mut files = BTreeMap::<i32, Vec<File>>::new();
         for path in paths {

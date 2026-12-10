@@ -6,10 +6,10 @@ use super::{
 };
 use crate::apparent::SUN;
 use crate::solar_eclipse::CorrectionSeries;
+use crate::solar_horizon_seed::{solar_horizon_seed, SolarHorizonSeed};
 use crate::{ApparentFrame, Ephemeris, Error, JulianDate};
 use std::f64::consts::{PI, TAU};
 
-const TROPICAL_YEAR: f64 = 365.2422;
 const RESIDUAL_TOL: f64 = 1e-10;
 
 #[derive(Clone, Copy, Default)]
@@ -83,26 +83,14 @@ enum Seed {
 }
 
 fn estimated_hour(tt: JulianDate, latitude: f64, direction: Direction) -> Seed {
-    let (day, fraction) = tt.parts();
-    let d = (((day - 2_451_545) as f64) + fraction).rem_euclid(TROPICAL_YEAR);
-    let phase = (d - 80.0) / TROPICAL_YEAR * TAU;
-    let dec = 0.409092804222 * phase.sin();
-    let divisor = latitude.cos() * dec.cos();
-    if !divisor.is_finite() || divisor.abs() < 1e-12 {
-        return Seed::Undefined;
+    match solar_horizon_seed(tt, latitude, 0.0) {
+        SolarHorizonSeed::Crosses {
+            equation_of_time_hours,
+            hour_angle_hours,
+        } => Seed::Hour((12.0 - equation_of_time_hours) - direction.orient(hour_angle_hours)),
+        SolarHorizonSeed::Polar => Seed::Polar,
+        SolarHorizonSeed::Undefined => Seed::Undefined,
     }
-    let cos_h = -latitude.sin() * dec.sin() / divisor;
-    if !cos_h.is_finite() {
-        return Seed::Undefined;
-    }
-    if cos_h.abs() > 1.0 {
-        return Seed::Polar;
-    }
-    let b = TAU * (d - 81.0) / 364.0;
-    let eqtime = 9.87 * (2.0 * b).sin() - 7.53 * b.cos() - 1.5 * b.sin();
-    let noon = 12.0 - eqtime / 60.0;
-    let hours = cos_h.acos() * 12.0 / PI;
-    Seed::Hour(noon - direction.orient(hours))
 }
 
 fn sun_exact(eph: &mut Ephemeris, tt: JulianDate) -> Result<[f64; 3], Error> {

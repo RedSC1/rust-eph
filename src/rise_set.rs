@@ -1,8 +1,9 @@
 //! Bounded UT1 searches for horizon crossings and meridian transits.
 
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::event_root::{next_epoch, refine_root, require_interval, sample, Evaluator, Sample};
+use crate::solar_horizon_seed::{solar_horizon_seed, SolarHorizonSeed};
 use crate::{Ephemeris, Error, GeodeticObserver, HorizontalPosition, JulianDate};
 
 pub const SUN_MEAN_RADIUS_KM: f64 = 695_700.0;
@@ -84,6 +85,14 @@ pub struct MeridianTransit {
     pub center: HorizontalPosition,
 }
 
+/// Sun crossings in a 24-hour window. `None` means no crossing in that
+/// direction, which also covers polar day and polar night.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarRiseSet {
+    pub rise_ut1: Option<JulianDate>,
+    pub set_ut1: Option<JulianDate>,
+}
+
 impl HorizonOptions {
     fn geometric_threshold(self) -> Result<f64, Error> {
         let threshold = self.horizon_altitude_rad;
@@ -159,6 +168,149 @@ impl HorizonOptions {
 }
 
 impl Ephemeris {
+    /// Taiyin's paired solar Fast2 method. Searches `(center_ut1 - 12 h,
+    /// center_ut1 + 12 h]`. The normal path uses two position evaluations
+    /// per event (three with refraction); uncertain cases use the bounded
+    /// horizon search with the same ephemeris and options. Use
+    /// [`Self::search_rise_set_ut1`] for full topocentric accuracy or for a
+    /// different window.
+    pub fn solar_rise_set_fast_ut1(
+        &mut self,
+        center_ut1: JulianDate,
+        observer: GeodeticObserver,
+        options: HorizonOptions,
+    ) -> Result<SolarRiseSet, Error> {
+        const DAY: f64 = 86400.;
+        options.geometric_threshold()?;
+        let start = center_ut1.add_seconds(-DAY * 0.5)?;
+        let end = center_ut1.add_seconds(DAY * 0.5)?;
+        let mut one = |direction| {
+            if observer.latitude_rad.abs() <= 65_f64.to_radians() {
+                match self.solar_fast2_event(start, end, observer, options, direction) {
+                    Ok(Some(t)) => return Ok(Some(t)),
+                    Ok(None) | Err(Error::OutOfCoverage(_)) => (),
+                    Err(err) => return Err(err),
+                }
+            }
+            match self.search_rise_set_ut1(
+                crate::apparent::SUN,
+                start,
+                end,
+                observer,
+                direction,
+                options,
+            )? {
+                RiseSetOutcome::Found(event) => Ok(Some(event.ut1)),
+                _ => Ok(None),
+            }
+        };
+        Ok(SolarRiseSet {
+            rise_ut1: one(RiseSet::Rise)?,
+            set_ut1: one(RiseSet::Set)?,
+        })
+    }
+
+    fn solar_fast2_event(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        options: HorizonOptions,
+        direction: RiseSet,
+    ) -> Result<Option<JulianDate>, Error> {
+        const DAY: f64 = 86400.;
+        let start_tt = self.ut1_to_tt(start)?;
+        let end_tt = self.ut1_to_tt(end)?;
+        if !observer.longitude_rad.is_finite() {
+            return Err(Error::InvalidObserver);
+        }
+        let offset = (observer.longitude_rad / TAU).rem_euclid(1.) * DAY;
+        let (day, fraction) = start_tt.add_seconds(offset)?.parts();
+        let noon_index = day + (fraction + 0.5).floor() as i64;
+        let lat = observer.latitude_rad;
+        let seed = |index| -> Result<Option<JulianDate>, Error> {
+            let noon = JulianDate::from_parts(index, 0.)?.add_seconds(-offset)?;
+            let SolarHorizonSeed::Crosses {
+                equation_of_time_hours,
+                hour_angle_hours,
+            } = solar_horizon_seed(noon, lat, options.horizon_altitude_rad)
+            else {
+                return Ok(None);
+            };
+            let signed_angle = if direction == RiseSet::Rise {
+                -hour_angle_hours
+            } else {
+                hour_angle_hours
+            };
+            let hour = -equation_of_time_hours + signed_angle;
+            Ok(Some(noon.add_seconds(hour * 3600.)?))
+        };
+        let Some(first) = seed(noon_index)? else {
+            return Ok(None);
+        };
+        let past = start_tt.seconds_since(first);
+        let mut solve = |mut t: JulianDate| -> Result<Option<JulianDate>, Error> {
+            let refract = options.refraction != Refraction::None;
+            for _ in 0..if refract { 3 } else { 2 } {
+                if t < start_tt || t > end_tt {
+                    return Ok(None);
+                }
+                let ut = self.tt_to_ut1(t)?;
+                let (altitude, distance, slope) =
+                    self.fast_solar_horizon_sample(ut, t, observer)?;
+                let limb = options.geometric_limb(HorizontalPosition {
+                    altitude_rad: altitude,
+                    distance_km: distance,
+                    azimuth_rad: None,
+                    light_time_seconds: 0.,
+                })?;
+                let apparent = |a: f64| {
+                    if refract && a >= BENNETT_MIN_TRUE_RAD {
+                        options.apparent(a)
+                    } else {
+                        a
+                    }
+                };
+                let derivative = if refract {
+                    (apparent(limb + 1e-5) - apparent(limb - 1e-5)) / 2e-5
+                } else {
+                    1.
+                };
+                let slope = slope * derivative;
+                let oriented = if direction == RiseSet::Rise {
+                    slope
+                } else {
+                    -slope
+                };
+                let dt = -(apparent(limb) - options.horizon_altitude_rad) / slope * DAY;
+                if !(oriented > 0.2 && dt.abs() <= 0.25 * DAY) {
+                    return Ok(None);
+                }
+                let next = t.add_seconds(dt)?;
+                if next.seconds_since(start_tt) < -0.05 * DAY
+                    || next.seconds_since(end_tt) > 0.05 * DAY
+                {
+                    return Ok(None);
+                }
+                t = next;
+            }
+            Ok(Some(t))
+        };
+        // Preserve the origin-day seed selection and the one-hour past-seed
+        // guard of Taiyin Fast2. A window-edge answer belongs to the full scan.
+        let solved = if past <= 3600. { solve(first)? } else { None };
+        let valid = |t: JulianDate| t.seconds_since(start_tt) > 1. && end_tt.seconds_since(t) > 1.;
+        let mut root = solved.filter(|&t| valid(t));
+        if past > 0. || solved.is_some_and(|t| t <= start_tt) {
+            if let Some(next) = seed(noon_index + 1)? {
+                if let Some(t) = solve(next)?.filter(|&t| valid(t)) {
+                    root = Some(root.map_or(t, |prior| if prior < t { prior } else { t }));
+                }
+            }
+        }
+        root.map(|t| self.tt_to_ut1(t)).transpose()
+    }
+
     /// First rise or set in `(start, end]`, using the selected DE solution's
     /// UT1-to-TT model. The site and supplied Earth rotation corrections are
     /// held fixed over the window. Samples never leave that window.
@@ -174,11 +326,23 @@ impl Ephemeris {
         options: HorizonOptions,
     ) -> Result<RiseSetOutcome, Error> {
         let threshold = options.geometric_threshold()?;
+        let bracket = daily_moon_bracket(
+            self, target, start, end, observer, direction, options, threshold,
+        );
         let mut altitude = |ut1| {
             let center = self.horizontal_ut1(target, ut1, observer)?;
             Ok(options.geometric_limb(center)? - threshold)
         };
-        let result = search_crossing(start, end, direction, &mut altitude)?;
+        let exact_bracket = bracket.and_then(|(lo, hi)| {
+            let a = sample(lo, &mut altitude).ok()?;
+            let b = sample(hi, &mut altitude).ok()?;
+            (crossing_direction(a, b) == Some(direction) && b.f.abs() > GRAZE_TOLERANCE_RAD)
+                .then_some((a, b))
+        });
+        let result = match exact_bracket {
+            Some((a, b)) => Crossing::Found(refine_root(a, b, &mut altitude)?),
+            None => search_crossing(start, end, direction, &mut altitude)?,
+        };
         let event_at = |eph: &mut Self, ut1| -> Result<HorizonEvent, Error> {
             let center = eph.horizontal_ut1(target, ut1, observer)?;
             let geometric = options.geometric_limb(center)?;
@@ -250,6 +414,155 @@ fn crossing_direction(a: Sample, b: Sample) -> Option<RiseSet> {
     } else {
         None
     }
+}
+
+// This proxy is used only for bracket selection. Match the nine-point daily
+// basis in Taiyin and reconstruct the same hourly grid before refining.
+fn daily_basis(x: f64) -> [f64; 9] {
+    let (s, c) = (TAU * 1.00273790935 * x).sin_cos();
+    let x2 = x * x;
+    [1., x, x2, c, s, x * c, x * s, x2 * c, x2 * s]
+}
+
+fn fit_daily_curve(a: &mut [[f64; 10]; 9]) -> Option<()> {
+    for i in 0..9 {
+        let mut p = i;
+        for j in i + 1..9 {
+            if a[j][i].abs() > a[p][i].abs() {
+                p = j;
+            }
+        }
+        if a[p][i].abs() <= 1e-13 {
+            return None;
+        }
+        a.swap(i, p);
+        let divisor = a[i][i];
+        for elem in &mut a[i][i..] {
+            *elem /= divisor;
+        }
+        let pivot = a[i];
+        for (r, row) in a.iter_mut().enumerate() {
+            if r != i {
+                let factor = row[i];
+                for (elem, p) in row[i..].iter_mut().zip(&pivot[i..]) {
+                    *elem -= factor * p;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn daily_moon_bracket(
+    eph: &mut Ephemeris,
+    target: i32,
+    start: JulianDate,
+    end: JulianDate,
+    observer: GeodeticObserver,
+    direction: RiseSet,
+    options: HorizonOptions,
+    threshold: f64,
+) -> Option<(JulianDate, JulianDate)> {
+    const DAY: f64 = 86400.;
+    let guard = 0.2_f64.to_radians();
+    let span = end.seconds_since(start) / DAY;
+    if target != 301
+        || !(0.95..=1.05).contains(&span)
+        || observer.latitude_rad.abs() > 65_f64.to_radians()
+        || options.horizon_altitude_rad.abs() > 2_f64.to_radians()
+        || matches!(options.disc, Disc::UpperLimb { radius_km } if radius_km > 5000.)
+    {
+        return None;
+    }
+    // Keep the legacy scan at coverage and file-selection boundaries. Only
+    // the OPM2 provider currently opts into the predictor; the SPK provider
+    // can have overlapping, independently selected descriptors.
+    let crate::Source::Opm2(set) = &eph.source else {
+        return None;
+    };
+    let lo = eph.ut1_to_tt(start).ok()?.add_seconds(-3600.).ok()?;
+    let hi = eph.ut1_to_tt(end).ok()?.add_seconds(3600.).ok()?;
+    if set.has_file_boundary(lo, hi) {
+        return None;
+    }
+    let mut probe = |t: JulianDate| {
+        let p = eph.horizontal_ut1(target, t, observer).ok()?;
+        let radius = match options.disc {
+            Disc::Center => 0.,
+            Disc::UpperLimb { radius_km } => (radius_km / p.distance_km).asin(),
+        };
+        let value = p.altitude_rad.sin() - (threshold - radius).sin();
+        value.is_finite().then_some(value)
+    };
+    let endpoints = [(0., probe(start)?), (span, probe(end)?)];
+    if endpoints.iter().any(|(_, f)| f.abs() < guard) {
+        return None;
+    }
+    let mut matrix = [[0.; 10]; 9];
+    for (i, row) in matrix.iter_mut().enumerate() {
+        let t = span * (i as f64 + 0.5) / 9.;
+        row[..9].copy_from_slice(&daily_basis(t - span * 0.5));
+        row[9] = probe(start.add_seconds(t * DAY).ok()?)?;
+    }
+    fit_daily_curve(&mut matrix)?;
+    let fit = |t: f64| -> f64 {
+        daily_basis(t - span * 0.5)
+            .into_iter()
+            .zip(matrix.iter())
+            .map(|(basis, row)| basis * row[9])
+            .sum()
+    };
+    for (x, f) in endpoints {
+        if fit(x).abs() < guard || (f - fit(x)).abs() > 2.0 * guard {
+            return None;
+        }
+    }
+
+    let mut predicted = None;
+    let mut prev = fit(0.);
+    let mut previous_slope = 0.;
+    let dx = span / 144.;
+    for i in 1..=144 {
+        let t = f64::from(i) * dx;
+        let y = fit(t);
+        let slope = (y - prev) / dx;
+        if i > 1 && slope * previous_slope <= 0. && prev.abs() < guard {
+            return None;
+        }
+        if (y < 0.) != (prev < 0.) {
+            if slope.abs() < 0.5 {
+                return None;
+            }
+            let (mut a, mut b) = (t - dx, t);
+            for _ in 0..18 {
+                let m = (a + b) * 0.5;
+                if (fit(m) < 0.) == (prev < 0.) {
+                    a = m;
+                } else {
+                    b = m;
+                }
+            }
+            if a * DAY < 120. || (span - b) * DAY < 120. {
+                return None;
+            }
+            if (slope > 0.) == (direction == RiseSet::Rise) {
+                predicted.get_or_insert((a + b) * (DAY * 0.5));
+            }
+        }
+        prev = y;
+        previous_slope = slope;
+    }
+    let predicted = predicted?;
+    let mut lo = start;
+    while lo < end {
+        let hi = next_epoch(lo, end, SCAN_STEP_S).ok()?;
+        if hi.seconds_since(start) >= predicted {
+            return Some((lo, hi));
+        }
+        lo = hi;
+    }
+    None
 }
 
 fn edge_slopes(a: Sample, b: Sample, eval: &mut Evaluator<'_>) -> Result<(f64, f64), Error> {
@@ -362,6 +675,10 @@ fn search_crossing(
         },
     )
 }
+
+#[cfg(test)]
+#[path = "rise_set/moon_opm2_tests.rs"]
+mod moon_opm2_tests;
 
 #[cfg(test)]
 mod tests {

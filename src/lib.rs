@@ -19,6 +19,7 @@ mod rise_set;
 mod sidereal;
 mod sidereal_terms;
 mod solar_eclipse;
+mod solar_horizon_seed;
 mod spk;
 mod time;
 
@@ -32,7 +33,7 @@ pub use observer::{EarthRotationCorrections, GeodeticObserver, HorizontalPositio
 pub use phenomena::BodyPhenomena;
 pub use rise_set::{
     Disc, HorizonEvent, HorizonOptions, MeridianTransit, Refraction, RiseSet, RiseSetOutcome,
-    TransitKind, MOON_MEAN_RADIUS_KM, SUN_MEAN_RADIUS_KM,
+    SolarRiseSet, TransitKind, MOON_MEAN_RADIUS_KM, SUN_MEAN_RADIUS_KM,
 };
 pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition};
 pub use solar_eclipse::{
