@@ -313,26 +313,30 @@ let start = JulianDate::from_jd(2_460_408.5)?;
 let end = JulianDate::from_jd(2_460_410.5)?;
 if let Some(eclipse) = eph.search_solar_eclipse_tt(start, end)? {
     if let Some(path) = eph.solar_eclipse_path_tt(eclipse.maximum, 400)? {
-        for point in &path.center_line {
+        for point in &path.penumbral_south_limit {
             println!("{}, {}", point.longitude_deg, point.latitude_deg);
         }
     }
 }
 ```
 
-`center_line`, `north_limit`, and `south_limit` are open WGS84 curves.
-Each point carries TT, UT1, and latitude/longitude in degrees. The sample
-count (32–4096) controls resolution, not the number of returned points.
-A partial eclipse has no core path and returns `None`; a noncentral core
-can have limits without a center line. Split a polyline at the antimeridian
-if your map renderer does not wrap longitudes.
+`center_line`, `north_limit`, and `south_limit` describe the central shadow.
+`penumbral_north_limit` and `penumbral_south_limit` describe the outer edges
+of partial visibility. All five are open WGS84 curves, with TT, UT1, and
+latitude/longitude in degrees on each point. The sample count (32–4096)
+controls resolution, not the number of returned points.
 
-The path uses Taiyin's fourth-degree Besselian fit, sampling concentrated
-near the ends, and projected horizon endpoints. The limits follow the
-umbra for totality and the antumbra for annularity, including when a hybrid
-changes between them. The integer scan uses the requested steps plus ten
-padding steps on either side; clipping and endpoint insertion determine the
-output lengths. Penumbral limits, separate horizon closing curves,
+A partial eclipse returns its available penumbral limits, with all three
+central curves empty. A limit is empty if that side of the shadow does not
+intersect Earth. `None` means there is no eclipse in the selected lunation.
+Do not sort penumbral points by time: projected horizon endpoints are kept
+in Taiyin's curve order. If your renderer does not wrap longitude, split
+the polyline at the antimeridian.
+
+Both passes use the same fourth-degree Besselian fit and integer scan
+padding (ten steps on each side). The penumbra uses an evenly spaced P1–P4
+grid. The central pass samples more densely near the ends and follows the
+umbra or antumbra as a hybrid changes phase. Separate horizon closing curves,
 lunar limb profiles, and closed map polygons are not part of this API.
 
 ## Solar eclipse at a site
@@ -633,12 +637,17 @@ in the search window.
 For geographic paths the public APIs were compared on the same DE441 OPM2
 files for the 2024 total, 2023 annular, and 2023 and 2013 hybrid eclipses.
 The independent solves used the expected integer grids and returned equal
-point counts for all three curves in each case, despite differences of up to
-**0.535 ms** at a global contact. On identical event epochs, all **15,006**
-route points (including horizon endpoints and both tested resolutions for
-the total eclipse) agreed within **1.65 × 10⁻⁸ degrees** in either coordinate
-on the tested host. These measure agreement between implementations, not
-the physical accuracy of the path.
+point counts for all three central curves in each case, despite differences
+of up to **0.535 ms** at a global contact. On identical event epochs, all
+**15,006** central points agreed within **1.65 × 10⁻⁸ degrees** in either
+coordinate on the tested host.
+
+The same comparison covered both penumbral limits and the partial eclipses
+of March and September 2025, which have only one limit each. Across
+**5,431 penumbral points**, the independently solved curves matched within
+**0.42 µs** in time and **1.02 × 10⁻⁷ degrees** in either coordinate. These
+measure agreement between implementations, not the physical accuracy of the
+path.
 
 ```sh
 c++ -std=c++11 -O3 -DNDEBUG -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \

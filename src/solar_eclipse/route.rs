@@ -1,4 +1,4 @@
-//! The center and core-limit layers of Taiyin's solar route curves.
+//! The center, core-limit and penumbral-limit layers of Taiyin's route curves.
 
 use std::f64::consts::{PI, TAU};
 
@@ -21,15 +21,22 @@ pub struct SolarEclipsePathPoint {
     pub longitude_deg: f64,
 }
 
-/// Central shadow tracks, each ordered by time. The curve endpoints are
-/// Taiyin's projected horizon points. A noncentral eclipse can have no
-/// center line. These are open curves, not filled map polygons.
+/// Open shadow tracks, not filled map polygons. Central curves are ordered
+/// by time. Penumbral curves keep Taiyin's scan order, inserting a projected
+/// horizon endpoint before the sample at a validity transition.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SolarEclipsePath {
     pub kind: SolarEclipseKind,
+    /// Empty if the shadow axis does not cross Earth.
     pub center_line: Vec<SolarEclipsePathPoint>,
+    /// Northern umbral or antumbral limit; empty for a partial eclipse.
     pub north_limit: Vec<SolarEclipsePathPoint>,
+    /// Southern umbral or antumbral limit; empty for a partial eclipse.
     pub south_limit: Vec<SolarEclipsePathPoint>,
+    /// Northern limit of partial visibility, when it intersects Earth.
+    pub penumbral_north_limit: Vec<SolarEclipsePathPoint>,
+    /// Southern limit of partial visibility, when it intersects Earth.
+    pub penumbral_south_limit: Vec<SolarEclipsePathPoint>,
 }
 
 type PlanePoint = [f64; 2];
@@ -182,25 +189,6 @@ struct LimitSample {
     endpoint: Option<(Geo, f64)>,
 }
 
-fn sample_limit(
-    frame: Frame,
-    axis: PlanePoint,
-    velocity: PlanePoint,
-    e: &RouteElements,
-    side: f64,
-    was_valid: &mut Option<bool>,
-) -> LimitSample {
-    let (projected, geo) = frame.shadow_limit(axis, velocity, e.zeta, e.l2, side);
-    let valid = geo.is_some();
-    let endpoint = if was_valid.is_some_and(|v| v != valid) {
-        frame.endpoint(projected, velocity, valid)
-    } else {
-        None
-    };
-    *was_valid = Some(valid);
-    LimitSample { geo, endpoint }
-}
-
 fn push(
     eph: &Ephemeris,
     points: &mut Vec<SolarEclipsePathPoint>,
@@ -216,15 +204,114 @@ fn push(
     Ok(())
 }
 
+fn append_limit(
+    eph: &Ephemeris,
+    points: &mut Vec<SolarEclipsePathPoint>,
+    tt: JulianDate,
+    limit: LimitSample,
+) -> Result<(), Error> {
+    if let Some((geo, offset)) = limit.endpoint {
+        push(eph, points, shift_days(tt, offset)?, geo)?;
+    }
+    if let Some(geo) = limit.geo {
+        push(eph, points, tt, geo)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum GridSpacing {
+    Uniform,
+    DenseAtEnds,
+}
+
+fn padded_epochs(
+    start: JulianDate,
+    end: JulianDate,
+    samples: usize,
+    spacing: GridSpacing,
+) -> Result<impl Iterator<Item = Result<JulianDate, Error>>, Error> {
+    const PADDING_STEPS: usize = 10;
+    let step_days = days_from(end, start) / samples as f64;
+    let padding = PADDING_STEPS as f64 * step_days;
+    let scan_start = shift_days(start, -padding)?;
+    let scan_end = shift_days(end, padding)?;
+    let span = days_from(scan_end, scan_start);
+    // The rounded split dates set the interval, not the integer budget.
+    let steps = samples + 2 * PADDING_STEPS;
+    Ok((0..=steps).map(move |i| {
+        if i == steps {
+            return Ok(scan_end);
+        }
+        let offset = match spacing {
+            GridSpacing::Uniform => i as f64 * step_days,
+            GridSpacing::DenseAtEnds => {
+                let phase = PI * i as f64 / steps as f64;
+                span * (0.5 - 0.5 * phase.cos())
+            }
+        };
+        shift_days(scan_start, offset)
+    }))
+}
+
+struct RouteSample {
+    e: RouteElements,
+    axis: PlanePoint,
+    velocity: PlanePoint,
+    frame: Frame,
+}
+
+impl RouteSample {
+    fn at(
+        eph: &mut Ephemeris,
+        polynomial: &Polynomial,
+        peak: JulianDate,
+        tt: JulianDate,
+    ) -> Result<Self, Error> {
+        let hours = days_from(tt, peak) * 24.0;
+        let e = polynomial.route_at(hours);
+        // C++ differences the fitted elements, with no new ephemeris evaluations.
+        let before = polynomial.route_at(hours - 0.04 * 24.0);
+        let after = polynomial.route_at(hours + 0.04 * 24.0);
+        let velocity = [
+            (-after.x - (-before.x)) / (2.0 * 0.04),
+            (after.y - before.y) / (2.0 * 0.04),
+        ];
+        let axis = [-e.x, e.y];
+        let ut1 = eph.tt_to_ut1(tt)?;
+        let frame = Frame::at(&e, eph.greenwich_apparent_sidereal_time(ut1, tt));
+        Ok(Self {
+            e,
+            axis,
+            velocity,
+            frame,
+        })
+    }
+
+    fn limit(&self, radius: f64, side: f64, was_valid: &mut Option<bool>) -> LimitSample {
+        let (projected, geo) =
+            self.frame
+                .shadow_limit(self.axis, self.velocity, self.e.zeta, radius, side);
+        let valid = geo.is_some();
+        let endpoint = if was_valid.is_some_and(|v| v != valid) {
+            self.frame.endpoint(projected, self.velocity, valid)
+        } else {
+            None
+        };
+        *was_valid = Some(valid);
+        LimitSample { geo, endpoint }
+    }
+}
+
 impl Ephemeris {
-    /// Center line and north/south umbral or antumbral limits for the
+    /// Center line and north/south core and penumbral limits for the
     /// lunation of `near_tt`. Use a time close to greatest eclipse, such as
     /// the maximum returned by the global TT search. `Ok(None)` means no
-    /// total, annular, or hybrid path. `samples` (32–4096) controls the
-    /// resolution, not the number of points returned per curve.
+    /// eclipse. A partial eclipse returns only the available penumbral limits.
+    /// `samples` (32–4096) controls resolution, not the output lengths.
     ///
     /// Matches Taiyin's circular-limb apparent path. No fallback, terrain,
-    /// lunar limb profile, penumbral curves or closed map polygons.
+    /// lunar limb profile, separate horizon curves or closed map polygons.
     pub fn solar_eclipse_path_tt(
         &mut self,
         near_tt: JulianDate,
@@ -240,13 +327,10 @@ impl Ephemeris {
         let Some(eclipse) = self.solve_solar_seed(meeus_solar_seed(k)?, None)? else {
             return Ok(None);
         };
-        if eclipse.kind == SolarEclipseKind::Partial {
-            return Ok(None);
-        }
-        self.solar_core_curves(eclipse, samples).map(Some)
+        self.solar_route_curves(eclipse, samples).map(Some)
     }
 
-    fn solar_core_curves(
+    fn solar_route_curves(
         &mut self,
         eclipse: SolarEclipse,
         samples: usize,
@@ -274,42 +358,47 @@ impl Ephemeris {
             Ok((pair, self.greenwich_apparent_sidereal_time(ut1, tt)))
         })?;
 
-        const PADDING_STEPS: usize = 10;
-        let step_days = days_from(end, start) / samples as f64;
-        let padding = PADDING_STEPS as f64 * step_days;
-        let scan_start = shift_days(start, -padding)?;
-        let scan_end = shift_days(end, padding)?;
-        let span = days_from(scan_end, scan_start);
-        // The rounded split dates set the interval, not the integer budget.
-        let steps = samples + 2 * PADDING_STEPS;
-        let mut center_was_valid = false;
-        let (mut raw_north_state, mut raw_south_state) = (None, None);
         let mut path = SolarEclipsePath {
             kind: eclipse.kind,
-            center_line: Vec::with_capacity(samples + 2),
-            north_limit: Vec::with_capacity(samples + 2),
-            south_limit: Vec::with_capacity(samples + 2),
+            center_line: Vec::new(),
+            north_limit: Vec::new(),
+            south_limit: Vec::new(),
+            penumbral_north_limit: Vec::with_capacity(samples + 2),
+            penumbral_south_limit: Vec::with_capacity(samples + 2),
         };
-        for i in 0..=steps {
-            let tt = if i == steps {
-                scan_end
-            } else {
-                let phase = PI * i as f64 / steps as f64;
-                shift_days(scan_start, span * (0.5 - 0.5 * phase.cos()))?
-            };
-            let hours = days_from(tt, peak) * 24.0;
-            let e = polynomial.route_at(hours);
-            // The C++ curve sampler takes this difference on the *fitted*
-            // elements. This does not make any extra ephemeris evaluations.
-            let before = polynomial.route_at(hours - 0.04 * 24.0);
-            let after = polynomial.route_at(hours + 0.04 * 24.0);
-            let velocity = [
-                (-after.x - (-before.x)) / (2.0 * 0.04),
-                (after.y - before.y) / (2.0 * 0.04),
-            ];
-            let axis = [-e.x, e.y];
-            let ut1 = self.tt_to_ut1(tt)?;
-            let frame = Frame::at(&e, self.greenwich_apparent_sidereal_time(ut1, tt));
+        // C++ uses the P1–P4 span and uniform sampling for the wide layers.
+        // Each limit tracks its own intersections, without the core's swap.
+        let (mut penumbral_north_state, mut penumbral_south_state) = (None, None);
+        for tt in padded_epochs(wide_start, wide_end, samples, GridSpacing::Uniform)? {
+            let tt = tt?;
+            let sample = RouteSample::at(self, &polynomial, peak, tt)?;
+            let north = sample.limit(sample.e.l1, 1.0, &mut penumbral_north_state);
+            let south = sample.limit(sample.e.l1, -1.0, &mut penumbral_south_state);
+            append_limit(self, &mut path.penumbral_north_limit, tt, north)?;
+            append_limit(self, &mut path.penumbral_south_limit, tt, south)?;
+        }
+        if eclipse.kind == SolarEclipseKind::Partial {
+            return Ok(path);
+        }
+
+        for points in [
+            &mut path.center_line,
+            &mut path.north_limit,
+            &mut path.south_limit,
+        ] {
+            points.reserve(samples + 2);
+        }
+        let mut center_was_valid = false;
+        let (mut raw_north_state, mut raw_south_state) = (None, None);
+        for tt in padded_epochs(start, end, samples, GridSpacing::DenseAtEnds)? {
+            let tt = tt?;
+            let sample = RouteSample::at(self, &polynomial, peak, tt)?;
+            let RouteSample {
+                ref e,
+                axis,
+                velocity,
+                frame,
+            } = sample;
             let center = frame.shadow_axis(axis);
             let center_valid = center.is_some();
             if center_valid != center_was_valid {
@@ -329,8 +418,8 @@ impl Ephemeris {
                 }
             }
 
-            let mut north = sample_limit(frame, axis, velocity, &e, 1.0, &mut raw_north_state);
-            let mut south = sample_limit(frame, axis, velocity, &e, -1.0, &mut raw_south_state);
+            let mut north = sample.limit(e.l2, 1.0, &mut raw_north_state);
+            let mut south = sample.limit(e.l2, -1.0, &mut raw_south_state);
             let core_radius = center.map_or(e.l2, |(_, z)| e.l2 + e.tan_f2 * z);
             if core_radius < 0.0 {
                 std::mem::swap(&mut north, &mut south);
@@ -339,12 +428,7 @@ impl Ephemeris {
                 (north, &mut path.north_limit),
                 (south, &mut path.south_limit),
             ] {
-                if let Some((geo, offset)) = limit.endpoint {
-                    push(self, points, shift_days(tt, offset)?, geo)?;
-                }
-                if let Some(geo) = limit.geo {
-                    push(self, points, tt, geo)?;
-                }
+                append_limit(self, points, tt, limit)?;
             }
         }
         for points in [

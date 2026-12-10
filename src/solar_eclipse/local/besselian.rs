@@ -130,6 +130,7 @@ pub(in crate::solar_eclipse) struct RouteElements {
     pub y: f64,
     pub d_deg: f64,
     pub mu_deg: f64,
+    pub l1: f64,
     pub l2: f64,
     pub zeta: f64,
     pub tan_f2: f64,
@@ -231,12 +232,13 @@ impl Polynomial {
     }
 
     pub(in crate::solar_eclipse) fn route_at(&self, t: f64) -> RouteElements {
-        let [x, y, d_deg, mu_deg, _, l2, zeta] = self.at(t);
+        let [x, y, d_deg, mu_deg, l1, l2, zeta] = self.at(t);
         RouteElements {
             x,
             y,
             d_deg,
             mu_deg,
+            l1,
             l2,
             zeta,
             tan_f2: self.tan_f[1],

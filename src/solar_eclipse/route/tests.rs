@@ -71,7 +71,7 @@ fn differences(
 
 #[test]
 #[ignore = "requires DE441 OPM2 and the separate Taiyin route oracle"]
-fn geographic_core_curves_match_cpp() {
+fn geographic_route_curves_match_cpp() {
     use SolarEclipseKind::*;
     let cases = [
         (
@@ -85,7 +85,15 @@ fn geographic_core_curves_match_cpp() {
         ("2023 annular", 2_460_232.25, true, 400, Some(Annular)),
         ("2023 hybrid", 2_460_054.68, false, 512, Some(Hybrid)),
         ("2013 short hybrid", 2_456_600.03, true, 4096, Some(Hybrid)),
-        ("2025 partial", 2_460_763.95, false, 32, None),
+        ("2025 March partial", 2_460_763.95, false, 32, Some(Partial)),
+        (
+            "2025 September partial",
+            2_460_940.32,
+            true,
+            400,
+            Some(Partial),
+        ),
+        ("ordinary May 2024 new moon", 2_460_439.0, false, 32, None),
     ];
     let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").expect("set DE441_OPM2_SHARD"));
     let paths = ["sun", "emb", "moon"].map(|name| root.join(format!("{name}.opm2")));
@@ -122,13 +130,15 @@ fn geographic_core_curves_match_cpp() {
             JulianDate::from_parts(day, fraction).ok()
         };
         let [peak, p1, c1, c4, p4] = std::array::from_fn(|_| read_tt());
-        let mut cpp: [Vec<[f64; 4]>; 3] = std::array::from_fn(|_| Vec::new());
+        let mut cpp: [Vec<[f64; 4]>; 5] = std::array::from_fn(|_| Vec::new());
         for row in rows.by_ref().take_while(|&line| line != "end") {
             let mut fields = row.split_whitespace();
             let index = match fields.next().unwrap() {
                 "8" => 0,
                 "11" => 1,
                 "12" => 2,
+                "9" => 3,
+                "10" => 4,
                 kind => panic!("unexpected kind {kind}"),
             };
             cpp[index].push(std::array::from_fn(|_| {
@@ -143,7 +153,7 @@ fn geographic_core_curves_match_cpp() {
         .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(path.as_ref().map(|p| p.kind), expected_kind, "{name}");
         let Some(independent_path) = path else {
-            assert_eq!(code, 2, "{name}");
+            assert_eq!(code, 0, "{name}");
             assert!(cpp.iter().all(Vec::is_empty), "{name}");
             continue;
         };
@@ -176,25 +186,19 @@ fn geographic_core_curves_match_cpp() {
             .solve_solar_seed(meeus_solar_seed(meeus_index(near_tt)).unwrap(), None)
             .unwrap()
             .unwrap();
-        let event_gaps: [f64; 5] = std::array::from_fn(|i| {
-            [
-                actual.maximum,
-                actual.contacts.p1,
-                actual.contacts.c1.unwrap(),
-                actual.contacts.c4.unwrap(),
-                actual.contacts.p4,
-            ][i]
-                .seconds_since(
-                    [
-                        reference.maximum,
-                        reference.contacts.p1,
-                        c1.unwrap(),
-                        c4.unwrap(),
-                        reference.contacts.p4,
-                    ][i],
-                )
-                .abs()
-        });
+        let actual_epochs = [
+            Some(actual.maximum),
+            Some(actual.contacts.p1),
+            actual.contacts.c1,
+            actual.contacts.c4,
+            Some(actual.contacts.p4),
+        ];
+        let event_gaps: [f64; 5] =
+            std::array::from_fn(|i| match (actual_epochs[i], [peak, p1, c1, c4, p4][i]) {
+                (Some(a), Some(b)) => a.seconds_since(b).abs(),
+                (None, None) => 0.0,
+                _ => panic!("{name}: event contact {i} missing on one side"),
+            });
         assert!(
             event_gaps.iter().all(|&gap| gap < 0.002),
             "{name}: independent event timing {event_gaps:?}"
@@ -203,26 +207,32 @@ fn geographic_core_curves_match_cpp() {
         // Each public API must use the integer grid from its own independently
         // solved contacts. Check absolute sample epochs as well as point counts:
         // matching each other would not catch both implementations oversampling.
-        assert_center_grid(
-            &format!("{name} C++"),
-            seed,
-            reference,
-            samples,
-            cpp[0].iter().map(|row| row[0]),
-        );
-        assert_center_grid(
-            &format!("{name} Rust"),
-            seed,
-            actual,
-            samples,
-            independent_path
-                .center_line
-                .iter()
-                .map(|point| point.jd_tt.seconds_since(seed)),
-        );
+        if independent_path.kind == Partial {
+            assert!(independent_path.center_line.is_empty());
+            assert!(independent_path.north_limit.is_empty());
+            assert!(independent_path.south_limit.is_empty());
+        } else {
+            assert_center_grid(
+                &format!("{name} C++"),
+                seed,
+                reference,
+                samples,
+                cpp[0].iter().map(|row| row[0]),
+            );
+            assert_center_grid(
+                &format!("{name} Rust"),
+                seed,
+                actual,
+                samples,
+                independent_path
+                    .center_line
+                    .iter()
+                    .map(|point| point.jd_tt.seconds_since(seed)),
+            );
+        }
 
         // Separately isolate geometric differences with the same event epochs.
-        let path = eph.solar_core_curves(reference, samples).unwrap();
+        let path = eph.solar_route_curves(reference, samples).unwrap();
         if name == "2023 hybrid" {
             // This route crosses the antimeridian; compare longitudes
             // with a signed angular difference, not raw subtraction.
@@ -251,21 +261,53 @@ fn geographic_core_curves_match_cpp() {
             path.center_line.len(),
             path.north_limit.len(),
             path.south_limit.len(),
+            path.penumbral_north_limit.len(),
+            path.penumbral_south_limit.len(),
         ];
-        let mut worst: [[f64; 3]; 3] = [[0.0; 3]; 3];
-        let mut independent_worst: [[f64; 3]; 3] = [[0.0; 3]; 3];
-        for (index, ((rust, independent), cpp)) in
-            [path.center_line, path.north_limit, path.south_limit]
-                .into_iter()
-                .zip([
-                    independent_path.center_line,
-                    independent_path.north_limit,
-                    independent_path.south_limit,
-                ])
-                .zip(cpp)
-                .enumerate()
+        if name == "2025 March partial" {
+            assert!(path.penumbral_north_limit.is_empty());
+            assert!(!path.penumbral_south_limit.is_empty());
+        } else if name == "2025 September partial" {
+            assert!(!path.penumbral_north_limit.is_empty());
+            assert!(path.penumbral_south_limit.is_empty());
+        } else {
+            assert!(!path.penumbral_north_limit.is_empty());
+            assert!(!path.penumbral_south_limit.is_empty());
+        }
+        if name == "2024 total" {
+            // The projected horizon endpoint can precede the previous
+            // mesh epoch in TT. Do not time-sort the penumbral polyline.
+            assert!(path
+                .penumbral_north_limit
+                .windows(2)
+                .any(|w| w[1].jd_tt < w[0].jd_tt));
+        }
+        let mut worst: [[f64; 3]; 5] = [[0.0; 3]; 5];
+        let mut independent_worst: [[f64; 3]; 5] = [[0.0; 3]; 5];
+        for (index, ((rust, independent), cpp)) in [
+            path.center_line,
+            path.north_limit,
+            path.south_limit,
+            path.penumbral_north_limit,
+            path.penumbral_south_limit,
+        ]
+        .into_iter()
+        .zip([
+            independent_path.center_line,
+            independent_path.north_limit,
+            independent_path.south_limit,
+            independent_path.penumbral_north_limit,
+            independent_path.penumbral_south_limit,
+        ])
+        .zip(cpp)
+        .enumerate()
         {
-            assert!(rust.len() > samples / 2, "{name}: curve {index} too short");
+            if index < 3 && path.kind != Partial {
+                assert!(
+                    rust.len() > samples / 2,
+                    "{name}: core curve {index} too short"
+                );
+            }
             assert_eq!(
                 independent.len(),
                 cpp.len(),
@@ -276,8 +318,10 @@ fn geographic_core_curves_match_cpp() {
                 cpp.len(),
                 "{name}: curve {index} shared point count"
             );
-            assert!(rust.windows(2).all(|w| w[0].jd_tt <= w[1].jd_tt));
-            assert!(independent.windows(2).all(|w| w[0].jd_tt <= w[1].jd_tt));
+            if index < 3 {
+                assert!(rust.windows(2).all(|w| w[0].jd_tt <= w[1].jd_tt));
+                assert!(independent.windows(2).all(|w| w[0].jd_tt <= w[1].jd_tt));
+            }
             for ((rust, own), cpp) in rust.iter().zip(&independent).zip(cpp) {
                 for (point, maxima) in [
                     (rust, &mut worst[index]),
@@ -291,10 +335,16 @@ fn geographic_core_curves_match_cpp() {
         }
         println!("{name}: {} steps, {point_counts:?} points; event gaps (s) {event_gaps:?}; independent {independent_worst:?}, shared {worst:?} [s, lat°, lon°]", samples + 20);
         assert!(
-            independent_worst
+            independent_worst[..3]
                 .iter()
                 .all(|w| w[0] < 0.002 && w[1] < 5e-4 && w[2] < 5e-4),
-            "{name}: independent curves {independent_worst:?}"
+            "{name}: independent core curves {independent_worst:?}"
+        );
+        assert!(
+            independent_worst[3..]
+                .iter()
+                .all(|w| w[0] < 5e-6 && w[1] < 1e-6 && w[2] < 1e-6),
+            "{name}: independent penumbral curves {independent_worst:?}"
         );
         assert!(
             worst
