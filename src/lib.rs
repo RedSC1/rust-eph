@@ -1,0 +1,291 @@
+//! Geometric and apparent positions from explicitly supplied JPL SPKs.
+
+mod apparent;
+mod delta_t_data;
+mod earth_orientation;
+mod event_root;
+mod frame_data;
+mod frames;
+mod houses;
+mod iers;
+mod iers_data;
+mod lunar_eclipse;
+mod lunar_events;
+mod lunar_points;
+mod observer;
+mod phenomena;
+mod rise_set;
+mod sidereal;
+mod sidereal_terms;
+mod solar_eclipse;
+mod spk;
+mod time;
+
+pub use apparent::{ApparentPosition, FramedApparentPosition};
+pub use frames::{ApparentFrame, NutationModel, PrecessionModel};
+pub use houses::{HouseChart, HouseGeometry, HousePosition, HouseSystem};
+pub use lunar_eclipse::{LunarEclipse, LunarEclipseContacts, LunarEclipseKind};
+pub use lunar_events::{LunarNode, LunarPhase};
+pub use lunar_points::{LunarPoint, LunarPointFrame, LunarPointPosition};
+pub use observer::{EarthRotationCorrections, GeodeticObserver, HorizontalPosition};
+pub use phenomena::BodyPhenomena;
+pub use rise_set::{
+    Disc, HorizonEvent, HorizonOptions, MeridianTransit, Refraction, RiseSet, RiseSetOutcome,
+    TransitKind, MOON_MEAN_RADIUS_KM, SUN_MEAN_RADIUS_KM,
+};
+pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition};
+pub use solar_eclipse::{SolarEclipse, SolarEclipseContacts, SolarEclipseKind};
+pub use time::JulianDate;
+
+use std::fmt;
+use std::io;
+use std::path::Path;
+
+use frames::OfDateRotations;
+use spk::{Kernel, Segment};
+use time::Epoch;
+
+/// JPL solution selected by the caller. A generic SPK header does not certify
+/// which JPL solution produced the file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JplRelease {
+    De441,
+}
+
+/// Relative Cartesian state in the SPK J2000 frame (NAIF frame ID 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct State {
+    pub position_km: [f64; 3],
+    pub velocity_km_s: [f64; 3],
+}
+
+impl State {
+    fn accumulate(&mut self, rhs: Self, sign: f64) {
+        for i in 0..3 {
+            self.position_km[i] += sign * rhs.position_km[i];
+            self.velocity_km_s[i] += sign * rhs.velocity_km_s[i];
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    NoFiles,
+    InvalidSpk(&'static str),
+    UnsupportedSegment { target: i32, kind: i32, frame: i32 },
+    InvalidEpoch,
+    TimeConversionDidNotConverge,
+    LightTimeDidNotConverge,
+    UndefinedDirection,
+    InvalidAyanamsha,
+    InvalidHouseInput,
+    InvalidObserver,
+    InvalidBodyRadius,
+    ObserverOnOrInsideDisc,
+    InvalidSearchInterval,
+    InvalidEventLongitude,
+    LunarEclipseDidNotConverge,
+    SolarEclipseDidNotConverge,
+    InvalidHorizonOptions,
+    RefractionOutsideModel,
+    UndefinedMeridian,
+    UndefinedHouse(HouseSystem),
+    UnsupportedGeometricHouse(HouseSystem),
+    MissingTarget(i32),
+    OutOfCoverage(i32),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "SPK I/O: {err}"),
+            Self::NoFiles => f.write_str("no SPK files were specified"),
+            Self::InvalidSpk(reason) => write!(f, "invalid SPK: {reason}"),
+            Self::UnsupportedSegment {
+                target,
+                kind,
+                frame,
+            } => {
+                write!(
+                    f,
+                    "unsupported SPK segment: target {target}, type {kind}, frame {frame}"
+                )
+            }
+            Self::InvalidEpoch => f.write_str("invalid or out-of-range epoch"),
+            Self::TimeConversionDidNotConverge => f.write_str("TT to UT1 did not converge"),
+            Self::LightTimeDidNotConverge => f.write_str("light time did not converge"),
+            Self::UndefinedDirection => f.write_str("apparent direction is undefined"),
+            Self::InvalidAyanamsha => f.write_str("ayanamsha offset is not finite"),
+            Self::InvalidHouseInput => f.write_str("invalid house geometry input"),
+            Self::InvalidObserver => {
+                f.write_str("invalid WGS84 observer or Earth rotation corrections")
+            }
+            Self::InvalidBodyRadius => f.write_str("body radius must be finite and positive"),
+            Self::ObserverOnOrInsideDisc => {
+                f.write_str("the observer is on or inside the specified body radius")
+            }
+            Self::InvalidSearchInterval => f.write_str("search end must be after its start"),
+            Self::InvalidEventLongitude => f.write_str("event longitude must be finite"),
+            Self::LunarEclipseDidNotConverge => {
+                f.write_str("could not bracket or evaluate the lunar shadow geometry")
+            }
+            Self::SolarEclipseDidNotConverge => {
+                f.write_str("could not bracket or evaluate the solar shadow geometry")
+            }
+            Self::InvalidHorizonOptions => {
+                f.write_str("invalid horizon, refraction inputs or disc radius")
+            }
+            Self::RefractionOutsideModel => f.write_str(
+                "the chosen apparent horizon is below the Bennett model's altitude range",
+            ),
+            Self::UndefinedMeridian => {
+                f.write_str("the local meridian or the target's hour angle is undefined")
+            }
+            Self::UndefinedHouse(system) => write!(
+                f,
+                "{system:?} house geometry has no solution for this input"
+            ),
+            Self::UnsupportedGeometricHouse(system) => write!(
+                f,
+                "{system:?} has no geometric placement; use cusp-arc placement"
+            ),
+            Self::MissingTarget(id) => write!(f, "NAIF target {id} is not in the loaded SPKs"),
+            Self::OutOfCoverage(id) => {
+                write!(f, "epoch is outside the SPK coverage for target {id}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+/// An explicitly configured ephemeris. It does not discover files or change
+/// models when a query fails.
+pub struct Ephemeris {
+    release: JplRelease,
+    kernels: Vec<Kernel>,
+    precession_model: PrecessionModel,
+    nutation_model: NutationModel,
+    of_date_cache: Option<OfDateRotations>,
+    origin_cache: earth_orientation::OriginCache,
+}
+
+#[derive(Clone, Copy)]
+struct Leg {
+    kernel: usize,
+    segment: Segment,
+}
+
+impl Ephemeris {
+    pub fn load_spk(path: impl AsRef<Path>, release: JplRelease) -> Result<Self, Error> {
+        Self::load_spk_parts([path], release)
+    }
+
+    /// Opens the parts of one declared solution, in caller-supplied order.
+    /// At an overlap, the last supplied file wins, and within a file the last
+    /// matching segment wins. An evaluation error is not retried elsewhere.
+    pub fn load_spk_parts<P: AsRef<Path>>(
+        paths: impl IntoIterator<Item = P>,
+        release: JplRelease,
+    ) -> Result<Self, Error> {
+        let kernels = paths
+            .into_iter()
+            .map(|path| Kernel::open(path.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if kernels.is_empty() {
+            return Err(Error::NoFiles);
+        }
+        Ok(Self {
+            release,
+            kernels,
+            precession_model: PrecessionModel::default(),
+            nutation_model: NutationModel::default(),
+            of_date_cache: None,
+            origin_cache: earth_orientation::OriginCache::default(),
+        })
+    }
+
+    pub fn release(&self) -> JplRelease {
+        self.release
+    }
+
+    /// Returns `target` relative to `center`, both NAIF IDs (`0` = SSB), at TDB
+    /// seconds past J2000. No light time, aberration, or time-scale conversion
+    /// is applied. Body centers are not silently replaced with barycenters.
+    pub fn state(&mut self, target: i32, center: i32, tdb_seconds: f64) -> Result<State, Error> {
+        if !tdb_seconds.is_finite() {
+            return Err(Error::InvalidEpoch);
+        }
+        self.state_at_epoch(target, center, Epoch::from_seconds(tdb_seconds))
+    }
+
+    fn state_at_epoch(&mut self, target: i32, center: i32, et: Epoch) -> Result<State, Error> {
+        if target == center {
+            return Ok(State::default());
+        }
+        let target_chain = self.chain(target, et)?;
+        let center_chain = self.chain(center, et)?;
+        let mut out = State::default();
+        for (i, (id, _)) in target_chain.iter().enumerate() {
+            if let Some(j) = center_chain.iter().position(|(other, _)| id == other) {
+                for (chain, count, sign) in [(&target_chain, i, 1.0), (&center_chain, j, -1.0)] {
+                    for leg in chain[..count].iter().filter_map(|(_, leg)| *leg) {
+                        out.accumulate(self.kernels[leg.kernel].evaluate(leg.segment, et)?, sign);
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        let target_root = target_chain.last().expect("chain includes its start").0;
+        let center_root = center_chain.last().expect("chain includes its start").0;
+        let missing = if target_root != 0 {
+            target_root
+        } else {
+            center_root
+        };
+        if self.kernels.iter().any(|kernel| kernel.contains(missing)) {
+            Err(Error::OutOfCoverage(missing))
+        } else {
+            Err(Error::MissingTarget(missing))
+        }
+    }
+
+    fn chain(&self, mut body: i32, et: Epoch) -> Result<Vec<(i32, Option<Leg>)>, Error> {
+        let mut chain = Vec::new();
+        loop {
+            if chain.iter().any(|(id, _)| *id == body) {
+                return Err(Error::InvalidSpk("center-of-motion cycle"));
+            }
+            let leg = if body == 0 {
+                None
+            } else {
+                self.kernels
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(kernel, spk)| {
+                        spk.segment(body, et).map(|segment| Leg { kernel, segment })
+                    })
+            };
+            chain.push((body, leg));
+            match leg {
+                Some(leg) => body = leg.segment.center,
+                None => return Ok(chain),
+            }
+        }
+    }
+}

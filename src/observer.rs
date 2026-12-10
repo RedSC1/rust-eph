@@ -1,0 +1,307 @@
+//! Earth-bound observers and unrefracted horizon directions.
+
+use std::f64::consts::{FRAC_PI_2, TAU};
+
+use crate::frames::{dot, multiply, rx, ry, rz, OfDateRotations};
+use crate::{ApparentFrame, Ephemeris, Error, FramedApparentPosition, JulianDate, State};
+
+const WGS84_A_M: f64 = 6_378_137.0;
+const WGS84_F: f64 = 1.0 / 298.257_223_563;
+const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
+const DAY_SECONDS: f64 = 86_400.0;
+const ERA_RATE_RAD_S: f64 = TAU * 1.002_737_811_911_354_6 / DAY_SECONDS;
+
+type Vector = [f64; 3];
+
+/// Optional corrections at the observation epoch. `Default` deliberately
+/// neglects both polar motion and variations in length of day.
+/// These values do not convert UTC to UT1 or change the celestial pole model.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EarthRotationCorrections {
+    pub xp_rad: f64,
+    pub yp_rad: f64,
+    pub tio_locator_rad: f64,
+    /// Excess length of day, seconds, applied to the instantaneous spin rate.
+    pub lod_seconds: f64,
+}
+
+/// An Earth site, supplied per call rather than stored on the ephemeris.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeodeticObserver {
+    /// East-positive longitude, radians.
+    pub longitude_rad: f64,
+    /// North-positive WGS84 geodetic latitude, radians.
+    pub latitude_rad: f64,
+    /// WGS84 ellipsoidal height in meters, not height above the geoid.
+    pub height_m: f64,
+    pub earth_rotation: EarthRotationCorrections,
+}
+
+impl GeodeticObserver {
+    /// Use WGS84 with no observed polar-motion or LOD corrections.
+    pub fn wgs84(longitude_rad: f64, latitude_rad: f64, height_m: f64) -> Self {
+        Self {
+            longitude_rad,
+            latitude_rad,
+            height_m,
+            earth_rotation: EarthRotationCorrections::default(),
+        }
+    }
+}
+
+/// Unrefracted topocentric apparent direction in the site's local horizon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HorizontalPosition {
+    /// North = 0, east = π/2. Undefined at zenith and nadir.
+    pub azimuth_rad: Option<f64>,
+    /// Positive above the local geodetic tangent plane.
+    pub altitude_rad: f64,
+    pub distance_km: f64,
+    pub light_time_seconds: f64,
+}
+
+pub(crate) struct HorizonGeometry {
+    pub(crate) position: HorizontalPosition,
+    target_equator: Vector,
+    up_equator: Vector,
+}
+
+impl HorizonGeometry {
+    /// Sine of local hour angle; opposite signs at the two meridian crossings.
+    pub(crate) fn sin_hour_angle(&self) -> Result<f64, Error> {
+        let [x, y, z] = self.target_equator;
+        let [mx, my, _] = self.up_equator;
+        let length = x.hypot(y);
+        let projected_up = mx.hypot(my);
+        if projected_up <= 1e-15 || length <= z.abs() * 1e-15 {
+            return Err(Error::UndefinedMeridian);
+        }
+        Ok(((my / projected_up) * (x / length)) - ((mx / projected_up) * (y / length)))
+    }
+}
+
+struct ObserverAtEpoch {
+    icrf: State,
+    east_north_up: [Vector; 3], // local basis expressed in the true equator
+}
+
+impl ObserverAtEpoch {
+    fn new(
+        observer: GeodeticObserver,
+        ut1: JulianDate,
+        rotations: &OfDateRotations,
+    ) -> Result<Self, Error> {
+        let GeodeticObserver {
+            longitude_rad,
+            latitude_rad,
+            height_m,
+            earth_rotation,
+        } = observer;
+        let EarthRotationCorrections {
+            xp_rad,
+            yp_rad,
+            tio_locator_rad,
+            lod_seconds,
+        } = earth_rotation;
+        if !(-FRAC_PI_2..=FRAC_PI_2).contains(&latitude_rad)
+            || ![
+                longitude_rad,
+                height_m,
+                xp_rad,
+                yp_rad,
+                tio_locator_rad,
+                lod_seconds,
+            ]
+            .into_iter()
+            .all(f64::is_finite)
+            || height_m <= -WGS84_A_M * (1.0 - WGS84_F)
+            || lod_seconds.abs() >= DAY_SECONDS
+        {
+            return Err(Error::InvalidObserver);
+        }
+
+        let (slon, clon) = longitude_rad.sin_cos();
+        let (slat, clat) = latitude_rad.sin_cos();
+        let n = WGS84_A_M / (1.0 - WGS84_E2 * slat * slat).sqrt();
+        let earth_fixed_km = [
+            (n + height_m) * clat * clon / 1000.0,
+            (n + height_m) * clat * slon / 1000.0,
+            (n * (1.0 - WGS84_E2) + height_m) * slat / 1000.0,
+        ];
+        let polar = multiply(rz(-tio_locator_rad), multiply(ry(xp_rad), rx(yp_rad)));
+        let terrestrial_to_equator = multiply(rz(-rotations.house_angles(ut1).0), polar);
+        let to_equator = |v| terrestrial_to_equator.map(|row| dot(row, v));
+        let p = to_equator(earth_fixed_km);
+        let w = ERA_RATE_RAD_S * (1.0 - lod_seconds / DAY_SECONDS);
+        // Instantaneous terrestrial spin about the pole: the supplied angles
+        // are a snapshot, not a model of polar-motion or celestial-pole rates.
+        let v = [-p[1] * w, p[0] * w, 0.0];
+        Ok(Self {
+            icrf: State {
+                position_km: rotations.true_equator_to_icrf(p),
+                velocity_km_s: rotations.true_equator_to_icrf(v),
+            },
+            east_north_up: [
+                to_equator([-slon, clon, 0.0]),
+                to_equator([-slat * clon, -slat * slon, clat]),
+                to_equator([clat * clon, clat * slon, slat]),
+            ],
+        })
+    }
+}
+
+fn horizontal_angles([east, north, up]: Vector) -> (Option<f64>, f64) {
+    let planar = east.hypot(north);
+    let azimuth = (planar > up.abs() * 1e-15).then(|| {
+        let az = east.atan2(north).rem_euclid(TAU);
+        if az == TAU {
+            0.0
+        } else {
+            az
+        }
+    });
+    (azimuth, up.atan2(planar))
+}
+
+impl Ephemeris {
+    /// Topocentric apparent place with explicit UT1 (rotation) and TT
+    /// (ephemeris and orientation). The two dates must describe one instant.
+    /// Uses the same light-time and Sun-deflection pipeline as geocentric
+    /// positions, with site parallax and diurnal aberration. No refraction.
+    pub fn topocentric_at(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        tt: JulianDate,
+        observer: GeodeticObserver,
+        frame: ApparentFrame,
+    ) -> Result<FramedApparentPosition, Error> {
+        let site = ObserverAtEpoch::new(observer, ut1, self.of_date_rotations(tt))?;
+        self.apparent_at_offset(target, tt, frame, Some(site.icrf))
+    }
+
+    /// Same topocentric place with TT estimated by the selected ΔT preset.
+    pub fn topocentric_ut1(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        observer: GeodeticObserver,
+        frame: ApparentFrame,
+    ) -> Result<FramedApparentPosition, Error> {
+        self.topocentric_at(target, ut1, self.ut1_to_tt(ut1)?, observer, frame)
+    }
+
+    /// Topocentric altitude and azimuth, without atmospheric refraction.
+    pub fn horizontal_at(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        tt: JulianDate,
+        observer: GeodeticObserver,
+    ) -> Result<HorizontalPosition, Error> {
+        Ok(self
+            .horizon_geometry_at(target, ut1, tt, observer)?
+            .position)
+    }
+
+    pub(crate) fn horizon_geometry_at(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        tt: JulianDate,
+        observer: GeodeticObserver,
+    ) -> Result<HorizonGeometry, Error> {
+        let site = ObserverAtEpoch::new(observer, ut1, self.of_date_rotations(tt))?;
+        let place = self.apparent_at_offset(
+            target,
+            tt,
+            ApparentFrame::TrueEquatorOfDate,
+            Some(site.icrf),
+        )?;
+        let local = site
+            .east_north_up
+            .map(|basis| dot(basis, place.position_km));
+        let (azimuth_rad, altitude_rad) = horizontal_angles(local);
+        Ok(HorizonGeometry {
+            position: HorizontalPosition {
+                azimuth_rad,
+                altitude_rad,
+                distance_km: place.distance_km,
+                light_time_seconds: place.light_time_seconds,
+            },
+            target_equator: place.position_km,
+            up_equator: site.east_north_up[2],
+        })
+    }
+
+    /// Same horizontal direction with TT estimated by the selected ΔT preset.
+    pub fn horizontal_ut1(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        observer: GeodeticObserver,
+    ) -> Result<HorizontalPosition, Error> {
+        self.horizontal_at(target, ut1, self.ut1_to_tt(ut1)?, observer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NutationModel, PrecessionModel};
+
+    #[test]
+    fn horizon_has_the_north_through_east_convention_and_no_zenith_azimuth() {
+        assert_eq!(horizontal_angles([0.0, 1.0, 0.0]), (Some(0.0), 0.0));
+        assert_eq!(horizontal_angles([1.0, 0.0, 0.0]), (Some(FRAC_PI_2), 0.0));
+        assert_eq!(horizontal_angles([0.0, 0.0, 1.0]), (None, FRAC_PI_2));
+        assert_eq!(horizontal_angles([0.0, 0.0, -1.0]), (None, -FRAC_PI_2));
+    }
+
+    #[test]
+    fn wgs84_axis_lengths_and_observer_input_validation() {
+        let tt = JulianDate::from_jd(2_451_545.0).unwrap();
+        let rotations = OfDateRotations::at(tt, PrecessionModel::Iau2006, NutationModel::Iau2000A);
+        for (lat, radius, speed) in [
+            (0.0, WGS84_A_M / 1000.0, WGS84_A_M / 1000.0 * ERA_RATE_RAD_S),
+            (FRAC_PI_2, WGS84_A_M * (1.0 - WGS84_F) / 1000.0, 0.0),
+        ] {
+            let p = ObserverAtEpoch::new(GeodeticObserver::wgs84(0.5, lat, 0.0), tt, &rotations)
+                .unwrap()
+                .icrf;
+            assert!((dot(p.position_km, p.position_km).sqrt() - radius).abs() < 1e-11);
+            assert!((dot(p.velocity_km_s, p.velocity_km_s).sqrt() - speed).abs() < 1e-15);
+        }
+        for o in [
+            GeodeticObserver::wgs84(0.0, 1.6, 0.0),
+            GeodeticObserver::wgs84(f64::NAN, 0.0, 0.0),
+            GeodeticObserver::wgs84(0.0, 0.0, -WGS84_A_M),
+        ] {
+            assert!(matches!(
+                ObserverAtEpoch::new(o, tt, &rotations),
+                Err(Error::InvalidObserver)
+            ));
+        }
+        for earth_rotation in [
+            EarthRotationCorrections {
+                xp_rad: f64::INFINITY,
+                ..Default::default()
+            },
+            EarthRotationCorrections {
+                lod_seconds: f64::NAN,
+                ..Default::default()
+            },
+            EarthRotationCorrections {
+                lod_seconds: DAY_SECONDS,
+                ..Default::default()
+            },
+        ] {
+            let mut o = GeodeticObserver::wgs84(0.0, 0.0, 0.0);
+            o.earth_rotation = earth_rotation;
+            assert!(matches!(
+                ObserverAtEpoch::new(o, tt, &rotations),
+                Err(Error::InvalidObserver)
+            ));
+        }
+    }
+}

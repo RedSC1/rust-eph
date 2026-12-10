@@ -1,0 +1,732 @@
+# Luna Ephemeris
+
+A standalone Rust ephemeris library. Reads explicitly selected DE441 SPK files
+and evaluates geometric states and geocentric or topocentric apparent positions. It has no
+runtime dependencies or bundled SPK data.
+
+```rust
+use luna_ephemeris::{Ephemeris, JplRelease};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut eph = Ephemeris::load_spk("de441.bsp", JplRelease::De441)?;
+    // Mars system barycenter (4) relative to Earth (399), at J2000 TDB.
+    let mars = eph.state(4, 399, 0.0)?;
+    println!("{:?} km; {:?} km/s", mars.position_km, mars.velocity_km_s);
+    Ok(())
+}
+```
+
+Or from the shell:
+
+```sh
+cargo run --release --example state -- /path/to/de441.bsp 4 399 0
+```
+
+- Inputs: NAIF target and reference-center IDs, and `f64` TDB seconds past
+  J2000. Outputs: geometric Cartesian state, SPK J2000 frame, km and km/s.
+  Type 2 velocity is the analytical derivative of position. `state()` itself
+  remains geometric; use the apparent entry points below for corrections.
+- `load_spk_parts([...], JplRelease::De441)` accepts parts of the same declared
+  solution. Overlapping segments have deterministic SPK ordering: last file,
+  then last matching segment. Missing coverage, missing target, and read
+  failures are errors. There is no directory scan, automatic fallback, or
+  substitution of a system barycenter for a physical center.
+- Supports IEEE DAF/SPK Type 2 in frame 1. File offsets are 64 bit; the loader
+  reads segment metadata, then individual polynomial records as needed.
+  `De441` is chosen by the caller, not inferred from a filename or verified by
+  the generic SPK header. Do not mix different solutions as parts.
+
+## TT, UT1 and geocentric apparent position
+
+```rust
+use luna_ephemeris::{ApparentFrame, Ephemeris, JplRelease, JulianDate};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut eph = Ephemeris::load_spk("de441.bsp", JplRelease::De441)?;
+    let ut1 = JulianDate::from_parts(2_451_545, 0.0)?;
+    let tt = eph.ut1_to_tt(ut1)?;
+    let moon = eph.apparent_tt(301, tt)?; // or eph.apparent_ut1(301, ut1)?
+    println!("RA = {} rad, Dec = {} rad", moon.right_ascension_rad, moon.declination_rad);
+    let ecliptic = eph.apparent_ut1_in_frame(301, ut1, ApparentFrame::TrueEclipticOfDate)?;
+    println!("Longitude = {} rad, latitude = {} rad", ecliptic.longitude_rad, ecliptic.latitude_rad);
+    Ok(())
+}
+```
+
+- `apparent_tt` applies iterative light time, Sun-only point-mass deflection
+  (using a finite near-alignment denominator limit) and relativistic annual
+  aberration. `apparent_tt` and `apparent_ut1` still return **geocentric ICRF**
+  coordinates. Add `_in_frame` and select `TrueEquatorOfDate` for RA/Dec in the
+  true equatorial frame, or `TrueEclipticOfDate` for ecliptic longitude/latitude
+  from the true equinox. All angular outputs are radians.
+- By default the of-date frames use Vondrák 2011 precession (with the 2012
+  correction) and IAU 2000B nutation. The selected Earth orientation model is
+  evaluated at reception TT, not at the light-time-shifted emission TDB.
+  Both frame rotations are reused at the same TT within one instance.
+  The position calls do not compute rates. No Shapiro delay or refraction
+  is provided. The short Taiyin TT/TDB model is an approximation, not a
+  time ephemeris.
+- `delta_t_seconds(ut1)` estimates TT−UT1. The DE441 preset adjusts Taiyin's
+  historical baseline from −25.85 to −25.936 arcsec/century² with the
+  secular correction −0.91072 × (difference in acceleration) × ((year−1955.5)/100)²
+  before 1955.5. Modern table values and the BSP's Moon position are not
+  changed. The UT1 path uses this model, not UTC or EOP. Taiyin's own DE441
+  binding currently leaves the baseline unadjusted.
+- `ut1_to_tt` and `tt_to_ut1` use split Julian dates; use `from_parts` when
+  fractional precision matters. The inverse may return an error at tiny jumps
+  in the rounded historical spline. No alternate model is selected if a
+  conversion fails, or if the reception or emission epoch is outside the BSP.
+
+### Geocentric apparent longitude rate
+
+```rust
+let rate = eph.apparent_longitude_rate_ut1(199, ut1)?; // Mercury, radians per TT day
+println!("Mercury: {:.8}°/day", rate.to_degrees());
+let retrograde = rate < 0.0;
+```
+
+`apparent_longitude_rate_tt` accepts TT directly. Both entry points return
+the rate with respect to TT in the selected true ecliptic of date. The speed
+is a fourth-order centered difference of the same full apparent-position
+pipeline at ±30 and ±60 seconds, using signed arcs so 359° → 0° is not a jump.
+This adds four samples to the center evaluation; it does not change the
+  cost or results of an ordinary position call. If any necessary epoch is
+outside coverage or the longitude is undefined, the rate call returns an
+error instead of extrapolating, using a one-sided stencil, or switching data.
+
+## Topocentric positions and horizontal coordinates
+
+```rust
+use luna_ephemeris::{ApparentFrame, GeodeticObserver};
+
+let site = GeodeticObserver::wgs84(118.5_f64.to_radians(), 37.5_f64.to_radians(), 20.0);
+let moon = eph.topocentric_ut1(301, ut1, site, ApparentFrame::TrueEclipticOfDate)?;
+let horizon = eph.horizontal_ut1(301, ut1, site)?;
+println!("Moon longitude {:.6}°, altitude {:.6}°", moon.longitude_rad.to_degrees(), horizon.altitude_rad.to_degrees());
+```
+
+Longitude is east-positive, latitude north-positive, and height is in meters
+above the WGS84 ellipsoid, not above the geoid. The observer is supplied per
+call. Its position and rotation enter the apparent calculation before the
+light-time iteration, so the result includes site parallax and diurnal
+aberration. Horizontal azimuth is measured from north through east and is
+`None` at zenith or nadir. Altitude is unrefracted, relative to the local
+tangent plane; no atmospheric model or horizon dip is applied.
+
+Both `_ut1` calls estimate TT with the selected ΔT preset. If measured UT1
+and TT are available, pass them directly to `topocentric_at` or
+`horizontal_at`. Optional corrections can be supplied on the same site:
+
+```rust
+use luna_ephemeris::EarthRotationCorrections;
+
+let corrected = GeodeticObserver {
+    earth_rotation: EarthRotationCorrections {
+        xp_rad: 1.9e-6, yp_rad: -8e-7, tio_locator_rad: -7e-11, lod_seconds: 0.004,
+    },
+    ..site
+};
+let horizon = eph.horizontal_at(301, ut1, tt, corrected)?;
+```
+
+The sample values illustrate units only. For real corrections supply the
+sample for the query epoch. `GeodeticObserver::wgs84` uses zero corrections
+intentionally; the library does not fetch, interpolate, or substitute EOP,
+apply observed celestial-pole offsets, or differentiate polar motion. Site
+velocity uses the instantaneous spin rate. Earth orientation still follows
+the selected precession/nutation pair. Invalid input, missing SPK data, or
+failed light-time iteration returns an error, with no geocentric fallback.
+
+## Rise, set and meridian transit
+
+```rust
+use luna_ephemeris::{Disc, HorizonOptions, Refraction, RiseSet, RiseSetOutcome, TransitKind, SUN_MEAN_RADIUS_KM};
+
+let end = ut1.add_seconds(86_400.0)?;
+let horizon = HorizonOptions {
+    horizon_altitude_rad: 0.0,
+    disc: Disc::UpperLimb { radius_km: SUN_MEAN_RADIUS_KM },
+    refraction: Refraction::Bennett { pressure_hpa: 1010.0, temperature_c: 15.0 },
+};
+if let RiseSetOutcome::Found(sunrise) = eph.search_rise_set_ut1(10, ut1, end, site, RiseSet::Rise, horizon)? {
+    println!("Sunrise (UT1): {:?}", sunrise.ut1.parts());
+}
+let upper = eph.search_meridian_transit_ut1(10, ut1, end, site, TransitKind::Upper)?;
+```
+
+Searches return the first requested event in `(start, end]`. They use the
+same topocentric pipeline, supplied site and selected DE solution's TT−UT1
+preset. Sites with additional Earth rotation corrections keep that sample
+fixed across the window. No data are read outside the search window for the
+purpose of bracketing (the position calculation still needs emission-time
+SPK coverage).
+
+- The threshold is geometric with `Refraction::None`, apparent with Bennett.
+  No horizon dip is inferred from site height. For civil twilight, use
+  `Disc::Center`, no refraction, and a −6° threshold.
+- Upper-limb searches use the caller's spherical radius and the instantaneous
+  topocentric range. The Moon's mean radius is also provided; neither radius
+  is selected automatically, and no fitted lunar limb profile is implied.
+- Bennett is Taiyin's true-to-apparent formula. Local pressure and temperature
+  are required, with 0 < pressure ≤ 1500 hPa and −100 ≤ temperature ≤ 100 °C.
+  Apparent thresholds below the value mapped from a geometric altitude of −1°
+  return `RefractionOutsideModel`. Use no refraction for deeper thresholds.
+- `AboveHorizon` and `BelowHorizon` describe only the searched window, not the
+  object's long-term visibility. A tangency is `Grazes`, and a crossing in
+  only the opposite direction is `NoRequestedCrossing`. The search refines
+  altitude extrema so brief crossings can be found even if both coarse
+  endpoints are on one side of the threshold. The mesh is intended for the
+  Sun, Moon and planets, not rapid Earth satellites.
+- Upper and lower meridian transits solve the center's topocentric hour
+  angle (0 or π); they are not altitude extrema and can occur below the
+  horizon. They do not take limb or refraction options. `None` means no
+  such transit in the interval; an undefined meridian or missing SPK is
+  an error, not a switch to a different model.
+
+## Solar and lunar crossings
+
+Find the first event in an explicit TT or UT1 window. For example, to find
+the March 2024 crossing of solar longitude 0° and the next new Moon:
+
+```rust
+use luna_ephemeris::{JulianDate, LunarPhase};
+
+let start = JulianDate::from_jd(2_460_388.5)?;
+let end = start.add_seconds(35.0 * 86_400.0)?;
+let equinox_tt = eph.search_solar_longitude_tt(start, end, 0.0)?;
+let new_moon_tt = eph.search_lunar_phase_tt(start, end, LunarPhase::NewMoon)?;
+```
+
+`search_moon_longitude_tt` searches for any specified longitude, in radians.
+Use `search_lunar_node_tt` with `LunarNode::Ascending` or `LunarNode::Descending`
+to find a zero of the Moon's apparent geocentric latitude in the true
+ecliptic of date. That crossing is not the direction of the instantaneous
+osculating node. The four phases are crossings of the corresponding apparent
+Moon–Sun longitude differences, not extrema of illuminated fraction.
+
+All four searches also have `_ut1` forms. Windows are **`(start, end]`**:
+an event exactly at the start is skipped, and an event exactly at the end
+is included. `Ok(None)` is a searched window without that event, not missing
+ephemeris data. An evaluation failure is returned immediately; neither the
+selected precession or nutation models nor the loaded SPK are replaced. The solver
+samples only reception epochs inside the window; apparent-place light time
+still requires coverage at the corresponding emission epochs.
+
+## Global lunar eclipses
+
+Search for the first eclipse whose greatest phase falls in `(start, end]`.
+For example, to find the September 2025 total lunar eclipse:
+
+```rust
+use luna_ephemeris::JulianDate;
+
+let start = JulianDate::from_jd(2_460_924.5)?;
+let end = JulianDate::from_jd(2_460_928.5)?;
+if let Some(event) = eph.search_lunar_eclipse_tt(start, end)? {
+    println!("{:?}, maximum TT JD {:?}", event.kind, event.maximum.parts());
+    println!("Totality: {:?} to {:?}", event.contacts.u2, event.contacts.u3);
+}
+```
+
+The result includes the kind, time of greatest eclipse, umbral and penumbral
+magnitudes, and contacts: P1/P4 for the penumbra, U1/U4 when there is umbral
+contact, and U2/U3 for totality. Absent contacts are `None`. To find later
+eclipses, use the returned `maximum` as the start of the next search.
+`search_lunar_eclipse_ut1` accepts UT1 limits and returns all times in UT1.
+
+This uses the existing full-moon search for candidates, Taiyin's default
+NASA Danjon shadow enlargement and a circular lunar limb with the
+Astronomical Almanac radius. It solves greatest eclipse and contacts from
+actual apparent Sun/Moon positions, not from fitted shadow elements.
+The full moon can be up to 12 hours outside the requested interval, and
+contacts can also be outside it. If a required sample is outside the loaded
+SPK's coverage, the search returns an error, not a different model or
+`None`. There is no observer-dependent visibility or lunar topography here.
+
+## Tropical houses
+
+```rust
+use luna_ephemeris::{ApparentFrame, Ephemeris, HouseSystem, JplRelease, JulianDate};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut eph = Ephemeris::load_spk("de441.bsp", JplRelease::De441)?;
+    let ut1 = JulianDate::from_jd(2_460_409.26)?;
+    let (longitude, latitude) = ((-97.0_f64).to_radians(), 32.8_f64.to_radians());
+    let geometry = eph.house_geometry_ut1(ut1, longitude, latitude)?;
+    let chart = geometry.houses(HouseSystem::Placidus)?;
+    let moon = eph.apparent_ut1_in_frame(301, ut1, ApparentFrame::TrueEclipticOfDate)?;
+    let place = geometry.geometric_position(HouseSystem::Placidus, moon.longitude_rad, moon.latitude_rad)?;
+    println!("ASC: {}°, Moon: house {}", chart.ascendant_rad.to_degrees(), place.continuous());
+    Ok(())
+}
+```
+
+`houses_ut1` and `houses_tt` are one-step equivalents for computing a chart.
+`HouseGeometry::from_armc` bypasses the time model when ARMC and true obliquity
+are already known. Longitude is east-positive, all angles are radians, and
+house numbers start at 1. The chart includes ASC, MC, Vertex and East Point.
+
+| Systems | Fractional position |
+| --- | --- |
+| Placidus, Koch, Regiomontanus, Campanus, Alcabitius, Polich/Page, Meridian | System-specific geometry using both ecliptic longitude and latitude |
+| Morinus | System-specific equatorial grid using longitude only |
+| Whole Sign, Equal, Porphyry, Equal MC, Vehlow, Sripati | `chart.position_from_longitude()` interpolates directly along the ecliptic between adjacent cusps |
+
+All 14 return cusp longitudes when defined; cusp-arc interpolation is also
+available for any ordered chart. The two position methods are intentionally
+separate. For Sripati, Luna measures the actual cusp arcs rather than using
+the different shortcut in Swiss's `swe_house_pos()`.
+
+No fallback: Placidus and Koch cusp requests at or beyond the polar circle
+return `UndefinedHouse`. A circumpolar target or missing semi-arc in a geometric
+method also fails when that arc is required. Other house systems still work at
+high latitude wherever their own geometry is defined. Koch's optional
+approximation from Taiyin was not ported.
+
+## Sidereal positions, houses and ayanamsha
+
+```rust
+use luna_ephemeris::{Ayanamsha, HouseSystem, JulianDate};
+
+let chart = eph.sidereal_houses_ut1(ut1, longitude, latitude, HouseSystem::WholeSign, Ayanamsha::Lahiri)?;
+println!("First cusp: {}°", chart.cusps_rad[0].to_degrees());
+
+let custom = Ayanamsha::ReferenceEpoch {
+    reference_tt: JulianDate::from_jd(2_451_545.0)?,
+    mean_offset_rad: 23.75_f64.to_radians(),
+};
+let offset = eph.ayanamsha_ut1(ut1, custom)?;
+println!("Mean offset: {}°", offset.mean_rad.to_degrees());
+```
+
+Built-ins: Fagan/Bradley, Lahiri, Raman, Krishnamurti, Galactic Center 0
+Sagittarius, True Chitra, True Revati, True Pushya, and True Mula. The first
+four preserve their historical anchor conventions while using the instance's
+precession model. Stellar presets use built-in astrometry and require Earth
+and Sun states from the loaded SPK. They do not require a star catalog at
+runtime and do not switch to an approximate zodiac if the SPK is unavailable.
+Reference-epoch models do not require a planetary state. A custom reference
+always takes TT and the **mean** offset at that instant, in radians.
+
+`ayanamsha_tt` and `ayanamsha_ut1` return mean and true offsets. The latter
+offset includes longitude nutation and is subtracted from the true-of-date
+cusps and angles. Whole Sign cusps start at the beginning of the *sidereal*
+ascendant's sign. ARMC and the returned house geometry remain unshifted.
+`sidereal_houses_tt` takes TT instead of UT1. These calls do not set a global
+zodiac or change the behavior of `houses_ut1` or `houses_tt`.
+
+Use the same `Ayanamsha` for a geocentric apparent position and longitude rate:
+
+```rust
+use luna_ephemeris::Ayanamsha;
+
+let mercury = eph.sidereal_position_ut1(199, ut1, Ayanamsha::Lahiri)?;
+let rate = eph.sidereal_longitude_rate_ut1(199, ut1, Ayanamsha::Lahiri)?;
+println!("{:.6}°, {:.8}°/day", mercury.longitude_rad.to_degrees(), rate.to_degrees());
+```
+
+The sidereal longitude is the true tropical longitude minus the true
+ayanamsha; latitude, distance and light time are unchanged. The rate uses
+the centered apparent-position stencil with the ayanamsha recomputed at
+each sample. A negative rate denotes retrograde motion, and both the TT and
+UT1 entry points return radians per TT day. Use the corresponding `_tt`
+methods when the instant is already in TT.
+
+These methods return `Result<T, Error>`, not numeric status flags. A failed
+position, unavailable sample, or invalid reference offset returns an error.
+No fixed reference plane or automatic fallback is provided by these APIs.
+
+## Lunar nodes and mean Black Moon
+
+```rust
+use luna_ephemeris::{Ayanamsha, LunarPoint, LunarPointFrame};
+
+let north_node = eph.lunar_point_ut1(
+    LunarPoint::TrueAscendingNode,
+    ut1,
+    LunarPointFrame::TrueEclipticOfDate,
+)?;
+println!("North node: {:.6}°", north_node.longitude_rad.to_degrees());
+
+let lilith = eph.lunar_point_ut1(
+    LunarPoint::MeanApogee,
+    ut1,
+    LunarPointFrame::Sidereal(Ayanamsha::Lahiri),
+)?;
+println!("Mean Lilith: {:.6}°", lilith.longitude_rad.to_degrees());
+```
+
+`lunar_point_tt` also accepts TT directly. Each call returns longitude,
+latitude, and signed longitude rate (radians per TT day), with no physical
+distance. Select either tropical ecliptic of date (mean or true) or pass the
+same sidereal ayanamsha as for planets and houses.
+
+The **true** ascending and descending nodes are the intersection of the
+instantaneous, geocentric lunar orbital plane from the loaded SPK with the
+selected model's mean ecliptic of date. The true-ecliptic output refers the
+longitude to the true equinox; it does not apply light time, aberration or
+deflection. The **mean** nodes use the IERS 2003 mean ascending node;
+`MeanApogee` is Taiyin's Delaunay mean Black Moon, not the instantaneous
+apoapsis or an interpolated natural apogee. These mean directions do not
+use the SPK unless the requested sidereal preset needs a stellar apparent
+direction. Ascending and descending nodes are 180° apart.
+
+The rate uses the centered ±30 s and ±60 s stencil. True nodes return an
+error if a required sample falls outside SPK coverage: no extrapolation,
+one-sided derivative, or substitution of the mean node.
+
+## Planetary phase, elongation and apparent diameter
+
+```rust
+let venus = eph.phenomena_ut1(299, ut1, 6_051.8)?; // NAIF target, UT1, radius in km
+println!("Phase angle: {:.6}°, illuminated: {:.3}%",
+    venus.phase_angle_rad.to_degrees(), 100.0 * venus.illuminated_fraction);
+println!("Solar elongation: {:.6}°, diameter: {:.3} arcsec",
+    venus.solar_elongation_rad.to_degrees(),
+    3600.0 * venus.apparent_diameter_rad.to_degrees());
+```
+
+`phenomena_tt` accepts TT directly. Both calls return geocentric values.
+Elongation is the apparent Sun–body separation at Earth; phase angle is at
+the body in the triangle formed by the apparent Sun and body vectors, each
+with its own light-time correction. This matches Taiyin and is not a
+separate light-time solution for sunlight traveling to the body. The Sun
+itself returns phase angle 0, illuminated fraction 1, and elongation 0.
+
+Supply the spherical radius in **kilometers**. It affects only the diameter,
+`2 × asin(radius / geocentric range)`; the API does not
+infer a size from the target, include Saturn's rings, or compute magnitudes.
+Invalid radii, an observer on or inside the sphere, missing targets, and
+out-of-coverage times are errors. A target such as `499` (Mars center) is
+never silently substituted with `4` (Mars system barycenter).
+
+## Choosing precession and nutation
+
+Set either model on the existing `Ephemeris` instance before computing houses
+or true-of-date apparent positions. Each setter leaves the other model alone:
+
+```rust
+use luna_ephemeris::{NutationModel, PrecessionModel};
+
+eph.set_precession_model(PrecessionModel::Iau2006);
+eph.set_nutation_model(NutationModel::Iau2000A);
+```
+
+Choose any of `Vondrak2011`, `Iau2006`, `Iau2000`, `Iau1976` or
+`Newcomb1895` for precession and any of `Iau2000B`, `Iau2000A` or
+`Iau1980` for nutation. The mean obliquity comes from the selected
+precession. P03 adjustments to IAU 2000A apply only with IAU 2006.
+The default remains `Vondrak2011` and `Iau2000B`; there is no additional
+flag, and no automatic substitution of another model.
+
+Houses, horizontal coordinates, and the standalone
+`eph.greenwich_apparent_sidereal_time(ut1, tt)` use **ERA(UT1) − EO(TT)**.
+The EO uses the same equator and equinox as true-of-date apparent positions.
+The four standard pairings match ERFA: IAU 1976/1980 (`gst94`),
+IAU 2000/2000A (`gst00a`), IAU 2000/2000B (`gst00b`), and
+IAU 2006/2000A (`gst06a`). For the older one-date `gst94` and `gst00b`
+conventions, use identical numerical inputs to reproduce that behavior.
+With distinct dates, rotation stays on UT1 and the celestial origin on TT.
+
+Other choices do **not** borrow the IAU 2006 CIO locator series.
+They use an integrated mean pole (Vondrák Table 9 as a corrected predictor
+for that model), the actual selected nutation, and a fast approximation
+for the small nutational contribution to the CIO locator. A local cache
+reuses the mean-pole integration for nearby dates. The pole itself is not
+approximated by a different nutation model.
+
+The Vondrák paper's ±200,000-year range is for **precession**, not for
+nutation, UT1 or apparent positions; it does not extend Luna's
+`JulianDate` or SPK coverage. For the default pair, the fast locator
+differed from direct integration of the same pole by about **0.015 mas**
+at ±24.27 years and at most **0.631 mas** at the sampled ±2,000.27 years.
+Those are sampled implementation differences, not physical accuracy bounds.
+The orientation selection does not change ICRF positions, SPK selection,
+the ΔT policy, or apply observed EOP corrections.
+
+## Verification
+
+`cargo test` runs self-contained tests, including both byte orders, seam and
+endpoint selection, derivative evaluation, and no fallback after an I/O error.
+It also checks published ERFA GST fixtures, cache boundaries, and the
+mixed locator against direct integration. For deeper locator checks and
+an independent GAST/true-equator comparison against ERFA and Taiyin:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
+    -I "$ERFA_INCLUDE" tests/earth_orientation_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" "$ERFA_LIB" -o /tmp/luna-earth-oracle
+LUNA_EARTH_ORIENTATION_ORACLE=/tmp/luna-earth-oracle \
+    cargo test --release --lib earth_orientation::tests -- --include-ignored --nocapture
+```
+
+On the test grid (all 15 pairings and the same-date and split-date
+conventions at nine epochs), the maximum GAST difference was about
+0.0000061 arcsec against the appropriate ERFA or Taiyin reference.
+
+To verify solar/lunar longitude events, phases, nodes, and window boundaries
+against Taiyin using the **same original DE441 BSP**:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
+    tests/lunar_event_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" \
+    -o /tmp/luna-event-oracle
+DE441_BSP=/absolute/path/to/de441.bsp LUNA_EVENT_ORACLE=/tmp/luna-event-oracle \
+    cargo test --release --test lunar_events_de441 -- --ignored --nocapture
+```
+
+The C++ oracle calls Taiyin's longitude and lunar-phase search functions.
+For apparent lunar nodes it separately brackets zero latitude using Taiyin's
+apparent positions. The test oracle explicitly applies Luna's DE441 tidal
+ΔT correction for UT1 comparisons; neither library's default is changed.
+Coverage errors at the two ends of the BSP are compared against raw Taiyin
+positions, since Taiyin's bounded event API can report those as no event.
+Across 145 interior TT/UT1 queries, the largest event-time difference among
+the 144 matches was **0.051 ms**, and one query correctly found no event.
+
+Global lunar eclipse verification uses the same DE441 BSP in Luna and
+the C++ search, with the same shadow/radius and the same ΔT for UT1:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
+    tests/lunar_eclipse_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" \
+    -o /tmp/luna-eclipse-oracle
+DE441_BSP=/absolute/path/to/de441.bsp LUNA_ECLIPSE_ORACLE=/tmp/luna-eclipse-oracle \
+    cargo test --release --test lunar_eclipse_de441 -- --ignored --nocapture
+```
+
+The tests matched 78 results (28 penumbral, 18 partial, 32 total, including
+repeated events in different time-scale windows). Greatest eclipse differed
+by at most **0.04 ms** and the applicable contacts by **14.5 ms**. The contact
+comparison is against Taiyin's fitted shadow elements, not an estimate of
+observational accuracy. Tests also cover an ordinary full moon, exact
+window endpoints, and missing SPK coverage.
+
+To reproduce the independent Taiyin evaluator comparison with a built Taiyin
+static astronomy library:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/taiyin_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/luna-taiyin-oracle
+DE441_BSP=/absolute/path/to/de441.bsp TAIYIN_ORACLE=/tmp/luna-taiyin-oracle \
+    cargo test --release --test de441 --test apparent_de441 --test longitude_rate_de441 \
+    -- --ignored --nocapture
+```
+
+The geometric oracle uses the exact same TDB seconds in both readers. The
+apparent oracle uses Taiyin's correction pipeline with the same light-time,
+deflection and aberration options and Taiyin's two true-of-date matrices.
+Its UT1 comparison applies the published
+DE441 tidal adjustment separately to Taiyin's baseline so a model difference
+is not counted as a position error. These tests compare implementations, not
+the physical accuracy of the ephemeris or historical ΔT, precession and nutation models.
+
+Local verification against the 3.31 GB merged DE441 BSP: 5,058 geometric
+states and 2,200 TT/UT1 places per apparent frame. The largest ICRF Cartesian
+difference was 4.08 mm; both true-of-date frames stayed below 15.2 mm in
+Cartesian position and 0.000056 mas in direction. The sample includes remote
+epochs near year 10000 to exercise the long-term obliquity model.
+
+On that same BSP, 2,069 true-ecliptic longitude rates differed from
+Taiyin's native speed path by at most **3.78 × 10⁻⁸ deg/day**.
+The comparison includes both Mercury stations in April 2024 and the Sun's
+passage through 0° that March. Station and wrap side samples stayed within
+**8.91 × 10⁻¹¹ deg/day** of Taiyin. A separate coverage test checks that the
+rate fails when the center position succeeds but a sample's light-time
+solution leaves the kernel.
+
+The house oracle is a separate **test-only** executable. To run it, provide
+the Swiss headers and a built library exposing its internal frame functions
+(a static build works), as well as Taiyin's two static libraries:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" -I "$SWISS_SRC" tests/house_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_astrology_extension.a" "$TAIYIN_BUILD/libtaiyin_ephemeris.a" \
+    "$SWISS_LIB" -o /tmp/luna-house-oracle
+DE441_BSP=/absolute/path/to/de441.bsp HOUSE_ORACLE=/tmp/luna-house-oracle \
+    SWISS_EPHE_PATH=/absolute/path/to/swiss/ephe \
+    cargo test --release --test houses_swiss -- --ignored --nocapture
+```
+
+Swiss 3.00.00: 588 charts with shared ARMC and true obliquity differed by at
+most 0.000787 arcsec; 327 geometric and 252 cusp-arc positions differed by at
+most 0.000000055 house. Running both time APIs at the same UT1 and location
+without aligning the time/frame models gave a maximum cusp difference of
+0.00515 arcsec across 70 modern charts. Eight undefined charts were rejected.
+
+Selecting IAU 2006 precession and IAU 2000A nutation, and the corresponding
+models in Swiss, the same 70 charts (same UT1, TT, and location) differed by at
+most **0.000578 arcsec** at the cusps and **0.000194 arcsec** in ARMC.
+With shared ARMC and obliquity, 40
+geometric positions differed by at most **0.000000042 house**. The GAST
+calculation also passes the ERFA `gst06a` reference case; the measured Swiss
+differences are comparisons between implementations, not accuracy bounds.
+
+The IAU 1976 and Newcomb models were checked on those same 70 charts,
+each with both nutation choices. Swiss's IERS sidereal routine retains its
+IAU 2006 sidereal polynomial even when an older precession is selected.
+Luna instead derives the equation of the origins from the selected matrix.
+The first two error columns therefore measure different things.
+
+| Precession | Max difference rotating a basis vector | Max cusp difference, direct UT1/TT | Max cusp/angle difference, shared ARMC and obliquity |
+| --- | ---: | ---: | ---: |
+| IAU 1976 | <0.000000001″ | 0.136″ | 0.000202″ |
+| Newcomb 1895 | 0.00000489″ | 0.538″ | 0.000202″ |
+
+The Newcomb precession port keeps Taiyin's B1850 origin, JD 2396758.0;
+Swiss uses JD 2396758.2035810 for the precession angles. The true equator
+rotations also pass an independent check against the Taiyin matrices and
+the requested nutation series.
+
+The same five sites and fourteen house systems were compared using all nine
+sidereal presets and two custom TT anchors: **770 charts** against Swiss
+3.00.00. With the same UT1 and TT, maximum differences across the cusps and
+angles were 0.0134″ for historical presets, 0.0429″ for stellar presets
+(True Revati), and 0.00653″ for the custom anchors. Whole Sign cusps selected
+the same signs in all cases. This comparison uses Swiss's native ephemeris
+and star catalog for its stellar anchors; Luna uses the loaded DE441 and
+Taiyin's astrometry. The test needs the Swiss `.se3` data and `sefstars.txt`
+in `SWISS_EPHE_PATH`.
+
+The sidereal position oracle links both libraries for comparison only:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$SWISS_SRC" tests/sidereal_position_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_astrology_extension.a" "$TAIYIN_BUILD/libtaiyin_ephemeris.a" \
+    "$SWISS_LIB" -o /tmp/luna-sidereal-position-oracle
+DE441_BSP=/absolute/path/to/de441.bsp SWISS_EPHE_PATH=/absolute/path/to/swiss/ephe \
+    SIDEREAL_POSITION_ORACLE=/tmp/luna-sidereal-position-oracle \
+    cargo test --release --test sidereal_position_de441 -- --ignored --nocapture
+```
+
+Across 555 sidereal position and longitude-rate checks, including Mercury
+before and after a station and the Sun crossing 0°:
+
+| Reference | Max longitude difference | Max latitude difference | Max range difference | Max longitude-rate difference |
+| --- | ---: | ---: | ---: | ---: |
+| Taiyin, same DE441 SPK | 1.82 × 10⁻⁸″ | 1.60 × 10⁻⁸″ | 2.87 mm | 1.04 × 10⁻⁸ deg/day |
+| Swiss 3.00.00, native files and star catalog | 0.0439″ | 0.000532″ | 15.8 km | 5.31 × 10⁻⁷ deg/day |
+
+The largest Swiss range difference occurred for Neptune at a range of
+4.64 billion km. Differentiating Swiss's longitudes independently also gave
+agreement within 3.65 × 10⁻⁷ deg/day. These are observed differences for the
+sample, not accuracy bounds.
+
+The lunar-point comparison uses the same DE441 BSP for Luna and Taiyin,
+and Swiss's native `.se3` data for the Swiss true nodes. Both references
+are evaluated at the same TT; the true nodes are geometric (`TRUEPOS`).
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$SWISS_SRC" tests/lunar_points_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_astrology_extension.a" "$TAIYIN_BUILD/libtaiyin_ephemeris.a" \
+    "$SWISS_LIB" -o /tmp/luna-lunar-points-oracle
+DE441_BSP=/absolute/path/to/de441.bsp SWISS_EPHE_PATH=/absolute/path/to/swiss/ephe \
+    LUNAR_POINTS_ORACLE=/tmp/luna-lunar-points-oracle \
+    cargo test --release --test lunar_points_de441 -- --ignored --nocapture
+```
+
+Across 570 cases from 1970 to 2024 (38 epochs × 5 points × 3 frames),
+including the ascending mean node's retrograde 0° crossing:
+
+| Point | Max longitude difference vs Taiyin | Max longitude-rate difference vs Taiyin | Max longitude difference vs Swiss 3.00.00 | Max longitude-rate difference vs Swiss 3.00.00 |
+| --- | ---: | ---: | ---: | ---: |
+| Mean nodes | 7.33 × 10⁻¹⁰″ | 2.53 × 10⁻¹⁰ deg/day | 0.0635″ | 2.89 × 10⁻⁸ deg/day |
+| True nodes | 5.50 × 10⁻¹⁰″ | 5.05 × 10⁻¹⁰ deg/day | 0.0187″ | 2.49 × 10⁻⁵ deg/day |
+| Mean apogee | 1.06 × 10⁻⁷″ | 4.97 × 10⁻⁸ deg/day | 0.0694″ | 7.89 × 10⁻⁸ deg/day |
+
+The largest latitude differences were 8.67 × 10⁻⁹″ vs Taiyin and 0.00134″ vs
+Swiss, both for the mean apogee. The Swiss values compare distinct models
+and implementations, not absolute errors: its mean points use a different
+lunar theory, and the rates above use the speed reported by each library.
+
+For the topocentric comparison, select IAU 2006/2000A in both references and
+match the actual UT1 and TT. Taiyin uses the same DE441 BSP and its independent
+CIO/ERA observer transform; Swiss 3.00.00 uses its native `.se3` data and is
+compared only on the zero-polar-motion, nominal-spin cases. The oracle takes
+the unrefracted altitude from Swiss.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$SWISS_SRC" tests/topocentric_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" "$SWISS_LIB" -o /tmp/luna-topocentric-oracle
+DE441_BSP=/absolute/path/to/de441.bsp SWISS_EPHE_PATH=/absolute/path/to/swiss/ephe \
+    TOPOCENTRIC_ORACLE=/tmp/luna-topocentric-oracle \
+    cargo test --release --test topocentric_de441 -- --ignored --nocapture
+```
+
+Maxima across ten bodies, six epochs and five sites, including negative
+height, 4,650 m height and latitude 89.9°:
+
+| Reference | Cases | Longitude | Latitude | Azimuth | Altitude | Range |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Taiyin, with and without explicit corrections | 600 | 3.16 × 10⁻⁸″ | 1.90 × 10⁻⁸″ | 4.21 × 10⁻⁶″ | 1.54 × 10⁻⁶″ | 2.87 mm |
+| Swiss 3.00.00, no corrections | 300 | 0.00116″ | 0.000584″ | 0.00237″ | 0.00110″ | 15.8 km |
+
+The Swiss range difference is dominated by Neptune; the Moon's range differed
+by at most 0.692 m. These are differences between implementations on this
+sample, not accuracy bounds. The tests also verify that changing site, height,
+UT1, polar motion or LOD affects the intended calculation without leaking
+settings into the subsequent call.
+
+The rise/set oracle compares the same DE441 BSP against Taiyin's public
+Sun, Moon and planet visibility entry points, and against Swiss 3.00.00
+`swe_rise_trans_true_hor` using its own DE441-derived `.se3` data. Three
+ordinary sites include sea-level and high-altitude weather; ±78° sites
+cover both polar day and polar night. All eight no-rise/no-set cases agreed,
+and upper and lower transits were still found there.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$SWISS_SRC" tests/rise_set_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" "$SWISS_LIB" -o /tmp/luna-rise-set-oracle
+DE441_BSP=/absolute/path/to/de441.bsp SWISS_EPHE_PATH=/absolute/path/to/swiss/ephe \
+    RISE_SET_ORACLE=/tmp/luna-rise-set-oracle \
+    cargo test --release --test rise_set_de441 -- --ignored --nocapture
+```
+
+| Event | Matches | Max difference vs Taiyin | Max difference vs Swiss 3.00.00 |
+| --- | ---: | ---: | ---: |
+| Unrefracted center crossing, including custom horizons | 162 | 0.027 ms | 0.00673 s |
+| Unrefracted upper limb | 36 | 0.027 ms | 0.0631 s |
+| Refracted center / upper limb | 108 | 0.027 ms | 2.845 s |
+| Upper / lower meridian transit | 80 | 0.027 ms | 0.000108 s |
+
+The Swiss geometric upper-limb comparison uses its own built-in radii,
+not the caller-supplied Taiyin radii. The refracted comparison keeps each
+library's own atmospheric model. These differences are not accuracy bounds.
+
+The near-equal maxima against Taiyin share a sidereal-time offset: its event
+path uses an equinox-based equation of the equinoxes, while the selected
+Luna IAU 2006/2000A mode uses ERA minus the equation of the origins. In a
+diagnostic run, converting the measured sidereal-angle difference at the
+same epochs to time explained the result to within 8 µs. Tightening the
+Luna root tolerance from 50 µs to 0.1 µs did not remove the offset.
+
+For phase and elongation, the oracle uses the same DE441 BSP and identical
+explicit target IDs in Taiyin. It also checks Taiyin's public phenomena API
+for the Sun, Moon, Mercury and Venus, which have physical centers in the
+file. Swiss 3.00.00 is checked both through `swe_pheno` and by computing the
+same apparent-position triangle from Swiss's positions and the caller's radius.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$SWISS_SRC" tests/phenomena_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" "$SWISS_LIB" -o /tmp/luna-phenomena-oracle
+DE441_BSP=/absolute/path/to/de441.bsp SWISS_EPHE_PATH=/absolute/path/to/swiss/ephe \
+    PHENOMENA_ORACLE=/tmp/luna-phenomena-oracle \
+    cargo test --release --test phenomena_de441 -- --ignored --nocapture
+```
+
+Maxima across 444 cases, including new/full Moon, the 2004 Venus transit,
+and custom Sun, Moon, Venus and Neptune radii:
+
+| Reference | Phase angle | Illuminated fraction | Elongation | Diameter |
+| --- | ---: | ---: | ---: | ---: |
+| Taiyin, same DE441 | 2.82 × 10⁻⁸″ | 6.82 × 10⁻¹⁴ | 2.82 × 10⁻⁸″ | 3.31 × 10⁻¹⁰″ |
+| Swiss 3.00.00, native conventions | 23.1″ | 4.85 × 10⁻⁵ | 0.00110″ | 3.69 × 10⁻⁶″ |
+| Swiss 3.00.00, matched triangle and radius | 0.00110″ | 2.43 × 10⁻⁹ | 0.00110″ | 3.69 × 10⁻⁶″ |
+
+Native Swiss evaluates its heliocentric leg at the retarded planetary epoch,
+unlike the two apparent vectors used by Taiyin and Luna. The native Swiss
+fraction comparison excludes the Sun (its unfilled phase fraction is 0),
+and the native diameter comparison uses only Swiss's built-in radii.
+
+Format references: [NAIF DAF](https://naif.jpl.nasa.gov/pub/naif/toolkit_docs/C/req/daf.html)
+and [NAIF SPK](https://naif.jpl.nasa.gov/pub/naif/toolkit_docs/C/req/spk.html).

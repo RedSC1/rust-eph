@@ -1,0 +1,315 @@
+use crate::time::tdb_from_tt;
+use crate::{ApparentFrame, Ephemeris, Error, JulianDate, State};
+
+const SSB: i32 = 0;
+const EARTH: i32 = 399;
+const SUN: i32 = 10;
+pub(crate) const AU_KM: f64 = 149_597_870.7;
+const LIGHT_SECONDS_PER_KM: f64 = (0.00577551833109 * 86_400.0) / AU_KM;
+const SOLAR_SCHWARZSCHILD_KM: f64 = 1.97412574336e-8 * AU_KM;
+const SOLAR_DEFLECTION_LIMIT: f64 = 1e-6;
+const LIGHT_TIME_TOLERANCE: f64 = 1e-13 * 86_400.0;
+const LONGITUDE_RATE_STEP_SECONDS: f64 = 30.0;
+
+type Vector = [f64; 3];
+
+/// Geocentric apparent position in ICRF axes, not the true equator of date.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ApparentPosition {
+    pub position_km: [f64; 3],
+    pub distance_km: f64,
+    pub right_ascension_rad: f64,
+    pub declination_rad: f64,
+    pub light_time_seconds: f64,
+}
+
+/// Apparent place in the axes named by `frame`, relative to the requested observer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FramedApparentPosition {
+    pub frame: ApparentFrame,
+    pub position_km: [f64; 3],
+    pub distance_km: f64,
+    /// Right ascension in equatorial axes, or longitude in ecliptic axes.
+    pub longitude_rad: f64,
+    /// Declination in equatorial axes, or latitude in ecliptic axes.
+    pub latitude_rad: f64,
+    pub light_time_seconds: f64,
+}
+
+fn add(a: Vector, b: Vector) -> Vector {
+    std::array::from_fn(|i| a[i] + b[i])
+}
+
+fn sub(a: Vector, b: Vector) -> Vector {
+    std::array::from_fn(|i| a[i] - b[i])
+}
+
+fn scale(v: Vector, factor: f64) -> Vector {
+    v.map(|x| x * factor)
+}
+
+fn dot(a: Vector, b: Vector) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub(crate) fn direction(v: Vector) -> Result<(Vector, f64), Error> {
+    let d = dot(v, v).sqrt();
+    if !d.is_finite() || d <= 0.0 {
+        return Err(Error::UndefinedDirection);
+    }
+    Ok((scale(v, d.recip()), d))
+}
+
+fn solar_deflection(p: Vector, source: Vector, observer_from_sun: Vector) -> Result<Vector, Error> {
+    let (e, distance) = direction(observer_from_sun)?;
+    let (q, _) = direction(add(observer_from_sun, source))?;
+    let factor =
+        SOLAR_SCHWARZSCHILD_KM / (distance * (1.0 + dot(q, e)).max(SOLAR_DEFLECTION_LIMIT));
+    let correction = scale(sub(scale(e, dot(p, q)), scale(q, dot(p, e))), factor);
+    direction(add(p, correction)).map(|(v, _)| v)
+}
+
+fn annual_aberration(
+    u: Vector,
+    earth_velocity: Vector,
+    sun_distance: f64,
+) -> Result<Vector, Error> {
+    let beta = scale(earth_velocity, LIGHT_SECONDS_PER_KM);
+    let inv_gamma = (1.0 - dot(beta, beta)).sqrt();
+    let ub = dot(u, beta);
+    let boost = scale(beta, 1.0 + ub / (1.0 + inv_gamma));
+    let potential = scale(
+        sub(beta, scale(u, ub)),
+        SOLAR_SCHWARZSCHILD_KM / sun_distance,
+    );
+    direction(add(add(scale(u, inv_gamma), boost), potential)).map(|(v, _)| v)
+}
+
+pub(crate) fn correct_apparent_direction(
+    p: Vector,
+    source: Vector,
+    earth_from_sun: Vector,
+    earth_velocity: Vector,
+    deflect: bool,
+) -> Result<Vector, Error> {
+    let deflected = if deflect {
+        solar_deflection(p, source, earth_from_sun)?
+    } else {
+        p
+    };
+    let (_, sun_distance) = direction(earth_from_sun)?;
+    annual_aberration(deflected, earth_velocity, sun_distance)
+}
+
+pub(crate) fn longitude_direction([x, y, _]: Vector) -> Result<[f64; 2], Error> {
+    let length = x.hypot(y);
+    if !length.is_finite() || length <= 0.0 {
+        return Err(Error::UndefinedDirection);
+    }
+    Ok([x / length, y / length])
+}
+
+fn short_arc([x0, y0]: [f64; 2], [x1, y1]: [f64; 2]) -> f64 {
+    (x0 * y1 - y0 * x1).atan2(x0 * x1 + y0 * y1)
+}
+
+impl Ephemeris {
+    /// Geocentric apparent place from a TT Julian date: iterative light time,
+    /// solar deflection and relativistic annual aberration. Does not include
+    /// frame-of-date rotation, Shapiro delay, topocentric parallax or refraction.
+    pub fn apparent_tt(&mut self, target: i32, tt: JulianDate) -> Result<ApparentPosition, Error> {
+        let place = self.apparent_tt_in_frame(target, tt, ApparentFrame::Icrf)?;
+        Ok(ApparentPosition {
+            position_km: place.position_km,
+            distance_km: place.distance_km,
+            right_ascension_rad: place.longitude_rad,
+            declination_rad: place.latitude_rad,
+            light_time_seconds: place.light_time_seconds,
+        })
+    }
+
+    /// Geocentric apparent place in an explicit frame at the reception TT.
+    /// True-of-date frames use this instance's Earth orientation model.
+    pub fn apparent_tt_in_frame(
+        &mut self,
+        target: i32,
+        tt: JulianDate,
+        frame: ApparentFrame,
+    ) -> Result<FramedApparentPosition, Error> {
+        self.apparent_at_offset(target, tt, frame, None)
+    }
+
+    /// Add the observer's geocentric ICRF offset at reception before applying
+    /// light time, deflection and aberration. The offset is relative to Earth.
+    pub(crate) fn apparent_at_offset(
+        &mut self,
+        target: i32,
+        tt: JulianDate,
+        frame: ApparentFrame,
+        offset: Option<State>,
+    ) -> Result<FramedApparentPosition, Error> {
+        if target == EARTH {
+            return Err(Error::UndefinedDirection);
+        }
+        let reception = tdb_from_tt(tt);
+        let earth = self.state_at_epoch(EARTH, SSB, reception)?;
+        let observer = match offset {
+            None => earth,
+            Some(o) => State {
+                position_km: add(earth.position_km, o.position_km),
+                velocity_km_s: add(earth.velocity_km_s, o.velocity_km_s),
+            },
+        };
+        let target_pos = self.state_at_epoch(target, SSB, reception)?.position_km;
+        let sun_pos = if target == SUN {
+            target_pos
+        } else {
+            self.state_at_epoch(SUN, SSB, reception)?.position_km
+        };
+        let observer_from_sun = sub(observer.position_km, sun_pos);
+        let (_, initial_distance) = direction(sub(target_pos, observer.position_km))?;
+        let mut delay = initial_distance * LIGHT_SECONDS_PER_KM;
+        for _ in 0..8 {
+            let emitted = self.state_at_epoch(target, SSB, reception.shifted(-delay))?;
+            let source = sub(emitted.position_km, observer.position_km);
+            let (p, distance) = direction(source)?;
+            let next_delay = distance * LIGHT_SECONDS_PER_KM;
+            if (next_delay - delay).abs() <= LIGHT_TIME_TOLERANCE {
+                let icrf = correct_apparent_direction(
+                    p,
+                    source,
+                    observer_from_sun,
+                    observer.velocity_km_s,
+                    target != SUN,
+                )?;
+                let [x, y, z] = if frame == ApparentFrame::Icrf {
+                    icrf
+                } else {
+                    // The frame belongs to the observer's reception TT,
+                    // not the target's light-time-shifted emission TDB.
+                    self.of_date_rotations(tt).rotate(frame, icrf)
+                };
+                let mut longitude = y.atan2(x).rem_euclid(std::f64::consts::TAU);
+                if longitude == std::f64::consts::TAU {
+                    longitude = 0.0;
+                }
+                return Ok(FramedApparentPosition {
+                    frame,
+                    position_km: [x * distance, y * distance, z * distance],
+                    distance_km: distance,
+                    longitude_rad: longitude,
+                    latitude_rad: z.atan2(x.hypot(y)),
+                    light_time_seconds: next_delay,
+                });
+            }
+            delay = next_delay;
+        }
+        Err(Error::LightTimeDidNotConverge)
+    }
+
+    /// Same apparent place as `apparent_tt`, with the instant supplied in UT1.
+    pub fn apparent_ut1(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+    ) -> Result<ApparentPosition, Error> {
+        self.apparent_tt(target, self.ut1_to_tt(ut1)?)
+    }
+
+    /// Same explicit frame as `apparent_tt_in_frame`, with a UT1 input date.
+    pub fn apparent_ut1_in_frame(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        frame: ApparentFrame,
+    ) -> Result<FramedApparentPosition, Error> {
+        self.apparent_tt_in_frame(target, self.ut1_to_tt(ut1)?, frame)
+    }
+
+    /// Geocentric apparent longitude rate in the true ecliptic of date,
+    /// in radians per TT day. Negative means retrograde.
+    ///
+    /// Uses a fixed fourth-order centered difference of the complete apparent
+    /// positions at TT ±30 s and ±60 s. An undefined longitude or a failed
+    /// position evaluation at the center or any sample is returned as an
+    /// error; there is no one-sided or geometric fallback.
+    pub fn apparent_longitude_rate_tt(
+        &mut self,
+        target: i32,
+        tt: JulianDate,
+    ) -> Result<f64, Error> {
+        self.sample_longitude_rate(tt, |eph, epoch| {
+            let pos = eph.apparent_tt_in_frame(target, epoch, ApparentFrame::TrueEclipticOfDate)?;
+            longitude_direction(pos.position_km)
+        })
+    }
+
+    pub(crate) fn sample_longitude_rate(
+        &mut self,
+        tt: JulianDate,
+        mut direction_at: impl FnMut(&mut Self, JulianDate) -> Result<[f64; 2], Error>,
+    ) -> Result<f64, Error> {
+        self.sample_position_and_longitude_rate(tt, |eph, epoch| {
+            direction_at(eph, epoch).map(|direction| (direction, ()))
+        })
+        .map(|(_, rate)| rate)
+    }
+
+    pub(crate) fn sample_position_and_longitude_rate<T>(
+        &mut self,
+        tt: JulianDate,
+        mut position_at: impl FnMut(&mut Self, JulianDate) -> Result<([f64; 2], T), Error>,
+    ) -> Result<(T, f64), Error> {
+        let (_, center) = position_at(self, tt)?;
+        // Preserve the reception-epoch frame cache for the next body or
+        // position query, even if one of the off-epoch samples fails.
+        let center_cache = self.of_date_cache.take();
+        let result = (|| {
+            let mut points = [[0.0; 2]; 4];
+            for (point, offset) in points.iter_mut().zip([-2.0, -1.0, 1.0, 2.0]) {
+                let sample = tt.add_seconds(offset * LONGITUDE_RATE_STEP_SECONDS)?;
+                *point = position_at(self, sample)?.0;
+            }
+            // The arcs between the samples are small, regardless of which
+            // side of 0/2π each individually wrapped longitude lies on.
+            let [far_before, before, after, far_after] = points;
+            Ok((
+                center,
+                (8.0 * short_arc(before, after) - short_arc(far_before, far_after))
+                    * (86_400.0 / (12.0 * LONGITUDE_RATE_STEP_SECONDS)),
+            ))
+        })();
+        self.of_date_cache = center_cache;
+        result
+    }
+
+    /// Same rate as `apparent_longitude_rate_tt`, at the instant specified
+    /// in UT1. The result is still in radians per TT day.
+    pub fn apparent_longitude_rate_ut1(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+    ) -> Result<f64, Error> {
+        self.apparent_longitude_rate_tt(target, self.ut1_to_tt(ut1)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_longitude_arcs_cross_zero_in_both_directions() {
+        let a = 359.999_f64.to_radians();
+        let b = 0.001_f64.to_radians();
+        let (sa, ca) = a.sin_cos();
+        let (sb, cb) = b.sin_cos();
+        let angle = short_arc([ca, sa], [cb, sb]);
+        assert!((angle.to_degrees() - 0.002).abs() < 1e-12);
+        assert_eq!(short_arc([cb, sb], [ca, sa]), -angle);
+        assert!(matches!(
+            longitude_direction([0.0, 0.0, 1.0]),
+            Err(Error::UndefinedDirection)
+        ));
+    }
+}

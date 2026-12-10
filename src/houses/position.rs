@@ -1,0 +1,153 @@
+use super::*;
+
+fn make_position(sectors: f64) -> HousePosition {
+    let mut index = wrap(sectors, 12.0);
+    // Only absorb roundoff in the angle arithmetic, including the 12/1 seam.
+    let boundary = index.round();
+    if (index - boundary).abs() <= 1e-12 {
+        index = wrap(boundary, 12.0);
+    }
+    let whole = index.floor();
+    HousePosition {
+        house: whole as u8 + 1,
+        fraction: index - whole,
+    }
+}
+
+impl HouseChart {
+    /// Linearly interpolates ecliptic longitude between successive cusps.
+    /// This is not the latitude-aware geometric position for projection-based systems.
+    pub fn position_from_longitude(&self, longitude_rad: f64) -> Result<HousePosition, Error> {
+        if !longitude_rad.is_finite() {
+            return Err(Error::InvalidHouseInput);
+        }
+        let lon = unsigned(longitude_rad);
+        let span: [f64; 12] =
+            std::array::from_fn(|i| unsigned(self.cusps_rad[(i + 1) % 12] - self.cusps_rad[i]));
+        if !span.iter().all(|&v| v.is_finite() && v > SMALL)
+            || (span.iter().sum::<f64>() - TAU).abs() > 1e-10
+        {
+            return Err(Error::UndefinedHouse(self.system));
+        }
+        for (i, width) in span.into_iter().enumerate() {
+            let offset = unsigned(lon - self.cusps_rad[i]);
+            if (offset - width).abs() <= SMALL {
+                return Ok(HousePosition {
+                    house: ((i + 1) % 12 + 1) as u8,
+                    fraction: 0.0,
+                });
+            }
+            if offset < width {
+                return Ok(HousePosition {
+                    house: i as u8 + 1,
+                    fraction: offset / width,
+                });
+            }
+        }
+        Err(Error::UndefinedHouse(self.system))
+    }
+}
+
+fn semi_arc_sectors(east_angle: f64, upper_arc: f64) -> f64 {
+    let angle = east_angle.abs();
+    let offset = if angle <= upper_arc {
+        3.0 * angle / upper_arc
+    } else {
+        3.0 + 3.0 * (angle - upper_arc) / (PI - upper_arc)
+    };
+    9.0 + offset.copysign(east_angle)
+}
+
+fn polich_page(x: f64, y: f64, z: f64, cos_phi: f64, sin_phi: f64) -> f64 {
+    // Fold the lower half onto its antipode and reflect west to east. Then
+    // bisect the angle of the position circle whose pole height scales by quadrant.
+    let below = cos_phi * x + sin_phi * z < 0.0;
+    let sign = if below { -1.0 } else { 1.0 };
+    let east = cos_phi * y.abs();
+    let meridian = cos_phi * x * sign;
+    let pole = sin_phi * z * sign;
+    let (mut lo, mut hi) = (0.0, FRAC_PI_2);
+    for _ in 0..52 {
+        let theta = (lo + hi) / 2.0;
+        let residual = east * theta.cos() - meridian * theta.sin() - pole * (theta / FRAC_PI_2);
+        if residual > 0.0 {
+            lo = theta;
+        } else {
+            hi = theta;
+        }
+    }
+    let quadrant = 3.0 * ((lo + hi) / 2.0) / FRAC_PI_2;
+    9.0 + quadrant.copysign(y * sign) + if below { 6.0 } else { 0.0 }
+}
+
+pub(super) fn geometric(
+    g: HouseGeometry,
+    system: HouseSystem,
+    longitude: f64,
+    beta: f64,
+) -> Option<HousePosition> {
+    use HouseSystem::*;
+    let (sl, cl) = unsigned(longitude).sin_cos();
+    let (se, ce) = g.eps.sin_cos();
+    if system == Morinus {
+        let grid_ra = sl.atan2(ce * cl);
+        return Some(make_position(9.0 + signed(grid_ra - g.armc) / FRAC_PI_6));
+    }
+
+    let (sb, cb) = beta.sin_cos();
+    let (sa, ca) = g.armc.sin_cos();
+    let (sf, cf) = g.phi.sin_cos();
+    // Local equator: x is the upper meridian, y east, z the celestial pole.
+    let (ex, ey, z) = (cb * cl, ce * (cb * sl) - se * sb, se * (cb * sl) + ce * sb);
+    let (x, y) = (ex * ca + ey * sa, ey * ca - ex * sa);
+    let rho = x.hypot(y);
+    let east = y.atan2(x);
+    let sectors = match system {
+        Campanus | Regiomontanus => {
+            let up = cf * x + sf * z;
+            if up.hypot(y) <= SMALL {
+                return None;
+            }
+            let east_proj = if system == Campanus { y } else { cf * y };
+            (-up).atan2(east_proj) / FRAC_PI_6
+        }
+        Meridian | Alcabitius | PolichPage | Placidus | Koch => {
+            if rho <= SMALL {
+                return None;
+            }
+            match system {
+                Meridian => 9.0 + east / FRAC_PI_6,
+                Alcabitius => {
+                    let (asc, _) = g.axes()?;
+                    let arc = ascendant_arc(asc, g.eps, g.phi)?;
+                    semi_arc_sectors(east, if east >= 0.0 { arc } else { PI - arc })
+                }
+                PolichPage => polich_page(x, y, z, cf, sf),
+                Placidus => semi_arc_sectors(east, semidiurnal(-(sf * z) / (cf * rho))?),
+                Koch => {
+                    let target_arc = semidiurnal(-(sf * z) / (cf * rho))?;
+                    let mc_arc = semidiurnal(-sf * sa * se / (cf * ce))?;
+                    let hour = if y.abs() > SMALL * rho {
+                        east
+                    } else if x >= 0.0 {
+                        0.0
+                    } else {
+                        -PI
+                    };
+                    let horizon = if hour >= 0.0 {
+                        hour - target_arc
+                    } else {
+                        hour + target_arc
+                    };
+                    if mc_arc <= SMALL || horizon.abs() > mc_arc + SMALL {
+                        return None;
+                    }
+                    (if hour >= 0.0 { 0.0 } else { 6.0 }) + 3.0 * horizon / mc_arc
+                }
+                _ => unreachable!(),
+            }
+        }
+        _ => return None,
+    };
+    sectors.is_finite().then(|| make_position(sectors))
+}
