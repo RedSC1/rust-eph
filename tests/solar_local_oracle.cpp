@@ -5,6 +5,8 @@
 #include "taiyin/dispatch.h"
 #include "taiyin/runtime/eclipse_search.h"
 #include "taiyin/runtime/runtime.h"
+#include "taiyin/runtime/solar_visibility.h"
+#include "runtime/eclipse/eclipse_time.h"
 
 #include <iomanip>
 #include <iostream>
@@ -38,6 +40,45 @@ void emit(taiyin::Status status, const Result& out, taiyin::SplitJulianDate seed
                   << ' ' << out.sun_altitude_deg << ' ' << out.duration_seconds;
     }
     std::cout << '\n';
+}
+
+template <typename Result>
+int emit_search(taiyin::Status status, const Result& out, const taiyin::runtime::NativeCalcContext& context,
+                taiyin::SplitJulianDate origin, taiyin::SplitJulianDate maximum,
+                const taiyin::SplitJulianDate* contacts, int mode,
+                double lon, double lat, double height) {
+    using namespace taiyin;
+    using namespace taiyin::runtime;
+    std::cout << status;
+    if (status == TAIYIN_STATUS_OK) {
+        std::cout << ' ' << out.kind << ' ' << (maximum - origin) * 86400.0;
+        for (size_t i = 0; i < TAIYIN_LOCAL_SOLAR_CONTACT_COUNT; ++i)
+            std::cout << ' ' << (contacts[i] - origin) * 86400.0;
+        std::cout << ' ' << out.magnitude << ' ' << out.obscuration << ' ' << out.sun_altitude_deg
+                  << ' ' << out.sunrise_magnitude << ' ' << out.sunset_magnitude;
+        SplitJulianDate visible_maximum = maximum;
+        if ((out.kind & TAIYIN_ECLIPSE_VISIBLE_AT_OBSERVER) == 0u) {
+            NativeCalcContext local = context;
+            if (native_context_set_geocentric_observer(&local, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB)
+                    != TAIYIN_STATUS_OK) return 6;
+            SplitJulianDate tt = maximum;
+            if (mode == 5 && eclipse_ut_to_tt(local, maximum, &tt, nullptr, nullptr) != TAIYIN_STATUS_OK)
+                return 6;
+            SolarRiseSetFastResult horizon;
+            if (compute_solar_rise_set_fast_tt(&local, tt, lon, lat, height,
+                    TAIYIN_SOLAR_VISIBILITY_LIMB_UPPER, 0, TAIYIN_SOLAR_VISIBILITY_FLAG_NO_REFRACTION,
+                    &horizon, nullptr) != TAIYIN_STATUS_OK) return 6;
+            const double rise_mag = tt < horizon.rise_jd_tt ? out.sunrise_magnitude : 0.0;
+            const double set_mag = tt > horizon.set_jd_tt ? out.sunset_magnitude : 0.0;
+            if (rise_mag <= 0.0 && set_mag <= 0.0) return 6;
+            visible_maximum = set_mag > rise_mag ? horizon.set_jd_tt : horizon.rise_jd_tt;
+            if (mode == 5 && eclipse_tt_to_ut(local, visible_maximum, &visible_maximum, nullptr, nullptr)
+                    != TAIYIN_STATUS_OK) return 6;
+        }
+        std::cout << ' ' << (visible_maximum - origin) * 86400.0;
+    }
+    std::cout << '\n';
+    return 0;
 }
 
 int main(int argc, char** argv) {
@@ -81,7 +122,19 @@ int main(int argc, char** argv) {
 
         const SplitJulianDate seed(day, fraction);
         const uint64_t contacts = TAIYIN_ECLIPSE_INCLUDE_CONTACTS;
-        if (mode == 1) {
+        if (mode == 5) {
+            LocalSolarEclipseResultUt out{};
+            const auto status = search_next_local_solar_eclipse_ut(&context, seed, 0, contacts, &out, nullptr);
+            const int failure = emit_search(status, out, context, seed, out.maximum_jd_ut, out.contact_jd_ut,
+                                            mode, lon, lat, height);
+            if (failure) return failure;
+        } else if (mode == 4) {
+            LocalSolarEclipseResult out{};
+            const auto status = search_next_local_solar_eclipse_tt(&context, seed, 0, contacts, &out, nullptr);
+            const int failure = emit_search(status, out, context, seed, out.maximum_jd_tt, out.contact_jd_tt,
+                                            mode, lon, lat, height);
+            if (failure) return failure;
+        } else if (mode == 1) {
             LocalSolarEclipseResultUt out{};
             const auto status = solve_local_solar_eclipse_at_ut(&context, seed, contacts, &out, nullptr);
             emit(status, out, seed, out.maximum_jd_ut, out.contact_jd_ut, true);

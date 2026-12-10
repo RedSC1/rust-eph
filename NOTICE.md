@@ -99,6 +99,10 @@ The local circular-limb solar eclipse solver follows Taiyin's
 `6c6a454` under the same Apache-2.0 terms. The test oracle links to Taiyin
 only for same-file verification.
 
+The local solar eclipse search and daylight clipping also follow Taiyin's
+`solar_eclipse_search.cpp`, `local_solar_eclipse.cpp`, and
+`solar_visibility.cpp` at public revision `2640110`, under Apache-2.0.
+
 The OPM2 loader follows Taiyin's `src/opm2.cpp` and `src/chebyshev.cpp` under
 the same Apache-2.0 terms, including the packed residual layout, analytic
 velocity, time-domain normalization and reference-frame reconstruction.

@@ -1,10 +1,16 @@
 //! Taiyin's local geometric eclipse solver (circular Sun and Moon limbs).
 mod besselian;
+mod horizon;
+mod search;
+
+pub use search::{
+    LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum, VisibleLocalSolarContacts,
+};
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::{CorrectionSample, CorrectionSeries, SolarEclipseKind, DAY, FAILURE};
-use crate::apparent::AU_KM;
+use crate::apparent::{AU_KM, ECLIPSE_TARGETS};
 use crate::frames::{dot, Vector};
 use crate::observer::{WGS84_A_M, WGS84_E2, WGS84_F};
 use crate::rise_set::{MOON_MEAN_RADIUS_KM as MOON_KM, SUN_MEAN_RADIUS_KM as SUN_KM};
@@ -111,16 +117,20 @@ impl Site {
         }
     }
 
-    fn geometry(&self, [moon, sun]: [Vector; 2], gast: f64) -> Result<LocalGeometry, Error> {
+    fn position_km(&self, gast: f64) -> Vector {
         // The Taiyin eclipse path applies parallax to the already apparent
         // geocentric pair, not the general-purpose topocentric pipeline.
         let [x, y, z] = self.ecef_m;
         let (s, c) = (gast.sin(), gast.cos());
-        let obs = [
+        [
             (x * c - y * s) / 1000.0,
             (x * s + y * c) / 1000.0,
             z / 1000.0,
-        ];
+        ]
+    }
+
+    fn geometry(&self, [moon, sun]: [Vector; 2], gast: f64) -> Result<LocalGeometry, Error> {
+        let obs = self.position_km(gast);
         let sun = sub(sun, obs);
         let moon = sub(moon, obs);
         let sun_distance = norm(sun);
@@ -140,6 +150,7 @@ impl Site {
             sr,
             mr,
             sun,
+            moon,
             lst: gast + self.lon,
         })
     }
@@ -150,10 +161,28 @@ struct LocalGeometry {
     sr: f64,
     mr: f64,
     sun: Vector,
+    moon: Vector,
     lst: f64,
 }
 
 impl LocalGeometry {
+    fn xy(&self) -> (f64, f64) {
+        let angles = |[x, y, z]: Vector| (y.atan2(x), z.atan2(x.hypot(y)));
+        let (sun_ra, sun_dec) = angles(self.sun);
+        let (moon_ra, moon_dec) = angles(self.moon);
+        let mut dra = moon_ra - sun_ra;
+        if dra > PI {
+            dra -= 2.0 * PI;
+        }
+        if dra < -PI {
+            dra += 2.0 * PI;
+        }
+        (
+            degrees(dra * ((moon_dec + sun_dec) / 2.0).cos()),
+            degrees(moon_dec - sun_dec),
+        )
+    }
+
     fn contact(&self, inner: bool) -> f64 {
         self.separation
             - if inner {
@@ -214,8 +243,8 @@ impl LocalGeometry {
 }
 
 fn exact_pair(eph: &mut Ephemeris, tt: JulianDate) -> Result<[Vector; 2], Error> {
-    let corrections = CorrectionSample::at(eph, tt)?;
-    let mut pair = eph.solar_eclipse_geometric(tt)?;
+    let corrections = CorrectionSample::at(eph, tt, ECLIPSE_TARGETS)?;
+    let mut pair = eph.eclipse_geometric(tt, ECLIPSE_TARGETS)?;
     for (v, deltas) in pair.iter_mut().zip(corrections.bodies) {
         for delta in deltas {
             for (component, correction) in v.iter_mut().zip(delta) {
@@ -260,6 +289,59 @@ fn refine_maximum(
         step *= 0.5;
     }
     Ok(t)
+}
+
+struct LocalPeak {
+    kind: SolarEclipseKind,
+    maximum: JulianDate,
+    magnitude: f64,
+    obscuration: f64,
+    altitude: f64,
+}
+
+fn refine_peak(
+    series: &mut CorrectionSeries<'_>,
+    site: &Site,
+    seed: JulianDate,
+) -> Result<Option<LocalPeak>, Error> {
+    let maximum = refine_maximum(seed, |tt| {
+        Ok(geometry(series, site, tt)?.overlap_magnitude())
+    })?;
+    let peak = geometry(series, site, maximum)?;
+    let magnitude = peak.magnitude();
+    if magnitude <= 0.0 {
+        return Ok(None);
+    }
+
+    let mut kind = SolarEclipseKind::Partial;
+    if peak.contact(true) <= 0.0 {
+        let mut total = peak.mr >= peak.sr;
+        let mut annular = !total;
+        for offset in [-1.0 / 24.0, 1.0 / 24.0] {
+            let sample = geometry(series, site, shift_days(maximum, offset)?)?;
+            if sample.contact(true) <= 0.0 {
+                if sample.mr >= sample.sr {
+                    total = true;
+                } else {
+                    annular = true;
+                }
+            }
+        }
+        kind = if total && annular {
+            SolarEclipseKind::Hybrid
+        } else if peak.mr >= peak.sr {
+            SolarEclipseKind::Total
+        } else {
+            SolarEclipseKind::Annular
+        };
+    }
+    Ok(Some(LocalPeak {
+        kind,
+        maximum,
+        magnitude,
+        obscuration: peak.obscuration(),
+        altitude: peak.altitude(site.lat),
+    }))
 }
 
 fn correct_contact(
@@ -338,6 +420,42 @@ fn refine_contact(
     Ok(correct_contact(root, &mut eval)?.unwrap_or(root))
 }
 
+fn complete_contacts(
+    series: &mut CorrectionSeries<'_>,
+    site: &Site,
+    peak: &LocalPeak,
+    polynomial: &Polynomial,
+) -> Result<LocalSolarEclipse, Error> {
+    let mut solve_pair = |inner| {
+        let (before, after) = polynomial.contact_seeds(site.besselian(), peak.maximum, inner)?;
+        let mut scalar = |tt| Ok(geometry(series, site, tt)?.contact(inner));
+        let before = refine_contact(before, inner, &mut scalar)?;
+        let after = refine_contact(after, inner, &mut scalar)?;
+        Ok::<_, Error>((before, after))
+    };
+    let (c1, c4) = solve_pair(false)?;
+    let inner = if peak.kind == SolarEclipseKind::Partial {
+        None
+    } else {
+        let (c2, c3) = solve_pair(true)?;
+        (c3 >= c2).then_some((c2, c3))
+    };
+    Ok(LocalSolarEclipse {
+        kind: peak.kind,
+        maximum: peak.maximum,
+        magnitude: peak.magnitude,
+        obscuration: peak.obscuration,
+        sun_altitude_rad: peak.altitude,
+        contacts: LocalSolarEclipseContacts {
+            c1,
+            c2: inner.map(|(c2, _)| c2),
+            c3: inner.map(|(_, c3)| c3),
+            c4,
+        },
+        central_duration_seconds: inner.map(|(c2, c3)| days_from(c3, c2) * DAY),
+    })
+}
+
 impl Ephemeris {
     /// Solve the local geometric eclipse near an approximate global eclipse
     /// maximum or conjunction in TT. Supply a WGS84 observer with no polar
@@ -360,70 +478,16 @@ impl Ephemeris {
         // Local initialization is +/-3 h at 3 h spacing, not the global
         // solver's +/-12 h; contacts extend the same sample grid as needed.
         let mut series = CorrectionSeries::with_sample_radius(self, local_seed, 1)?;
-        let maximum = refine_maximum(local_seed, |tt| {
-            Ok(geometry(&mut series, &site, tt)?.overlap_magnitude())
-        })?;
-        let peak = geometry(&mut series, &site, maximum)?;
-        let magnitude = peak.magnitude();
-        if magnitude <= 0.0 {
+        let Some(peak) = refine_peak(&mut series, &site, local_seed)? else {
             return Ok(None);
-        }
-
-        let mut kind = SolarEclipseKind::Partial;
-        if peak.contact(true) <= 0.0 {
-            let mut total = peak.mr >= peak.sr;
-            let mut annular = !total;
-            for offset in [-1.0 / 24.0, 1.0 / 24.0] {
-                let sample = geometry(&mut series, &site, shift_days(maximum, offset)?)?;
-                if sample.contact(true) <= 0.0 {
-                    if sample.mr >= sample.sr {
-                        total = true;
-                    } else {
-                        annular = true;
-                    }
-                }
-            }
-            kind = if total && annular {
-                SolarEclipseKind::Hybrid
-            } else if peak.mr >= peak.sr {
-                SolarEclipseKind::Total
-            } else {
-                SolarEclipseKind::Annular
-            };
-        }
+        };
 
         // The fixed-event C++ path rebuilds this same polynomial at maximum
         // for the outer and inner pairs, using the same correction series.
-        let contacts =
-            Polynomial::fit(maximum, |tt| Ok((series.at(tt)?, gast_at(series.eph, tt)?)))?;
-        let mut solve_pair = |inner| {
-            let (before, after) = contacts.contact_seeds(besselian_site, maximum, inner)?;
-            let mut scalar = |tt| Ok(geometry(&mut series, &site, tt)?.contact(inner));
-            let before = refine_contact(before, inner, &mut scalar)?;
-            let after = refine_contact(after, inner, &mut scalar)?;
-            Ok::<_, Error>((before, after))
-        };
-        let (c1, c4) = solve_pair(false)?;
-        let inner = if kind == SolarEclipseKind::Partial {
-            None
-        } else {
-            let (c2, c3) = solve_pair(true)?;
-            (c3 >= c2).then_some((c2, c3))
-        };
-        Ok(Some(LocalSolarEclipse {
-            kind,
-            maximum,
-            magnitude,
-            obscuration: peak.obscuration(),
-            sun_altitude_rad: peak.altitude(site.lat),
-            contacts: LocalSolarEclipseContacts {
-                c1,
-                c2: inner.map(|(c2, _)| c2),
-                c3: inner.map(|(_, c3)| c3),
-                c4,
-            },
-            central_duration_seconds: inner.map(|(c2, c3)| days_from(c3, c2) * DAY),
-        }))
+        let contacts = Polynomial::fit(peak.maximum, |tt| {
+            Ok((series.at(tt)?, gast_at(series.eph, tt)?))
+        })?;
+        complete_contacts(&mut series, &site, &peak, &contacts).map(Some)
     }
 
     /// Same geometric solve as [`Self::solve_local_solar_eclipse_tt`], with

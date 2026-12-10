@@ -2,12 +2,15 @@
 mod geometry;
 mod local;
 
-pub use local::{LocalSolarEclipse, LocalSolarEclipseContacts};
+pub use local::{
+    LocalSolarEclipse, LocalSolarEclipseContacts, LocalSolarEclipseSearchResult,
+    LocalSolarVisibleMaximum, VisibleLocalSolarContacts,
+};
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 
-use crate::apparent::ApparentDeltas;
+use crate::apparent::{ApparentDeltas, ECLIPSE_TARGETS};
 use crate::event_root::require_interval;
 use crate::frames::{dot, equator_at, j2000_days, Matrix, Vector};
 use crate::{Ephemeris, Error, JulianDate};
@@ -57,18 +60,18 @@ struct SearchWindow {
     ut1: bool,
 }
 
-struct CorrectionSample {
+struct CorrectionSample<const N: usize> {
     tt: JulianDate,
     frame: Matrix,
-    bodies: [ApparentDeltas; 2],
+    bodies: [ApparentDeltas; N],
 }
 
-impl CorrectionSample {
-    fn at(eph: &mut Ephemeris, tt: JulianDate) -> Result<Self, Error> {
+impl<const N: usize> CorrectionSample<N> {
+    fn at(eph: &mut Ephemeris, tt: JulianDate, targets: [i32; N]) -> Result<Self, Error> {
         Ok(Self {
             tt,
             frame: equator_at(j2000_days(tt), eph.precession_model(), eph.nutation_model()).equator,
-            bodies: eph.solar_eclipse_deltas(tt)?,
+            bodies: eph.eclipse_deltas(tt, targets)?,
         })
     }
 }
@@ -76,12 +79,13 @@ impl CorrectionSample {
 /// The position-only linear FastApparentCorrectionSeries from Taiyin:
 /// start with ±12 h at 3 h spacing, extend by a whole sample when needed;
 /// interpolate correction deltas and the output matrix, not body positions.
-struct CorrectionSeries<'a> {
+struct CorrectionSeries<'a, const N: usize = 2> {
     eph: &'a mut Ephemeris,
-    samples: VecDeque<CorrectionSample>,
+    samples: VecDeque<CorrectionSample<N>>,
+    targets: [i32; N],
 }
 
-impl<'a> CorrectionSeries<'a> {
+impl<'a> CorrectionSeries<'a, 2> {
     fn new(eph: &'a mut Ephemeris, seed: JulianDate) -> Result<Self, Error> {
         Self::with_sample_radius(eph, seed, 4)
     }
@@ -91,22 +95,39 @@ impl<'a> CorrectionSeries<'a> {
         seed: JulianDate,
         radius: i32,
     ) -> Result<Self, Error> {
+        Self::for_targets(eph, seed, radius, ECLIPSE_TARGETS)
+    }
+}
+
+impl<'a, const N: usize> CorrectionSeries<'a, N> {
+    fn for_targets(
+        eph: &'a mut Ephemeris,
+        seed: JulianDate,
+        radius: i32,
+        targets: [i32; N],
+    ) -> Result<Self, Error> {
         let mut samples = VecDeque::with_capacity((2 * radius + 1) as usize);
         for i in -radius..=radius {
             samples.push_back(CorrectionSample::at(
                 eph,
                 seed.add_seconds(f64::from(i) * CORRECTION_STEP_S)?,
+                targets,
             )?);
         }
-        Ok(Self { eph, samples })
+        Ok(Self {
+            eph,
+            samples,
+            targets,
+        })
     }
 
-    fn at(&mut self, tt: JulianDate) -> Result<[Vector; 2], Error> {
+    fn at(&mut self, tt: JulianDate) -> Result<[Vector; N], Error> {
         let required_start = tt.add_seconds(-CORRECTION_STEP_S)?;
         let required_end = tt.add_seconds(CORRECTION_STEP_S)?;
         while required_start < self.samples[0].tt {
             let t = self.samples[0].tt.add_seconds(-CORRECTION_STEP_S)?;
-            self.samples.push_front(CorrectionSample::at(self.eph, t)?);
+            self.samples
+                .push_front(CorrectionSample::at(self.eph, t, self.targets)?);
         }
         while required_end > self.samples.back().expect("initialized samples").tt {
             let t = self
@@ -115,7 +136,8 @@ impl<'a> CorrectionSeries<'a> {
                 .expect("initialized samples")
                 .tt
                 .add_seconds(CORRECTION_STEP_S)?;
-            self.samples.push_back(CorrectionSample::at(self.eph, t)?);
+            self.samples
+                .push_back(CorrectionSample::at(self.eph, t, self.targets)?);
         }
         let upper = self.samples.partition_point(|sample| sample.tt < tt);
         let (lo, hi) = (&self.samples[upper - 1], &self.samples[upper]);
@@ -126,7 +148,7 @@ impl<'a> CorrectionSeries<'a> {
         let mix = |x: f64, y: f64| x * w0 + y * w1;
         let frame: Matrix =
             std::array::from_fn(|i| std::array::from_fn(|j| mix(lo.frame[i][j], hi.frame[i][j])));
-        let mut pair = self.eph.solar_eclipse_geometric(tt)?;
+        let mut pair = self.eph.eclipse_geometric(tt, self.targets)?;
         for (body, p) in pair.iter_mut().enumerate() {
             for correction in 0..3 {
                 for (axis, component) in p.iter_mut().enumerate() {
@@ -140,7 +162,9 @@ impl<'a> CorrectionSeries<'a> {
         }
         Ok(pair)
     }
+}
 
+impl CorrectionSeries<'_, 2> {
     fn shadow(&mut self, tt: JulianDate) -> Result<Shadow, Error> {
         Shadow::from_pair(self.at(tt)?)
     }
@@ -399,7 +423,7 @@ impl Ephemeris {
         // checks at the padded start, and at the end if nothing is found.
         let coverage_start = start_tt.add_seconds(-COVERAGE_PROBE_PADDING_S)?;
         let coverage_end = end_tt.add_seconds(COVERAGE_PROBE_PADDING_S)?;
-        self.solar_eclipse_geometric(coverage_start)?;
+        self.eclipse_geometric(coverage_start, ECLIPSE_TARGETS)?;
 
         // Taiyin's bounded search: filter the lunation first and only then
         // construct a Meeus seed. Neither step needs an ephemeris evaluation.
@@ -418,7 +442,7 @@ impl Ephemeris {
                 return Ok(Some(e));
             }
         }
-        self.solar_eclipse_geometric(coverage_end)?;
+        self.eclipse_geometric(coverage_end, ECLIPSE_TARGETS)?;
         Ok(None)
     }
 

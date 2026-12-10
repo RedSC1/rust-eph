@@ -1,0 +1,413 @@
+//! Taiyin's Meeus / local-probe / exact-contact search with horizon clipping.
+
+use super::{
+    complete_contacts, days_from, exact_pair, gast_at, geometry, horizon, refine_peak, shift_days,
+    CorrectionSeries, LocalPeak, LocalSolarEclipse, Polynomial, Site,
+};
+use crate::apparent::ECLIPSE_TARGETS;
+use crate::event_root::require_interval;
+use crate::solar_eclipse::{meeus_filter, meeus_index, meeus_solar_seed};
+use crate::{Ephemeris, Error, GeodeticObserver, JulianDate};
+
+/// Which instant supplied the maximum magnitude visible at the site.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalSolarVisibleMaximum {
+    AtGeometricMaximum,
+    AtSunrise,
+    AtSunset,
+}
+
+/// Geometric contacts clipped to the unrefracted upper-limb visibility window.
+/// A clipped contact is absent, not replaced with the time of sunrise or sunset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleLocalSolarContacts {
+    pub c1: Option<JulianDate>,
+    pub c2: Option<JulianDate>,
+    pub c3: Option<JulianDate>,
+    pub c4: Option<JulianDate>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalSolarEclipseSearchResult {
+    /// The original, unclipped local geometry, including maximum and contacts.
+    pub geometric: LocalSolarEclipse,
+    pub visible_contacts: VisibleLocalSolarContacts,
+    pub visible_maximum: JulianDate,
+    pub visible_maximum_kind: LocalSolarVisibleMaximum,
+    pub visible_magnitude: f64,
+    /// Eclipse magnitude at sunrise/sunset, or zero when not eclipsed or the
+    /// horizon did not need to be evaluated for a fully daytime event.
+    pub sunrise_magnitude: f64,
+    pub sunset_magnitude: f64,
+}
+
+const PROBE_COUNT: usize = 13;
+const PROBE_STEP: f64 = 0.125;
+const CONTACT_GUARD_DEG: f64 = 0.03;
+
+#[derive(Clone, Copy, Default)]
+struct ProbeSample {
+    x: f64,
+    y: f64,
+    sr: f64,
+    mr: f64,
+}
+
+impl ProbeSample {
+    fn magnitude(self) -> f64 {
+        (self.mr + self.sr - self.x.hypot(self.y)) / (2.0 * self.sr)
+    }
+}
+
+fn probe_offset(i: usize) -> f64 {
+    (i as f64 - 6.0) * PROBE_STEP
+}
+
+fn interpolate(table: &[ProbeSample; PROBE_COUNT], t: f64) -> ProbeSample {
+    if t <= probe_offset(0) {
+        return table[0];
+    }
+    if t >= probe_offset(PROBE_COUNT - 1) {
+        return table[PROBE_COUNT - 1];
+    }
+    let start = (((t - probe_offset(0)) / PROBE_STEP).floor() as isize - 1)
+        .clamp(0, (PROBE_COUNT - 4) as isize) as usize;
+    let mut out = ProbeSample::default();
+    for j in start..start + 4 {
+        let mut basis = 1.0;
+        let xj = probe_offset(j);
+        for m in start..start + 4 {
+            if m != j {
+                let xm = probe_offset(m);
+                basis *= (t - xm) / (xj - xm);
+            }
+        }
+        out.x += table[j].x * basis;
+        out.y += table[j].y * basis;
+        out.sr += table[j].sr * basis;
+        out.mr += table[j].mr * basis;
+    }
+    out
+}
+
+fn probe_peak_offset(table: &[ProbeSample; PROBE_COUNT], best_index: usize, best_mag: f64) -> f64 {
+    // A central eclipse has a sharp magnitude peak. A parabolic step can
+    // stall on the shoulder. Bracket the same interpolant instead, without
+    // adding any ephemeris evaluations to the probe.
+    let mut lo = probe_offset(best_index.saturating_sub(1));
+    let mut hi = probe_offset((best_index + 1).min(PROBE_COUNT - 1));
+    const RATIO: f64 = 0.618_033_988_749_894_8;
+    let magnitude = |t| interpolate(table, t).magnitude();
+    let mut a = hi - RATIO * (hi - lo);
+    let mut b = lo + RATIO * (hi - lo);
+    let mut fa = magnitude(a);
+    let mut fb = magnitude(b);
+    for _ in 0..24 {
+        if fa < fb {
+            lo = a;
+            a = b;
+            fa = fb;
+            b = lo + RATIO * (hi - lo);
+            fb = magnitude(b);
+        } else {
+            hi = b;
+            b = a;
+            fb = fa;
+            a = hi - RATIO * (hi - lo);
+            fa = magnitude(a);
+        }
+    }
+    if fa.max(fb) <= best_mag {
+        probe_offset(best_index)
+    } else if fa < fb {
+        b
+    } else {
+        a
+    }
+}
+
+fn probe(
+    eph: &mut Ephemeris,
+    site: &Site,
+    conjunction: JulianDate,
+) -> Result<Option<JulianDate>, Error> {
+    let mut table = [ProbeSample::default(); PROBE_COUNT];
+    let mut best_index = 0;
+    let mut best_mag = -1e100;
+    for (i, element) in table.iter_mut().enumerate() {
+        let tt = shift_days(conjunction, probe_offset(i))?;
+        let geo = site.geometry(exact_pair(eph, tt)?, gast_at(eph, tt)?)?;
+        let (x, y) = geo.xy();
+        *element = ProbeSample {
+            x,
+            y,
+            sr: geo.sr,
+            mr: geo.mr,
+        };
+        let m = element.magnitude();
+        if m > best_mag {
+            best_index = i;
+            best_mag = m;
+        }
+    }
+    let tt = shift_days(conjunction, probe_peak_offset(&table, best_index, best_mag))?;
+    let geo = site.geometry(exact_pair(eph, tt)?, gast_at(eph, tt)?)?;
+    Ok((geo.separation <= geo.sr + geo.mr + CONTACT_GUARD_DEG).then_some(tt))
+}
+
+struct Visibility {
+    horizon: horizon::Horizon,
+    max: Option<(LocalSolarVisibleMaximum, JulianDate, f64)>,
+    sunrise: f64,
+    sunset: f64,
+}
+
+fn visibility(
+    series: &mut CorrectionSeries<'_>,
+    site: &Site,
+    peak: &LocalPeak,
+) -> Result<Visibility, Error> {
+    let horizon = horizon::rise_set(series.eph, site, peak.maximum)?;
+    let mut at_horizon = |tt: Option<_>| -> Result<f64, Error> {
+        match tt {
+            Some(t) => Ok(geometry(series, site, t)?.magnitude().max(0.0)),
+            None => Ok(0.0),
+        }
+    };
+    let sunrise = at_horizon(horizon.rise)?;
+    let sunset = at_horizon(horizon.set)?;
+    let max = visible_maximum(horizon, peak, sunrise, sunset);
+    Ok(Visibility {
+        horizon,
+        max,
+        sunrise,
+        sunset,
+    })
+}
+
+fn visible_maximum(
+    horizon: horizon::Horizon,
+    peak: &LocalPeak,
+    sunrise: f64,
+    sunset: f64,
+) -> Option<(LocalSolarVisibleMaximum, JulianDate, f64)> {
+    use LocalSolarVisibleMaximum::*;
+    if horizon.contains(peak.maximum) {
+        return Some((AtGeometricMaximum, peak.maximum, peak.magnitude));
+    }
+    let rise = horizon.rise.filter(|&t| peak.maximum < t && sunrise > 0.0);
+    let set = horizon.set.filter(|&t| peak.maximum > t && sunset > 0.0);
+    match (rise, set) {
+        (Some(t), Some(_)) if sunrise >= sunset => Some((AtSunrise, t, sunrise)),
+        (_, Some(t)) => Some((AtSunset, t, sunset)),
+        (Some(t), None) => Some((AtSunrise, t, sunrise)),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SolarEclipseKind;
+
+    #[test]
+    fn narrow_peak_is_seeded_between_coarse_samples() {
+        let mut table = [ProbeSample::default(); PROBE_COUNT];
+        let peak = -0.032;
+        for (i, sample) in table.iter_mut().enumerate() {
+            *sample = ProbeSample {
+                x: (probe_offset(i) - peak) * 10.0,
+                y: 0.002,
+                sr: 0.263,
+                mr: 0.25,
+            };
+        }
+        let seed = probe_peak_offset(&table, 6, table[6].magnitude());
+        assert!((seed - peak).abs() * 86_400.0 < 0.25);
+    }
+
+    #[test]
+    fn sunset_before_sunrise_bounds_night_not_daylight() {
+        use LocalSolarVisibleMaximum::*;
+        let at = |hour| JulianDate::from_parts(2_457_101, hour / 24.0).unwrap();
+        let horizon = horizon::Horizon {
+            rise: Some(at(10.0)),
+            set: Some(at(2.0)),
+            always_above: false,
+        };
+        for h in [1.0, 2.0, 10.0, 11.0] {
+            assert!(horizon.contains(at(h)));
+            assert_eq!(horizon.clip(at(h)), Some(at(h)));
+        }
+        assert!(!horizon.contains(at(6.0)));
+        assert_eq!(horizon.clip(at(6.0)), None);
+        let mut peak = LocalPeak {
+            kind: SolarEclipseKind::Partial,
+            maximum: at(6.0),
+            magnitude: 0.9,
+            altitude: -0.01,
+            obscuration: 0.8,
+        };
+        assert_eq!(
+            visible_maximum(horizon, &peak, 0.7, 0.6),
+            Some((AtSunrise, at(10.0), 0.7))
+        );
+        assert_eq!(
+            visible_maximum(horizon, &peak, 0.5, 0.6),
+            Some((AtSunset, at(2.0), 0.6))
+        );
+        peak.maximum = at(11.0);
+        assert_eq!(
+            visible_maximum(horizon, &peak, 0.7, 0.6),
+            Some((AtGeometricMaximum, at(11.0), 0.9))
+        );
+    }
+}
+
+impl LocalSolarEclipseSearchResult {
+    fn into_ut1(mut self, eph: &Ephemeris) -> Result<Self, Error> {
+        let to_ut1 = |t| eph.tt_to_ut1(t);
+        let optional = |t: Option<JulianDate>| t.map(to_ut1).transpose();
+        self.geometric.maximum = to_ut1(self.geometric.maximum)?;
+        let c = &mut self.geometric.contacts;
+        c.c1 = to_ut1(c.c1)?;
+        c.c2 = optional(c.c2)?;
+        c.c3 = optional(c.c3)?;
+        c.c4 = to_ut1(c.c4)?;
+        let c = &mut self.visible_contacts;
+        c.c1 = optional(c.c1)?;
+        c.c2 = optional(c.c2)?;
+        c.c3 = optional(c.c3)?;
+        c.c4 = optional(c.c4)?;
+        self.visible_maximum = to_ut1(self.visible_maximum)?;
+        Ok(self)
+    }
+}
+
+impl Ephemeris {
+    fn search_local_solar_eclipse(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        ut1: bool,
+    ) -> Result<Option<LocalSolarEclipseSearchResult>, Error> {
+        require_interval(start, end)?;
+        let site = Site::new(observer)?;
+        let start_tt = if ut1 { self.ut1_to_tt(start)? } else { start };
+        let end_tt = if ut1 { self.ut1_to_tt(end)? } else { end };
+        // The same bounded coverage contract as the global search. The
+        // local solver may need a wider neighborhood for the probe/horizon.
+        self.eclipse_geometric(shift_days(start_tt, -0.5)?, ECLIPSE_TARGETS)?;
+        let mut k = meeus_index(start_tt);
+        if meeus_solar_seed(k)? < shift_days(start_tt, -1.0)? {
+            k += 1;
+        }
+        for k in k..=meeus_index(end_tt) + 1 {
+            if !meeus_filter(k) {
+                continue;
+            }
+            let conjunction = meeus_solar_seed(k)?;
+            if days_from(conjunction, end_tt) > 5.0 {
+                break;
+            }
+            let Some(seed) = probe(self, &site, conjunction)? else {
+                continue;
+            };
+            let mut series = CorrectionSeries::with_sample_radius(self, seed, 1)?;
+            let Some(peak) = refine_peak(&mut series, &site, seed)? else {
+                continue;
+            };
+            // Check the geometric maximum, including for events first visible
+            // at sunrise. Compare in the caller's scale for exact endpoints.
+            let output_peak = if ut1 {
+                series.eph.tt_to_ut1(peak.maximum)?
+            } else {
+                peak.maximum
+            };
+            if output_peak <= start || output_peak > end {
+                continue;
+            }
+            if peak.altitude <= 0.0 && visibility(&mut series, &site, &peak)?.max.is_none() {
+                continue;
+            }
+
+            // Match the final C++ contact pass: new ±6 h correction grid
+            // centered on the refined maximum, then its quadratic seed.
+            let peak_tt = peak.maximum;
+            let mut series = CorrectionSeries::with_sample_radius(self, peak_tt, 2)?;
+            let seed_poly = Polynomial::fit_for_search(peak_tt, |tt| {
+                Ok((series.at(tt)?, gast_at(series.eph, tt)?))
+            })?;
+            let geometric = complete_contacts(&mut series, &site, &peak, &seed_poly)?;
+            let c = geometric.contacts;
+            let c1_alt = geometry(&mut series, &site, c.c1)?.altitude(site.lat);
+            let c4_alt = geometry(&mut series, &site, c.c4)?.altitude(site.lat);
+            let v = if c1_alt > 0.0 && c4_alt > 0.0 && peak.altitude > 0.0 {
+                Visibility {
+                    horizon: horizon::Horizon {
+                        always_above: true,
+                        ..horizon::Horizon::default()
+                    },
+                    max: Some((
+                        LocalSolarVisibleMaximum::AtGeometricMaximum,
+                        peak_tt,
+                        geometric.magnitude,
+                    )),
+                    sunrise: 0.0,
+                    sunset: 0.0,
+                }
+            } else {
+                visibility(&mut series, &site, &peak)?
+            };
+            let Some((visible_maximum_kind, visible_maximum, visible_magnitude)) = v.max else {
+                continue;
+            };
+            let e = LocalSolarEclipseSearchResult {
+                geometric,
+                visible_maximum,
+                visible_maximum_kind,
+                visible_magnitude,
+                visible_contacts: VisibleLocalSolarContacts {
+                    c1: v.horizon.clip(c.c1),
+                    c2: c.c2.and_then(|t| v.horizon.clip(t)),
+                    c3: c.c3.and_then(|t| v.horizon.clip(t)),
+                    c4: v.horizon.clip(c.c4),
+                },
+                sunrise_magnitude: v.sunrise,
+                sunset_magnitude: v.sunset,
+            };
+            return if ut1 {
+                e.into_ut1(self).map(Some)
+            } else {
+                Ok(Some(e))
+            };
+        }
+        self.eclipse_geometric(shift_days(end_tt, 0.5)?, ECLIPSE_TARGETS)?;
+        Ok(None)
+    }
+
+    /// First locally visible solar eclipse whose geometric maximum is in
+    /// `(start, end]` (TT). Sunrise/sunset use the geometric solar upper limb,
+    /// without refraction or terrain. An eclipse can be returned even if the
+    /// geometric maximum is below the horizon. Missing samples are errors.
+    pub fn search_next_local_solar_eclipse_tt(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+    ) -> Result<Option<LocalSolarEclipseSearchResult>, Error> {
+        self.search_local_solar_eclipse(start, end, observer, false)
+    }
+
+    /// Same search as [`Self::search_next_local_solar_eclipse_tt`], with all
+    /// input and output times in UT1 using the loaded DE solution's Delta T.
+    pub fn search_next_local_solar_eclipse_ut1(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+    ) -> Result<Option<LocalSolarEclipseSearchResult>, Error> {
+        self.search_local_solar_eclipse(start, end, observer, true)
+    }
+}

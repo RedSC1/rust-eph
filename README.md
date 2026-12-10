@@ -331,9 +331,28 @@ not clipped to sunrise or sunset, and `sun_altitude_rad` is unrefracted.
 The solver uses the same apparent-pair convention as Taiyin's local API:
 barycentric light time with Earth at reception, one annual aberration
 correction, then a single site-parallax subtraction. It uses a Besselian
-polynomial for seeds only. Polar-motion/LOD corrections, irregular lunar
-limbs, local date-range search and path generation are not supported here.
-Missing ephemeris data is an error, not a fallback.
+polynomial for seeds only.
+
+To find the next **visible** eclipse at a site without supplying a seed,
+call `search_next_local_solar_eclipse_ut1` (or `_tt`) on the same `eph`.
+The interval `(start, end]` is tested against the local **geometric** maximum:
+
+```rust
+let site = GeodeticObserver::wgs84(25_f64.to_radians(), (-25_f64).to_radians(), 0.0);
+let start = JulianDate::from_jd(2_459_015.0)?;
+let end = JulianDate::from_jd(2_459_023.0)?;
+if let Some(eclipse) = eph.search_next_local_solar_eclipse_ut1(start, end, site)? {
+    println!("{:?} at {:?}", eclipse.visible_maximum_kind, eclipse.visible_maximum);
+    println!("Visible C1: {:?}; C4: {:?}", eclipse.visible_contacts.c1, eclipse.visible_contacts.c4);
+}
+```
+
+Visibility follows Taiyin's geometric solar upper limb, without refraction
+or terrain. If the geometric maximum is below the horizon, the visible
+maximum can be at sunrise or sunset. Hidden contacts are `None` in
+`visible_contacts`; `geometric` keeps their original times. Missing ephemeris
+data is an error, not a fallback. Polar-motion/LOD corrections, irregular
+lunar limbs, and path generation are not supported here.
 
 ## Tropical houses
 
@@ -567,6 +586,17 @@ c++ -std=c++11 -O3 -DNDEBUG -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
 DE441_OPM2_SHARD=/path/to/de441-opm2 LUNA_SOLAR_LOCAL_ORACLE=/tmp/luna-solar-local \
     cargo test --release --test solar_local_de441 -- --ignored --nocapture
 ```
+
+The next-local oracle also checks eclipse kind, contact clipping, and the
+visible maximum (including at sunrise and sunset) against Taiyin's public
+search. On the same OPM2 data, use the same variables and run
+`cargo test --release --test solar_local_search_de441 -- --ignored --nocapture`.
+In ten test windows, the largest differences were **49.1 µs** at geometric
+and visible maximum, and **1.05 µs** for a contact. These are implementation
+differences, not physical accuracy. The tests include the annular eclipse
+in Albuquerque and a partial eclipse in Sisimiut whose fourth contact
+remains visible after sunrise even though sunset was the first crossing
+in the search window.
 
 The OPM2 evaluator was checked against Taiyin's C++ OPM2 route on the same
 51 DE441-derived shards and 59,400 geometric states. The maximum position

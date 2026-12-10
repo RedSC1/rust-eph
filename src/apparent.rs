@@ -3,7 +3,7 @@ use crate::{ApparentFrame, Ephemeris, Error, JulianDate, State};
 
 const SSB: i32 = 0;
 const EARTH: i32 = 399;
-const SUN: i32 = 10;
+pub(crate) const SUN: i32 = 10;
 pub(crate) const AU_KM: f64 = 149_597_870.7;
 const LIGHT_SECONDS_PER_KM: f64 = (0.00577551833109 * 86_400.0) / AU_KM;
 const SOLAR_SCHWARZSCHILD_KM: f64 = 1.97412574336e-8 * AU_KM;
@@ -18,7 +18,7 @@ type Vector = [f64; 3];
 /// solve their corrections at the requested instant.
 pub(crate) type ApparentDeltas = [Vector; 3];
 
-const ECLIPSE_TARGETS: [i32; 2] = [301, SUN];
+pub(crate) const ECLIPSE_TARGETS: [i32; 2] = [301, SUN];
 
 /// Geocentric apparent position in ICRF axes, not the true equator of date.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,30 +143,42 @@ impl Ephemeris {
         Err(Error::LightTimeDidNotConverge)
     }
 
-    pub(crate) fn solar_eclipse_geometric(&mut self, tt: JulianDate) -> Result<[Vector; 2], Error> {
-        let reception = tdb_from_tt(tt);
-        let earth = self.state_at_epoch(EARTH, SSB, reception)?.position_km;
-        let moon = self
-            .state_at_epoch(ECLIPSE_TARGETS[0], SSB, reception)?
-            .position_km;
-        let sun = self.state_at_epoch(SUN, SSB, reception)?.position_km;
-        Ok([sub(moon, earth), sub(sun, earth)])
-    }
-
-    pub(crate) fn solar_eclipse_deltas(
+    pub(crate) fn eclipse_geometric<const N: usize>(
         &mut self,
         tt: JulianDate,
-    ) -> Result<[ApparentDeltas; 2], Error> {
+        targets: [i32; N],
+    ) -> Result<[Vector; N], Error> {
+        let reception = tdb_from_tt(tt);
+        let earth = self.state_at_epoch(EARTH, SSB, reception)?.position_km;
+        let mut pair = [[0.0; 3]; N];
+        for (p, target) in pair.iter_mut().zip(targets) {
+            *p = sub(
+                self.state_at_epoch(target, SSB, reception)?.position_km,
+                earth,
+            );
+        }
+        Ok(pair)
+    }
+
+    pub(crate) fn eclipse_deltas<const N: usize>(
+        &mut self,
+        tt: JulianDate,
+        targets: [i32; N],
+    ) -> Result<[ApparentDeltas; N], Error> {
         let reception = tdb_from_tt(tt);
         let earth = self.state_at_epoch(EARTH, SSB, reception)?;
-        let moon = self
-            .state_at_epoch(ECLIPSE_TARGETS[0], SSB, reception)?
-            .position_km;
-        let sun = self.state_at_epoch(SUN, SSB, reception)?.position_km;
+        let mut bodies = [[0.0; 3]; N];
+        for (p, target) in bodies.iter_mut().zip(targets) {
+            *p = self.state_at_epoch(target, SSB, reception)?.position_km;
+        }
+        let sun = match targets.iter().position(|&t| t == SUN) {
+            Some(i) => bodies[i],
+            None => self.state_at_epoch(SUN, SSB, reception)?.position_km,
+        };
         let from_sun = sub(earth.position_km, sun);
         let (_, sun_distance) = direction(from_sun)?;
-        let mut out = [[[0.0; 3]; 3]; 2];
-        for (i, (target, body)) in ECLIPSE_TARGETS.into_iter().zip([moon, sun]).enumerate() {
+        let mut out = [[[0.0; 3]; 3]; N];
+        for (i, (target, body)) in targets.into_iter().zip(bodies).enumerate() {
             let geometric = sub(body, earth.position_km);
             let (source, p, distance, _) =
                 self.astrometric_direction(target, reception, earth.position_km, geometric)?;

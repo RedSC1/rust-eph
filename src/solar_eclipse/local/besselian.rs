@@ -66,25 +66,26 @@ fn elements([moon, sun]: [Vector; 2], gast: f64) -> Result<([f64; FIELDS], [f64;
     ))
 }
 
-fn fit(values: [f64; SAMPLES]) -> Result<[f64; COEFFICIENTS], Error> {
-    let x = |i: usize| i as f64 - HALF_SPAN_HOURS;
+fn fit(values: &[f64], step: f64, degree: usize) -> Result<[f64; COEFFICIENTS], Error> {
+    let x = |i: usize| i as f64 * step - HALF_SPAN_HOURS;
+    let n = degree + 1;
     let mut powers = [0.0; 2 * DEGREE + 1];
-    for (power, sum) in powers.iter_mut().enumerate() {
-        for i in 0..SAMPLES {
+    for (power, sum) in powers.iter_mut().take(2 * degree + 1).enumerate() {
+        for i in 0..values.len() {
             *sum += x(i).powf(power as f64);
         }
     }
     let mut matrix = [[0.0; COEFFICIENTS]; COEFFICIENTS];
     let mut rhs = [0.0; COEFFICIENTS];
-    for (row, a) in matrix.iter_mut().enumerate() {
-        a.copy_from_slice(&powers[row..row + COEFFICIENTS]);
+    for (row, a) in matrix.iter_mut().take(n).enumerate() {
+        a[..n].copy_from_slice(&powers[row..row + n]);
         for (i, y) in values.iter().enumerate() {
             rhs[row] += y * x(i).powf(row as f64);
         }
     }
-    for column in 0..COEFFICIENTS {
+    for column in 0..n {
         let mut pivot = column;
-        for row in column + 1..COEFFICIENTS {
+        for row in column + 1..n {
             if matrix[row][column].abs() > matrix[pivot][column].abs() {
                 pivot = row;
             }
@@ -92,23 +93,23 @@ fn fit(values: [f64; SAMPLES]) -> Result<[f64; COEFFICIENTS], Error> {
         if matrix[pivot][column].abs() < 1e-14 {
             return Err(FAILURE);
         }
-        for j in column..COEFFICIENTS {
+        for j in column..n {
             let tmp = matrix[column][j];
             matrix[column][j] = matrix[pivot][j];
             matrix[pivot][j] = tmp;
         }
         rhs.swap(column, pivot);
         let divisor = matrix[column][column];
-        for j in column..COEFFICIENTS {
+        for j in column..n {
             matrix[column][j] /= divisor;
         }
         rhs[column] /= divisor;
-        for row in 0..COEFFICIENTS {
+        for row in 0..n {
             if row == column {
                 continue;
             }
             let factor = matrix[row][column];
-            for j in column..COEFFICIENTS {
+            for j in column..n {
                 matrix[row][j] -= factor * matrix[column][j];
             }
             rhs[row] -= factor * rhs[column];
@@ -121,17 +122,37 @@ pub(super) struct Polynomial {
     center: JulianDate,
     coefficients: [[f64; COEFFICIENTS]; FIELDS],
     tan_f: [f64; 2],
+    degree: usize,
 }
 
 impl Polynomial {
     pub(super) fn fit(
         center: JulianDate,
+        sample: impl FnMut(JulianDate) -> Result<([Vector; 2], f64), Error>,
+    ) -> Result<Self, Error> {
+        Self::fit_at_spacing(center, 1.0, SAMPLES, DEGREE, sample)
+    }
+
+    // Taiyin's next-local search uses 5 samples at 3 h spacing and a
+    // quadratic seed; the fixed-event solve uses 13 samples and degree 4.
+    pub(super) fn fit_for_search(
+        center: JulianDate,
+        sample: impl FnMut(JulianDate) -> Result<([Vector; 2], f64), Error>,
+    ) -> Result<Self, Error> {
+        Self::fit_at_spacing(center, 3.0, 5, 2, sample)
+    }
+
+    fn fit_at_spacing(
+        center: JulianDate,
+        step: f64,
+        samples: usize,
+        degree: usize,
         mut sample: impl FnMut(JulianDate) -> Result<([Vector; 2], f64), Error>,
     ) -> Result<Self, Error> {
         let mut values = [[0.0; SAMPLES]; FIELDS];
         let mut tan_f = [0.0; 2];
-        for i in 0..SAMPLES {
-            let offset = i as f64 - HALF_SPAN_HOURS;
+        for i in 0..samples {
+            let offset = i as f64 * step - HALF_SPAN_HOURS;
             let (position, gast) = sample(shift_days(center, offset / 24.0)?)?;
             let (mut fields, cone) = elements(position, gast)?;
             if offset == 0.0 {
@@ -147,18 +168,20 @@ impl Polynomial {
         }
         let mut coefficients = [[0.0; COEFFICIENTS]; FIELDS];
         for (out, y) in coefficients.iter_mut().zip(values) {
-            *out = fit(y)?;
+            *out = fit(&y[..samples], step, degree)?;
         }
         Ok(Self {
             center,
             coefficients,
             tan_f,
+            degree,
         })
     }
 
     fn at(&self, t: f64) -> [f64; FIELDS] {
         let mut values = self.coefficients.map(|p| {
-            p.iter()
+            p[..=self.degree]
+                .iter()
                 .rev()
                 .fold(0.0, |value, coefficient| value * t + coefficient)
         });
