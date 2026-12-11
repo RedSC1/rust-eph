@@ -4,8 +4,8 @@ mod core_horizon;
 mod horizon;
 mod map;
 
-use horizon::HorizonSweep;
 pub use horizon::SolarEclipseHorizonCurves;
+use horizon::{HorizonProjections, HorizonSweep};
 use map::MapLayers;
 pub use map::{
     SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapVertex,
@@ -437,11 +437,12 @@ impl WideSweep {
         &mut self,
         eph: &Ephemeris,
         sample: &RouteSample,
+        projections: &HorizonProjections,
         tt: JulianDate,
         peak: JulianDate,
         radius: f64,
     ) -> Result<(), Error> {
-        self.horizon.sample(eph, sample, tt, peak, radius)?;
+        self.horizon.sample(eph, projections, tt, peak, radius)?;
         let north = sample.limit(radius, 1.0, &mut self.north_state);
         let south = sample.limit(radius, -1.0, &mut self.south_state);
         append_limit(eph, &mut self.north, tt, north)?;
@@ -601,9 +602,17 @@ impl Ephemeris {
         for tt in padded_epochs(wide_start, wide_end, samples, GridSpacing::Uniform)? {
             let tt = tt?;
             let sample = RouteSample::at(self, &polynomial, peak, tt)?;
-            penumbra.sample(self, &sample, tt, peak, sample.e.l1)?;
+            let projections = HorizonProjections::at(&sample);
+            penumbra.sample(self, &sample, &projections, tt, peak, sample.e.l1)?;
             if let Some(half) = &mut half {
-                half.sample(self, &sample, tt, peak, 0.5 * (sample.e.l1 + sample.e.l2))?;
+                half.sample(
+                    self,
+                    &sample,
+                    &projections,
+                    tt,
+                    peak,
+                    0.5 * (sample.e.l1 + sample.e.l2),
+                )?;
             }
         }
         let WideBoundary {

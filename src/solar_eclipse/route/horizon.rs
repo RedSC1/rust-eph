@@ -1,7 +1,10 @@
 //! Penumbral greatest-eclipse curves on the projected terrestrial limb.
 //! Ports Taiyin's `find_horizon_curve_point` and wide-layer stitching.
 
-use super::{projected_ellipse_line, push, EllipseRoot, Geo, RouteSample, SolarEclipsePathPoint};
+use super::{
+    projected_ellipse_line, push, EllipseRoot, Frame, Geo, PlanePoint, RouteSample,
+    SolarEclipsePathPoint,
+};
 use crate::{Ephemeris, Error, JulianDate};
 
 /// The two map branches (A and B, as in Taiyin) on each horizon. These use
@@ -15,12 +18,25 @@ pub struct SolarEclipseHorizonCurves {
     pub sunset_b: Vec<SolarEclipsePathPoint>,
 }
 
-pub(super) fn horizon_point(
+struct HorizonProjection {
+    point: PlanePoint,
+    distance: f64,
+}
+
+impl HorizonProjection {
+    fn for_radius(&self, frame: Frame, radius: f64) -> Option<Geo> {
+        if self.distance > radius {
+            return None;
+        }
+        frame.geodetic_on_limb(self.point)
+    }
+}
+
+fn project_horizon_point(
     sample: &RouteSample,
     ratio: f64,
     root: EllipseRoot,
-    radius: f64,
-) -> Option<Geo> {
+) -> Option<HorizonProjection> {
     let frame = sample.frame;
     let (mut point, mut distance) = (sample.axis, 0.0);
     // The line is normal to the shadow velocity relative to Earth at the
@@ -29,10 +45,32 @@ pub(super) fn horizon_point(
         let [vx, vy] = frame.relative_velocity(point, sample.velocity);
         (point, distance) = projected_ellipse_line(sample.axis, [vy, -vx], ratio, root)?;
     }
-    if distance > radius {
-        return None;
+    Some(HorizonProjection { point, distance })
+}
+
+pub(super) fn horizon_point(
+    sample: &RouteSample,
+    ratio: f64,
+    root: EllipseRoot,
+    radius: f64,
+) -> Option<Geo> {
+    project_horizon_point(sample, ratio, root)?.for_radius(sample.frame, radius)
+}
+
+/// Both wide contours use the same projection and apply their own radius.
+pub(super) struct HorizonProjections {
+    frame: Frame,
+    points: [Option<HorizonProjection>; 2],
+}
+
+impl HorizonProjections {
+    pub(super) fn at(sample: &RouteSample) -> Self {
+        let frame = sample.frame;
+        let ratio = frame.projected_axis_ratio();
+        let points = [EllipseRoot::Minus, EllipseRoot::Plus]
+            .map(|root| project_horizon_point(sample, ratio, root));
+        Self { frame, points }
     }
-    frame.geodetic_on_limb(point)
 }
 
 #[derive(Default)]
@@ -45,28 +83,23 @@ impl HorizonSweep {
     pub(super) fn sample(
         &mut self,
         eph: &Ephemeris,
-        sample: &RouteSample,
+        projections: &HorizonProjections,
         tt: JulianDate,
         peak: JulianDate,
         radius: f64,
     ) -> Result<(), Error> {
-        let ratio = sample.frame.projected_axis_ratio();
-        for (i, (root, sunrise, sunset)) in [
-            (
-                EllipseRoot::Minus,
-                &mut self.curves.sunrise_a,
-                &mut self.curves.sunset_a,
-            ),
-            (
-                EllipseRoot::Plus,
-                &mut self.curves.sunrise_b,
-                &mut self.curves.sunset_b,
-            ),
+        for (i, ((sunrise, sunset), point)) in [
+            (&mut self.curves.sunrise_a, &mut self.curves.sunset_a),
+            (&mut self.curves.sunrise_b, &mut self.curves.sunset_b),
         ]
         .into_iter()
+        .zip(&projections.points)
         .enumerate()
         {
-            if let Some(geo) = horizon_point(sample, ratio, root, radius) {
+            if let Some(geo) = point
+                .as_ref()
+                .and_then(|p| p.for_radius(projections.frame, radius))
+            {
                 let branch = if self.in_sunset[i] {
                     sunset
                 } else {
