@@ -601,6 +601,45 @@ These methods return `Result<T, Error>`, not numeric status flags. A failed
 position, unavailable sample, or invalid reference offset returns an error.
 No fixed reference plane or automatic fallback is provided by these APIs.
 
+## Fixed stars
+
+Load a TSC1 v1 catalog, such as Taiyin's `stars-bright-v5.tsc1` lite catalog,
+then look up a canonical ID or alias. Luna neither bundles a catalog nor
+searches for one.
+
+```rust
+use luna_ephemeris::{ApparentFrame, Ephemeris, JplRelease, JulianDate, StarCatalog};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["sun.opm2", "emb.opm2", "moon.opm2"],
+        JplRelease::De441,
+    )?;
+    let stars = StarCatalog::load_tsc1("stars-bright-v5.tsc1")?;
+    let spica = stars.find("角宿一")?; // "Spica" also works.
+    let tt = JulianDate::from_parts(2_460_310, 0.5)?;
+    let place = eph.star_apparent_tt(spica.astrometry, tt, ApparentFrame::TrueEquatorOfDate)?;
+    println!("RA = {} rad, Dec = {} rad", place.longitude_rad, place.latitude_rad);
+    Ok(())
+}
+```
+
+You can pass a `StarAstrometry` directly instead: ICRF right ascension and
+declination in radians, a TDB catalog epoch, proper motion μα* = (dα/dt) cos δ
+and μδ in mas/Julian year, parallax in mas, and radial velocity in km/s
+(positive for recession). The standalone `barycentric_state_tdb` method
+returns the propagated inertial position and velocity without an ephemeris.
+Zero parallax uses Taiyin's nominal 10⁹ AU direction distance; it is not
+a distance measurement. Use zero for an unknown radial velocity.
+
+Apparent positions use that linear three-dimensional space motion, observer
+parallax, solar deflection and aberration. No separate stellar light time is
+applied to catalog astrometry. For a specific site, use `star_topocentric_at`
+or `star_horizontal_at` with explicit UT1 and TT; their `_ut1` variants use
+the selected ΔT model. Horizontal altitudes are unrefracted. An unknown alias
+or missing Earth/Sun coverage is an error. Barnard's Star is not in the lite
+catalog; pass its astrometry or opt in to a catalog containing HIP 87937.
+
 ## Lunar nodes and mean Black Moon
 
 ```rust
@@ -710,6 +749,25 @@ The orientation selection does not change ICRF positions, SPK selection,
 the ΔT policy, or apply observed EOP corrections.
 
 ## Verification
+
+The fixed-star comparison is opt-in. It exercises Spica and Barnard's Star,
+two observing sites, and eight epochs from 1850 to 2350. Taiyin and Luna
+use the same DE441 OPM2 files and both the TSC1 and direct-astrometry paths.
+Swiss 3 uses its own DE441 compressed ephemeris and `sefstars.txt`; the
+test also feeds its two ICRS records directly to Luna to separate catalog
+differences from calculation differences.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" -I "$SWISS3_SRC" \
+    tests/fixed_star_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" \
+    "$SWISS3_BUILD/libswe.a" -pthread -o /tmp/luna-fixed-star-oracle
+DE441_OPM2_SHARD=/path/to/de441-opm2 \
+    TAIYIN_LITE_TSC1=/path/to/stars-bright-v5.tsc1 \
+    TAIYIN_FULL_TSC1=/path/to/stars-hipparcos-gaia.tsc1 \
+    SWISS3_EPHE_PATH=/path/to/swiss3/ephe \
+    LUNA_FIXED_STAR_ORACLE=/tmp/luna-fixed-star-oracle \
+    cargo test --release --test fixed_stars_de441 -- --ignored --nocapture
+```
 
 On the same DE441 BSP, the Rust and C++ public searches matched 85 eclipse
 results, including remote dates and all four eclipse kinds. Their largest

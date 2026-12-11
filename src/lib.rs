@@ -21,6 +21,7 @@ mod sidereal_terms;
 mod solar_eclipse;
 mod solar_horizon_seed;
 mod spk;
+mod stars;
 mod time;
 
 pub use apparent::{ApparentPosition, FramedApparentPosition};
@@ -47,6 +48,7 @@ pub use solar_eclipse::{
     SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseWhere,
     VisibleLocalSolarContacts,
 };
+pub use stars::{CatalogStar, StarAstrometry, StarCatalog};
 pub use time::JulianDate;
 
 /// Horizon filter shared by the explicit local solar and lunar searches.
@@ -123,6 +125,9 @@ pub enum Error {
     NoFiles,
     InvalidSpk(&'static str),
     InvalidOpm2(&'static str),
+    InvalidTsc1(&'static str),
+    InvalidStarAstrometry,
+    StarNotFound,
     UnsupportedOpm2(&'static str, u32),
     UnsupportedSegment { target: i32, kind: i32, frame: i32 },
     InvalidEpoch,
@@ -155,6 +160,9 @@ impl fmt::Display for Error {
             Self::NoFiles => f.write_str("no ephemeris files were specified"),
             Self::InvalidSpk(reason) => write!(f, "invalid SPK: {reason}"),
             Self::InvalidOpm2(reason) => write!(f, "invalid OPM2: {reason}"),
+            Self::InvalidTsc1(reason) => write!(f, "invalid TSC1: {reason}"),
+            Self::InvalidStarAstrometry => f.write_str("invalid fixed-star astrometry"),
+            Self::StarNotFound => f.write_str("fixed star not found in the selected catalog"),
             Self::UnsupportedOpm2(field, id) => write!(f, "unsupported OPM2 {field}: {id}"),
             Self::UnsupportedSegment {
                 target,

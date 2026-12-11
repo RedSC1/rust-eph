@@ -112,14 +112,14 @@ impl HorizonGeometry {
     }
 }
 
-struct ObserverAtEpoch {
-    icrf: State,
+pub(crate) struct ObserverAtEpoch {
+    pub(crate) icrf: State,
     position_equator_km: Vector,
-    east_north_up: [Vector; 3], // local basis expressed in the true equator
+    pub(crate) east_north_up: [Vector; 3], // local basis expressed in the true equator
 }
 
 impl ObserverAtEpoch {
-    fn new(
+    pub(crate) fn new(
         observer: GeodeticObserver,
         ut1: JulianDate,
         rotations: &OfDateRotations,
@@ -168,7 +168,7 @@ impl ObserverAtEpoch {
     }
 }
 
-fn horizontal_angles([east, north, up]: Vector) -> (Option<f64>, f64) {
+pub(crate) fn horizontal_angles([east, north, up]: Vector) -> (Option<f64>, f64) {
     let planar = east.hypot(north);
     let azimuth = (planar > up.abs() * 1e-15).then(|| {
         let az = east.atan2(north).rem_euclid(TAU);

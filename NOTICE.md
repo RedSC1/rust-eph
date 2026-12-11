@@ -63,6 +63,12 @@ The stellar mode propagates the same catalog records used by Taiyin,
 including Gaia DR3 for ζ Piscium A and δ Cancri and Hipparcos I/239 for
 λ Scorpii. Swiss data files are used only by the external verification tool.
 
+The fixed-star space-motion and apparent-place calculation and the TSC1 v1
+format and alias rules follow Taiyin's `src/runtime/apparent/star_position.cpp`
+and `src/star_catalog_tsc1.cpp` at public revision `1bc0061` (Apache-2.0).
+The Rust crate does not include star catalogs. Taiyin and Swiss star catalogs
+and Swiss Ephemeris itself are used only by the external verification test.
+
 The lunar-node and conventional mean-apogee definitions follow Taiyin's
 `src/astrology/lunar_points.cpp`. The mean points use the Delaunay arguments
 from [IERS Conventions (2003), chapter 5](https://iers-conventions.obspm.fr/archive/2003/tn32.pdf).

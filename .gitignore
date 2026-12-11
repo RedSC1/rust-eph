@@ -32,6 +32,8 @@ __pycache__/
 *.spk
 *.opm2
 *.opc
+*.tsc1
+*.tsf1
 *.se1
 *.se3
 *.bsp.gz
