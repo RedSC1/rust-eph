@@ -4,7 +4,8 @@
 mod ground_track;
 mod visibility;
 pub use ground_track::{
-    LunarOccultationGroundTrack, LunarOccultationLimitPair, LunarOccultationTrackPoint,
+    LunarOccultationGroundTrack, LunarOccultationLimitPair, LunarOccultationPolygon,
+    LunarOccultationPolygonBounds, LunarOccultationPolygonVertex, LunarOccultationTrackPoint,
 };
 pub use visibility::{
     LunarOccultationVisibility, OccultationHorizonDirection, OccultationVisibilityInterval,

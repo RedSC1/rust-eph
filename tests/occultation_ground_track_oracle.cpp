@@ -1,4 +1,4 @@
-// Test-only: emit Taiyin's central ground track, without using its polygon.
+// Test-only: emit Taiyin's central ground track, limits and polygon.
 #include "taiyin/body_id.h"
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"
@@ -77,8 +77,9 @@ int main(int argc, char** argv) {
         }
         std::cout << result.center_line_hits_earth;
         if (!result.center_line_hits_earth) {
-            if (result.center_line_path_count != 0 || result.outer_limit_path_count != 0) return 6;
-            std::cout << '\n';
+            if (result.center_line_path_count != 0 || result.outer_limit_path_count != 0
+                || result.visible_region_polygon_count != 0) return 6;
+            std::cout << " 0\n";
             continue;
         }
         std::cout << ' ' << result.longitude_deg << ' ' << result.latitude_deg;
@@ -91,6 +92,16 @@ int main(int argc, char** argv) {
         for (int i = 0; i < result.outer_limit_path_count; ++i) {
             point(result.outer_north_path[i], event.jd_ut);
             point(result.outer_south_path[i], event.jd_ut);
+        }
+        std::cout << ' ' << result.visible_region_polygon_count;
+        if (result.visible_region_polygon_count > 0) {
+            std::cout << ' ' << result.visible_region_min_longitude_deg
+                      << ' ' << result.visible_region_max_longitude_deg
+                      << ' ' << result.visible_region_min_latitude_deg
+                      << ' ' << result.visible_region_max_latitude_deg;
+            for (int i = 0; i < result.visible_region_polygon_count; ++i) {
+                point(result.visible_region_polygon[i], event.jd_ut);
+            }
         }
         std::cout << '\n';
     }

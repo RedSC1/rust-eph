@@ -63,6 +63,22 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
         ("antares", 0, 0.0, star_max, 0, true),
         ("antares-true", 0, 0.0, star_max, 1, true),
         ("antares", 0, 0.0, star_max, 3, true),
+        (
+            "antares-dateline",
+            0,
+            0.0,
+            JulianDate::from_parts(2_460_536, 0.720_133_737_307_545_6).unwrap(),
+            0,
+            true,
+        ),
+        (
+            "spica-dateline",
+            0,
+            0.0,
+            JulianDate::from_parts(2_460_669, 0.347_534_930_376_330_76).unwrap(),
+            0,
+            true,
+        ),
         ("spica", 0, 0.0, jd(2_460_478.301_808_112_8), 0, false),
         ("regulus", 0, 0.0, jd(2_460_883.393_48), 0, false),
         ("mercury", 1, 2439.7, jd(2_461_090.465_110_053), 0, true),
@@ -88,10 +104,10 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
             false,
         ),
     ] {
-        let key_for_catalog = if key == "antares-true" {
-            "antares"
-        } else {
-            key
+        let key_for_catalog = match key {
+            "antares-true" | "antares-dateline" => "antares",
+            "spica-dateline" => "spica",
+            _ => key,
         };
         let (day, frac) = t.parts();
         writeln!(
@@ -118,7 +134,7 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
             eph.lunar_body_occultation_ground_track_ut1(id, radius, t, place)
         }
         .unwrap_or_else(|err| panic!("{key} mode={mode}: {err:?}"));
-        results.push((key, t, mode, expected_central, got));
+        results.push((key, t, mode, id == 0, expected_central, got));
     }
     let mut child = Command::new(required("LUNA_OCCULTATION_GROUND_TRACK_ORACLE"))
         .args([&shard, &cob, &lite])
@@ -144,7 +160,12 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
     let mut worst_km = 0.0_f64;
     let mut central_cases = 0;
     let mut noncentral_cases = 0;
-    for (key, t, mode, expected_central, got) in results {
+    let mut polygon_points = 0;
+    let mut crossings = [0; 2]; // star, planet
+    let mut max_polygon_delta = 0.0_f64;
+    let mut max_polygon_bounds_delta = 0.0_f64;
+    let mut max_polygon_time_delta = 0.0_f64;
+    for (key, t, mode, stellar, expected_central, got) in results {
         let label = format!("{key} mode={mode}");
         let row: Vec<f64> = rows
             .next()
@@ -156,6 +177,7 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
         assert_eq!(got.is_some(), expected_central, "{label} test fixture");
         let Some(track) = got else {
             noncentral_cases += 1;
+            assert_eq!(row, [0.0, 0.0], "{label}: noncentral polygon");
             continue;
         };
         central_cases += 1;
@@ -200,7 +222,88 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
             worst_km = worst_km.max(diff);
             assert!(diff < 0.05, "{label}: distance/width {diff} km");
         }
-        let mut remaining = row[10..].chunks_exact(3);
+        let path_end = 10 + 3 * track.center_line.len() + 6 * track.outer_limits.len();
+        let mut remaining = row[10..path_end].chunks_exact(3);
+        let polygon = track.visible_region_polygon().unwrap();
+        let cpp_polygon = &row[path_end..];
+        let vertex_count = polygon.vertices.len();
+        assert_eq!(
+            vertex_count, cpp_polygon[0] as usize,
+            "{label}: C++ polygon count"
+        );
+        assert_eq!(
+            vertex_count,
+            track.outer_limits.len() * 2,
+            "{label}: no duplicate closing point"
+        );
+        assert_eq!(cpp_polygon.len(), 5 + 3 * vertex_count);
+        polygon_points += vertex_count;
+        let ordered = track
+            .outer_limits
+            .iter()
+            .map(|p| p.north)
+            .chain(track.outer_limits.iter().rev().map(|p| p.south));
+        let mut raw_last: Option<f64> = None;
+        let mut unwrapped_last: Option<f64> = None;
+        let mut crosses = false;
+        for ((vertex, p), cpp) in polygon
+            .vertices
+            .iter()
+            .zip(ordered)
+            .zip(cpp_polygon[5..].chunks_exact(3))
+        {
+            assert_eq!(vertex.ut1, p.ut1, "{label}: stitch order");
+            assert_eq!(
+                vertex.latitude_deg, p.latitude_deg,
+                "{label}: stitch latitude"
+            );
+            let time = (vertex.ut1.seconds_since(t) - cpp[0]).abs();
+            max_polygon_time_delta = max_polygon_time_delta.max(time);
+            assert!(time < 1e-6, "{label}: polygon timestamp {time} s");
+            // Do not compare modulo 360° here: the branch/winding must match.
+            let diff = (vertex.unwrapped_longitude_deg - cpp[1])
+                .abs()
+                .max((vertex.latitude_deg - cpp[2]).abs());
+            max_polygon_delta = max_polygon_delta.max(diff);
+            assert!(diff < 1e-4, "{label}: polygon coordinate {diff}°");
+            if let Some(last) = raw_last {
+                crosses |= (p.longitude_deg - last).abs() > 180.0;
+            }
+            if let Some(last) = unwrapped_last {
+                assert!(
+                    (vertex.unwrapped_longitude_deg - last).abs() <= 180.0,
+                    "{label}: longitude discontinuity"
+                );
+            }
+            raw_last = Some(p.longitude_deg);
+            unwrapped_last = Some(vertex.unwrapped_longitude_deg);
+        }
+        let bounds = polygon.bounds;
+        for (a, b) in [
+            bounds.min_unwrapped_longitude_deg,
+            bounds.max_unwrapped_longitude_deg,
+            bounds.min_latitude_deg,
+            bounds.max_latitude_deg,
+        ]
+        .into_iter()
+        .zip(&cpp_polygon[1..5])
+        {
+            let diff = (a - b).abs();
+            max_polygon_bounds_delta = max_polygon_bounds_delta.max(diff);
+            assert!(diff < 1e-4, "{label}: unwrapped polygon bounds {diff}°");
+        }
+        if key.ends_with("-dateline") || (key == "mercury" && mode == 0) {
+            assert!(crosses, "{label}: expected a real antimeridian crossing");
+        }
+        if crosses {
+            crossings[usize::from(!stellar)] += 1;
+            eprintln!(
+                "{label}: antimeridian polygon {} points, longitude {:.3}° to {:.3}° unwrapped",
+                vertex_count,
+                bounds.min_unwrapped_longitude_deg,
+                bounds.max_unwrapped_longitude_deg
+            );
+        }
         let mut center_max = 0.0_f64;
         let mut limit_max = 0.0_f64;
         let count = track.center_line.len();
@@ -253,6 +356,8 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
         worst_limits = worst_limits.max(limit_max);
     }
     assert!(rows.next().is_none());
+    assert!(crossings[0] >= 2 && crossings[1] >= 1);
+    eprintln!("{polygon_points} polygon vertices; dateline cases {crossings:?} (star, planet); polygon max {max_polygon_delta:.3e}°, bounds {max_polygon_bounds_delta:.3e}°, timestamps {max_polygon_time_delta:.3e} s");
     eprintln!("{central_cases} central and {noncentral_cases} noncentral, points {n_points:?}: edge {worst_time:.3e} s, reference {worst_ref:.3e}°, center {worst_center:.3e}° (interior {worst_interior:.3e}°), limits {worst_limits:.3e}° (including endpoint-adjacent {worst_interior_limit:.3e}°, core {worst_core_limit:.3e}°), distance {worst_km:.3e} km");
     assert!(matches!(
         eph.lunar_body_occultation_ground_track_ut1(

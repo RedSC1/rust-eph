@@ -45,6 +45,85 @@ pub struct LunarOccultationGroundTrack {
     pub outer_max_width_km: Option<f64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LunarOccultationPolygonVertex {
+    pub ut1: JulianDate,
+    /// Longitude continued from the preceding vertex; it can leave ±180°.
+    pub unwrapped_longitude_deg: f64,
+    pub latitude_deg: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LunarOccultationPolygonBounds {
+    pub min_unwrapped_longitude_deg: f64,
+    pub max_unwrapped_longitude_deg: f64,
+    pub min_latitude_deg: f64,
+    pub max_latitude_deg: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LunarOccultationPolygon {
+    /// The north limit in time order, then the south limit in reverse time
+    /// order. The closing edge is implicit: the first vertex isn't repeated.
+    pub vertices: Vec<LunarOccultationPolygonVertex>,
+    pub bounds: LunarOccultationPolygonBounds,
+}
+
+impl LunarOccultationGroundTrack {
+    /// Stitch the existing outer limits into Taiyin's smooth-limb map ring.
+    /// Returns `None` with fewer than two limit pairs or a malformed track.
+    /// No ephemeris evaluation, horizon clipping or split at the antimeridian.
+    pub fn visible_region_polygon(&self) -> Option<LunarOccultationPolygon> {
+        stitch_outer_limits(&self.outer_limits)
+    }
+}
+
+fn stitch_outer_limits(limits: &[LunarOccultationLimitPair]) -> Option<LunarOccultationPolygon> {
+    if !(2..=PATH_POINTS).contains(&limits.len()) {
+        return None;
+    }
+    let mut vertices: Vec<LunarOccultationPolygonVertex> = Vec::with_capacity(2 * limits.len());
+    let mut bounds = LunarOccultationPolygonBounds {
+        min_unwrapped_longitude_deg: f64::INFINITY,
+        max_unwrapped_longitude_deg: f64::NEG_INFINITY,
+        min_latitude_deg: f64::INFINITY,
+        max_latitude_deg: f64::NEG_INFINITY,
+    };
+    for point in limits
+        .iter()
+        .map(|p| p.north)
+        .chain(limits.iter().rev().map(|p| p.south))
+    {
+        // Ground-track points are normalized. Reject malformed caller-edited
+        // paths instead of attempting to unwrap a non-finite/huge longitude.
+        if !(-180.0..=180.0).contains(&point.longitude_deg)
+            || !(-90.0..=90.0).contains(&point.latitude_deg)
+        {
+            return None;
+        }
+        let mut lon = point.longitude_deg;
+        if let Some(previous) = vertices.last() {
+            let previous_lon = previous.unwrapped_longitude_deg;
+            while lon - previous_lon > 180.0 {
+                lon -= 360.0;
+            }
+            while lon - previous_lon < -180.0 {
+                lon += 360.0;
+            }
+        }
+        bounds.min_unwrapped_longitude_deg = bounds.min_unwrapped_longitude_deg.min(lon);
+        bounds.max_unwrapped_longitude_deg = bounds.max_unwrapped_longitude_deg.max(lon);
+        bounds.min_latitude_deg = bounds.min_latitude_deg.min(point.latitude_deg);
+        bounds.max_latitude_deg = bounds.max_latitude_deg.max(point.latitude_deg);
+        vertices.push(LunarOccultationPolygonVertex {
+            ut1: point.ut1,
+            unwrapped_longitude_deg: lon,
+            latitude_deg: point.latitude_deg,
+        });
+    }
+    Some(LunarOccultationPolygon { vertices, bounds })
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Geo {
     lon: f64,
@@ -338,6 +417,74 @@ impl Ephemeris {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn example_limits(north: [f64; 2], south: [f64; 2]) -> [LunarOccultationLimitPair; 2] {
+        let origin = JulianDate::from_jd(2_451_545.0).unwrap();
+        let point = |i, longitude_deg, latitude_deg| LunarOccultationTrackPoint {
+            ut1: origin.add_seconds(f64::from(i)).unwrap(),
+            longitude_deg,
+            latitude_deg,
+        };
+        [0, 1].map(|i| LunarOccultationLimitPair {
+            north: point(i, north[i as usize], 44.0),
+            south: point(i, south[i as usize], 40.0),
+        })
+    }
+
+    #[test]
+    fn polygon_wraps_in_both_directions_and_preserves_boundary_order() {
+        for sign in [1.0_f64, -1.0] {
+            let limits = example_limits(
+                [179.0, -177.0].map(|v| v * sign),
+                [178.0, -178.0].map(|v| v * sign),
+            );
+            let ring = stitch_outer_limits(&limits).unwrap();
+            assert_eq!(ring.vertices.len(), 4); // Implicit closure, as in C++.
+            let unwrapped = [179.0, 183.0, 182.0, 178.0].map(|v| v * sign);
+            for (i, point) in [
+                limits[0].north,
+                limits[1].north,
+                limits[1].south,
+                limits[0].south,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(ring.vertices[i].ut1, point.ut1);
+                assert_eq!(ring.vertices[i].latitude_deg, point.latitude_deg);
+                assert_eq!(ring.vertices[i].unwrapped_longitude_deg, unwrapped[i]);
+            }
+            assert_eq!(
+                ring.bounds.min_unwrapped_longitude_deg,
+                (178.0 * sign).min(183.0 * sign)
+            );
+            assert_eq!(
+                ring.bounds.max_unwrapped_longitude_deg,
+                (178.0 * sign).max(183.0 * sign)
+            );
+            assert_eq!(
+                (ring.bounds.min_latitude_deg, ring.bounds.max_latitude_deg),
+                (40.0, 44.0)
+            );
+        }
+    }
+
+    #[test]
+    fn polygon_leaves_exact_half_turns_and_needs_two_pairs() {
+        let mut limits = example_limits([-90.0, 90.0], [-90.0, 90.0]);
+        assert!(stitch_outer_limits(&[]).is_none());
+        assert!(stitch_outer_limits(&limits[..1]).is_none());
+        let ring = stitch_outer_limits(&limits).unwrap();
+        assert_eq!(
+            ring.vertices
+                .iter()
+                .map(|v| v.unwrapped_longitude_deg)
+                .collect::<Vec<_>>(),
+            [-90.0, 90.0, 90.0, -90.0]
+        );
+        limits[0].north.longitude_deg = f64::INFINITY;
+        assert!(stitch_outer_limits(&limits).is_none());
+    }
 
     #[test]
     fn earth_intersection_uses_moon_facing_root() {

@@ -38,7 +38,8 @@ pub use observer::{EarthRotationCorrections, GeodeticObserver, HorizontalPositio
 pub use occultation::{
     BodyOccultationOptions, BodyOccultationSearch, LunarBodyOccultation,
     LunarBodyOccultationContacts, LunarBodyOccultationKind, LunarOccultationGroundTrack,
-    LunarOccultationLimitPair, LunarOccultationTrackPoint, LunarOccultationVisibility,
+    LunarOccultationLimitPair, LunarOccultationPolygon, LunarOccultationPolygonBounds,
+    LunarOccultationPolygonVertex, LunarOccultationTrackPoint, LunarOccultationVisibility,
     LunarStarOccultation, OccultationCandidate, OccultationCentrality, OccultationDirection,
     OccultationHorizonDirection, OccultationPlace, OccultationSearch, OccultationSearchResult,
     OccultationVisibilityInterval, OccultationVisibilitySample, StarOccultationOptions,
