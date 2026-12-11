@@ -669,6 +669,33 @@ not at ingress. Set `direction` to `Backward` for the previous event,
 or `one_candidate` to probe just the first conjunction. Missing coverage
 is an error, not a reason to try a different source.
 
+### Lunar occultations of planets
+
+Supply the target's NAIF ID and spherical radius in kilometres. For example,
+this searches for a local occultation of Saturn using a DE441 OPM2 shard with
+the Saturn system barycenter (`6`). For Saturn's physical center use `699`
+and explicitly load the corresponding center-of-body product. The search
+does not substitute a barycenter or switch to another ephemeris.
+
+```rust,ignore
+use luna_ephemeris::{BodyOccultationOptions, GeodeticObserver, JulianDate};
+
+let start = JulianDate::from_jd(2_460_310.5)?;
+let site = GeodeticObserver::wgs84(101.0409276906_f64.to_radians(), -61.7913652289_f64.to_radians(), 0.0);
+let search = eph.search_local_lunar_body_occultation_ut1(6, 58_232.0, start, site, BodyOccultationOptions::default())?;
+if let Some(event) = search.event {
+    println!("{:?}", event.contacts); // C1, optional C2/C3, C4 (UT1)
+}
+```
+
+Use `search_geocentric_lunar_body_occultation_ut1` for the view from Earth's
+center. C1 and C4 are external contacts. C2 and C3 are present only when one
+disk is completely inside the other; a zero-radius target is a point and has
+no separate internal contacts. Both searches use a smooth 1737.4 km lunar
+radius and the Taiyin minimum and contact solvers. The local API returns
+geometric contacts even below the horizon; no terrain, refraction or lunar
+limb profile is applied.
+
 ## Lunar nodes and mean Black Moon
 
 ```rust
@@ -807,6 +834,17 @@ checks Taiyin on identical OPM2 and catalogs, and independently solves
 contacts from Swiss 3 positions with a matched lunar radius. For fixed
 sites it also checks the native Swiss local occultation contacts, which
 use a different effective lunar radius.
+
+For planets, compile `tests/body_occultation_oracle.cpp` with those same
+include paths and libraries. Set `LUNA_BODY_OCCULTATION_ORACLE` to that
+executable, `DE441_OPM2_SHARD` to the major-body shard, `DE441_OPM2_COB` to
+the directory with the Jupiter and Saturn center-of-body files, and
+`SWISS3_EPHE_PATH` to the Swiss 3 data directory. Run
+`cargo test --release --test body_occultation_de441 -- --ignored --nocapture`.
+It checks C1–C4 against Taiyin on the same OPM2 files, then independently
+solves each contact from Swiss 3 positions with the same radii. The native
+Swiss search is checked separately for local sites: its global occultation
+API searches for an event anywhere on Earth, not a view from Earth's center.
 
 On the same DE441 BSP, the Rust and C++ public searches matched 85 eclipse
 results, including remote dates and all four eclipse kinds. Their largest

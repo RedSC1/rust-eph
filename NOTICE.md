@@ -69,7 +69,7 @@ and `src/star_catalog_tsc1.cpp` at public revision `1bc0061` (Apache-2.0).
 The Rust crate does not include star catalogs. Taiyin and Swiss star catalogs
 and Swiss Ephemeris itself are used only by the external verification test.
 
-The smooth-limb lunar fixed-star search follows Taiyin's
+The smooth-limb lunar fixed-star and planetary searches follow Taiyin's
 `src/runtime/occultation/occultation_search.cpp` and
 `src/runtime/occultation/occultation_geometry.cpp` at public revision
 `1bc0061` under Apache-2.0. The separate body and stellar observer

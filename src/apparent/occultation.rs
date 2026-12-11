@@ -1,4 +1,4 @@
-//! Taiyin apparent states for the Moon/star occultation samples.
+//! Taiyin apparent states for the Moon and its occultation targets.
 //!
 //! The seed needs the analytic longitude rate. As in calc_apparent_matrices,
 //! only the output rotation derivative uses a centered 0.001-day step.
@@ -7,7 +7,8 @@ use super::eclipse_state::{deflect, unit_rate};
 use super::*;
 use crate::frames::{equator_at, j2000_days, mean_equator, multiply, rx, rz, Matrix};
 use crate::observer::{WGS84_A_M, WGS84_E2};
-use crate::{GeodeticObserver, OccultationPlace, StarAstrometry};
+use crate::occultation::Target;
+use crate::{GeodeticObserver, OccultationPlace};
 
 const MOON: i32 = 301;
 const DAY: f64 = 86_400.0;
@@ -83,6 +84,7 @@ impl Ephemeris {
         site: GeodeticObserver,
         ut1: JulianDate,
         tt: JulianDate,
+        stellar: bool,
     ) -> Result<[State; 2], Error> {
         let (slat, clat) = site.latitude_rad.sin_cos();
         let (slon, clon) = site.longitude_rad.sin_cos();
@@ -116,6 +118,10 @@ impl Ephemeris {
             position_km: apply_mat(moon_rotation, ecef),
             velocity_km_s: apply_mat(moon_rate, ecef),
         };
+        if !stellar {
+            // C++ evaluates the Moon and planet in the same observed batch.
+            return Ok([moon; 2]);
+        }
 
         // calc_observed_star_ut refreshes the simple observer. Its slow
         // transform is mean precession times GMST−ERA, with analytic spin.
@@ -142,7 +148,7 @@ impl Ephemeris {
 
     pub(crate) fn occultation_places<const SPEED: bool, const CENTER_LINE: bool>(
         &mut self,
-        star: StarAstrometry,
+        target: Target,
         ut1: JulianDate,
         site: Option<GeodeticObserver>,
         frame: ApparentFrame,
@@ -150,7 +156,10 @@ impl Ephemeris {
     ) -> Result<[OccultationAngles; 2], Error> {
         let tt = self.ut1_to_tt(ut1)?;
         let reception = tdb_from_tt(tt);
-        let stellar = star.state_at_epoch(reception)?;
+        let (stellar, target_id) = match target {
+            Target::Star(star) => (Some(star.state_at_epoch(reception)?), None),
+            Target::Body { id, .. } => (None, Some(id)),
+        };
         let (aberration, deflection) = match place {
             OccultationPlace::Apparent {
                 aberration,
@@ -169,10 +178,12 @@ impl Ephemeris {
                 !SPEED,
                 "the C++ occultation longitude seeds are always geocentric"
             );
-            for (observer, offset) in observers
-                .iter_mut()
-                .zip(self.occultation_site_offsets(site, ut1, tt)?)
-            {
+            for (observer, offset) in observers.iter_mut().zip(self.occultation_site_offsets(
+                site,
+                ut1,
+                tt,
+                stellar.is_some(),
+            )?) {
                 observer.accumulate(offset, 1.0);
             }
         }
@@ -183,6 +194,9 @@ impl Ephemeris {
         if CENTER_LINE {
             debug_assert!(site.is_none() && !SPEED);
             observers[0] = State::default();
+            if stellar.is_none() {
+                observers[1] = State::default();
+            }
         }
         let suns = if aberration || deflection {
             let sun = self.state_at_epoch(SUN, SSB, reception)?;
@@ -191,34 +205,42 @@ impl Ephemeris {
             } else {
                 sun
             };
-            [moon_sun, sun]
+            [moon_sun, if stellar.is_some() { sun } else { moon_sun }]
         } else {
             [State::default(); 2]
         };
         let moon = self.state_at_epoch(MOON, moon_origin, reception)?;
+        let body = match stellar {
+            Some(state) => state,
+            None => self.state_at_epoch(target_id.expect("body id"), moon_origin, reception)?,
+        };
         let mut sources = [
             state_difference(moon, observers[0]),
-            state_difference(stellar, observers[1]),
+            state_difference(body, observers[1]),
         ];
         if place != OccultationPlace::Geometric {
-            let observer = observers[0];
-            let (source, unit, _, delay) = self.astrometric_direction_from_origin(
-                MOON,
-                moon_origin,
-                reception,
-                observer.position_km,
-                sources[0].position_km,
-            )?;
-            sources[0].position_km = source;
-            if SPEED {
-                let v = self
-                    .state_at_epoch(MOON, moon_origin, reception.shifted(-delay))?
-                    .velocity_km_s;
-                let target_rate = dot(unit, v);
-                let observer_rate = dot(unit, observer.velocity_km_s);
-                let delay_rate = LIGHT_SECONDS_PER_KM * (target_rate - observer_rate)
-                    / (1.0 + LIGHT_SECONDS_PER_KM * target_rate);
-                sources[0].velocity_km_s = sub(scale(v, 1.0 - delay_rate), observer.velocity_km_s);
+            for (i, id) in [Some(MOON), target_id].into_iter().enumerate() {
+                let Some(id) = id else { continue };
+                let observer = observers[i];
+                let (source, unit, _, delay) = self.astrometric_direction_from_origin(
+                    id,
+                    moon_origin,
+                    reception,
+                    observer.position_km,
+                    sources[i].position_km,
+                )?;
+                sources[i].position_km = source;
+                if SPEED {
+                    let v = self
+                        .state_at_epoch(id, moon_origin, reception.shifted(-delay))?
+                        .velocity_km_s;
+                    let target_rate = dot(unit, v);
+                    let observer_rate = dot(unit, observer.velocity_km_s);
+                    let delay_rate = LIGHT_SECONDS_PER_KM * (target_rate - observer_rate)
+                        / (1.0 + LIGHT_SECONDS_PER_KM * target_rate);
+                    sources[i].velocity_km_s =
+                        sub(scale(v, 1.0 - delay_rate), observer.velocity_km_s);
+                }
             }
         }
 

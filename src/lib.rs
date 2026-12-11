@@ -36,8 +36,10 @@ pub use lunar_events::{LunarNode, LunarPhase};
 pub use lunar_points::{LunarPoint, LunarPointFrame, LunarPointPosition};
 pub use observer::{EarthRotationCorrections, GeodeticObserver, HorizontalPosition};
 pub use occultation::{
-    LunarStarOccultation, OccultationCandidate, OccultationCentrality, OccultationDirection,
-    OccultationPlace, OccultationSearch, StarOccultationOptions,
+    BodyOccultationOptions, BodyOccultationSearch, LunarBodyOccultation,
+    LunarBodyOccultationContacts, LunarBodyOccultationKind, LunarStarOccultation,
+    OccultationCandidate, OccultationCentrality, OccultationDirection, OccultationPlace,
+    OccultationSearch, OccultationSearchResult, StarOccultationOptions,
 };
 pub use phenomena::BodyPhenomena;
 pub use rise_set::{
@@ -143,6 +145,8 @@ pub enum Error {
     InvalidHouseInput,
     InvalidObserver,
     InvalidBodyRadius,
+    InvalidOccultationTarget,
+    InvalidOccultationRadius,
     ObserverOnOrInsideDisc,
     InvalidSearchInterval,
     InvalidEventLongitude,
@@ -190,6 +194,12 @@ impl fmt::Display for Error {
                 f.write_str("invalid WGS84 observer or Earth rotation corrections")
             }
             Self::InvalidBodyRadius => f.write_str("body radius must be finite and positive"),
+            Self::InvalidOccultationTarget => {
+                f.write_str("the Sun, Moon, Earth, EMB and SSB are not lunar body occultation targets")
+            }
+            Self::InvalidOccultationRadius => {
+                f.write_str("occultation radius must be finite and nonnegative")
+            }
             Self::ObserverOnOrInsideDisc => {
                 f.write_str("the observer is on or inside the specified body radius")
             }
