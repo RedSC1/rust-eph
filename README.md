@@ -696,6 +696,32 @@ radius and the Taiyin minimum and contact solvers. The local API returns
 geometric contacts even below the horizon; no terrain, refraction or lunar
 limb profile is applied.
 
+### Local occultation visibility
+
+Pass an event from the **local** search and the same observing site to
+`lunar_star_occultation_visibility_ut1` or `lunar_body_occultation_visibility_ut1`.
+The result keeps the original contact times and reports Moon, target and Sun
+altitude/azimuth there, along with visible subintervals of C1–C4.
+
+```rust,ignore
+use luna_ephemeris::Refraction;
+
+if let Some(event) = search.event {
+    let visibility = eph.lunar_body_occultation_visibility_ut1(&event, site, Refraction::None)?;
+    for interval in visibility.visible_intervals {
+        println!("{:?} to {:?}", interval.begin_ut1, interval.end_ut1);
+    }
+}
+```
+
+Visibility tests the centers of the Moon and target against the horizon;
+`dark_intervals` additionally require the Sun's center below it. This is not
+a twilight, terrain or naked-eye detectability model. Pass a `Refraction`
+model with explicit weather to use refracted center altitudes; by default
+`Refraction::None` leaves them unrefracted. Like Taiyin, the visibility solver
+brackets crossings on a five-minute grid. A below-horizon maximum does not
+discard visible portions before or after it.
+
 ## Lunar nodes and mean Black Moon
 
 ```rust
@@ -845,6 +871,12 @@ It checks C1–C4 against Taiyin on the same OPM2 files, then independently
 solves each contact from Swiss 3 positions with the same radii. The native
 Swiss search is checked separately for local sites: its global occultation
 API searches for an event anywhere on Earth, not a view from Earth's center.
+
+For local visibility, compile `tests/occultation_visibility_oracle.cpp` with
+Taiyin's headers and static library only. Set `LUNA_OCCULTATION_VISIBILITY_ORACLE`
+to that executable and keep `DE441_OPM2_SHARD` and `TAIYIN_LITE_TSC1` set.
+Run `cargo test --release --test occultation_visibility_opm2 -- --ignored --nocapture`
+to compare both engines' horizon and darkness windows at the same contact epochs.
 
 On the same DE441 BSP, the Rust and C++ public searches matched 85 eclipse
 results, including remote dates and all four eclipse kinds. Their largest

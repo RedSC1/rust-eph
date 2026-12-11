@@ -189,7 +189,7 @@ impl Ephemeris {
         self.star_horizontal_at(star, ut1, self.ut1_to_tt(ut1)?, observer)
     }
 
-    fn star_apparent_at_offset(
+    pub(crate) fn star_apparent_at_offset(
         &mut self,
         star: StarAstrometry,
         tt: JulianDate,

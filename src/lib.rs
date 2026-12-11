@@ -37,9 +37,10 @@ pub use lunar_points::{LunarPoint, LunarPointFrame, LunarPointPosition};
 pub use observer::{EarthRotationCorrections, GeodeticObserver, HorizontalPosition};
 pub use occultation::{
     BodyOccultationOptions, BodyOccultationSearch, LunarBodyOccultation,
-    LunarBodyOccultationContacts, LunarBodyOccultationKind, LunarStarOccultation,
-    OccultationCandidate, OccultationCentrality, OccultationDirection, OccultationPlace,
-    OccultationSearch, OccultationSearchResult, StarOccultationOptions,
+    LunarBodyOccultationContacts, LunarBodyOccultationKind, LunarOccultationVisibility,
+    LunarStarOccultation, OccultationCandidate, OccultationCentrality, OccultationDirection,
+    OccultationHorizonDirection, OccultationPlace, OccultationSearch, OccultationSearchResult,
+    OccultationVisibilityInterval, OccultationVisibilitySample, StarOccultationOptions,
 };
 pub use phenomena::BodyPhenomena;
 pub use rise_set::{

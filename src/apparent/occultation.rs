@@ -79,6 +79,46 @@ pub(crate) struct OccultationAngles {
 }
 
 impl Ephemeris {
+    pub(crate) fn occultation_horizontal_directions(
+        &mut self,
+        target: Target,
+        ut1: JulianDate,
+        site: GeodeticObserver,
+    ) -> Result<[(Option<f64>, f64); 3], Error> {
+        let tt = self.ut1_to_tt(ut1)?;
+        let frame = ApparentFrame::TrueEquatorOfDate;
+        let [body_offset, target_offset] =
+            self.occultation_site_offsets(site, ut1, tt, matches!(target, Target::Star(_)))?;
+        let moon = self
+            .apparent_cartesian_at_offset(MOON, tt, frame, Some(body_offset))?
+            .position_km();
+        let target = match target {
+            Target::Star(star) => {
+                self.star_apparent_at_offset(star, tt, frame, Some(target_offset))?
+                    .position_km
+            }
+            Target::Body { id, .. } => self
+                .apparent_cartesian_at_offset(id, tt, frame, Some(target_offset))?
+                .position_km(),
+        };
+        let sun = self
+            .apparent_cartesian_at_offset(SUN, tt, frame, Some(body_offset))?
+            .position_km();
+        let gast = self.of_date_rotations(tt).house_angles(ut1).0;
+        let (s, c) = (gast + site.longitude_rad)
+            .rem_euclid(std::f64::consts::TAU)
+            .sin_cos();
+        let (sp, cp) = site.latitude_rad.sin_cos();
+        let project = |[x, y, z]: Vector| {
+            crate::observer::horizontal_angles([
+                -s * x + c * y,
+                -sp * c * x - sp * s * y + cp * z,
+                cp * c * x + cp * s * y + sp * z,
+            ])
+        };
+        Ok([project(moon), project(target), project(sun)])
+    }
+
     fn occultation_site_offsets(
         &mut self,
         site: GeodeticObserver,

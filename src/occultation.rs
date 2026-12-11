@@ -1,6 +1,12 @@
 //! Taiyin's next/previous lunar occultation search for stars and bodies.
 //! This is the smooth 1737.4 km limb branch, with no visibility clipping.
 
+mod visibility;
+pub use visibility::{
+    LunarOccultationVisibility, OccultationHorizonDirection, OccultationVisibilityInterval,
+    OccultationVisibilitySample,
+};
+
 use std::f64::consts::{PI, TAU};
 
 use crate::frames::dot;

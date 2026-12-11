@@ -60,7 +60,7 @@ pub(super) enum RefractionPath {
 }
 
 impl Refraction {
-    pub(super) fn validate(self) -> Result<(), Error> {
+    pub(crate) fn validate(self) -> Result<(), Error> {
         let (pressure, temperature) = match self {
             Self::None => return Ok(()),
             Self::Bennett {
@@ -99,6 +99,10 @@ impl Refraction {
         } else {
             Err(Error::InvalidHorizonOptions)
         }
+    }
+
+    pub(crate) fn observed_altitude(self, altitude: f64) -> f64 {
+        self.apparent(altitude, RefractionPath::ObservedCenter)
     }
 
     pub(super) fn apparent(self, altitude: f64, path: RefractionPath) -> f64 {
