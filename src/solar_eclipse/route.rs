@@ -15,13 +15,15 @@ pub use map::{
 use std::f64::consts::{PI, TAU};
 
 use super::geometry::{rotate_x, Intersection, EARTH_RATIO, MOON_RATIO};
-use super::local::besselian::{Polynomial, RouteElements};
-use super::local::{days_from, exact_pair, shift_days};
+use super::local::besselian::{instantaneous_route, Polynomial, RouteElements};
+use super::local::{
+    circumstances_from_pair, days_from, exact_pair, shift_days, LocalSolarEclipseCircumstances,
+};
 use super::{
     degrees_normalized, meeus_filter, meeus_index, meeus_solar_seed, SolarEclipse, SolarEclipseKind,
 };
 use crate::frames::{dot, Vector};
-use crate::{Ephemeris, Error, JulianDate};
+use crate::{Ephemeris, Error, GeodeticObserver, JulianDate};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolarEclipsePathPoint {
@@ -31,6 +33,21 @@ pub struct SolarEclipsePathPoint {
     pub latitude_deg: f64,
     /// East-positive longitude in degrees, in `[-180, 180)`.
     pub longitude_deg: f64,
+}
+
+/// Intersection of the eclipse shadow with Earth at an exact time.
+/// A point is absent if its corresponding shadow axis or generator misses Earth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarEclipseWhere {
+    pub jd_tt: JulianDate,
+    pub jd_ut1: JulianDate,
+    pub center_line: Option<SolarEclipsePathPoint>,
+    pub penumbral_north_limit: Option<SolarEclipsePathPoint>,
+    pub penumbral_south_limit: Option<SolarEclipsePathPoint>,
+    pub north_limit: Option<SolarEclipsePathPoint>,
+    pub south_limit: Option<SolarEclipsePathPoint>,
+    /// Sea-level circumstances at the axis intersection, when it exists.
+    pub center_circumstances: Option<LocalSolarEclipseCircumstances>,
 }
 
 /// Open shadow tracks, not filled map polygons. Central curves are ordered
@@ -156,6 +173,60 @@ impl Frame {
         [vx - surface_x, vy - surface_y]
     }
 
+    // Taiyin's exact-time route-row limit uses three perspective updates.
+    // The sampled path below instead uses the five-step map-curve algorithm.
+    fn instantaneous_shadow_limit(
+        self,
+        [x, y]: PlanePoint,
+        [vx, vy]: PlanePoint,
+        zeta: f64,
+        radius: f64,
+        side: f64,
+    ) -> Option<Geo> {
+        if !radius.is_finite() || !vx.is_finite() || vx == 0.0 {
+            return None;
+        }
+        let mut px = x - vy / vx * radius * side;
+        let mut py = y + side * radius;
+        let (mut sin_angle, mut cos_angle) = (0.0, 1.0);
+        let mut clipped = false;
+        for _ in 0..3 {
+            let mut z = 1.0 - px * px - py * py;
+            if z < 0.0 {
+                if clipped {
+                    break;
+                }
+                z = 0.0;
+                clipped = true;
+            } else {
+                z = z.sqrt();
+            }
+            if zeta.abs() > 1e-14 {
+                px -= (px - x) * z / zeta;
+                py -= (py - y) * z / zeta;
+            }
+            let rx = vx - TAU * (self.pole.sin() * z - self.pole.cos() * py);
+            let ry = vy - TAU * self.pole.cos() * px;
+            let speed = rx.hypot(ry);
+            if !speed.is_finite() || speed <= 0.0 {
+                return None;
+            }
+            sin_angle = side * ry / speed;
+            cos_angle = side * rx / speed;
+            px = x - radius * sin_angle;
+            py = y + radius * cos_angle;
+        }
+        let angle = cos_angle.atan2(-sin_angle);
+        let (nx, ny) = (angle.cos(), angle.sin());
+        let origin = [x + MOON_RATIO * nx, y + MOON_RATIO * ny, zeta];
+        let direction = [
+            x + radius * nx - origin[0],
+            y + radius * ny - origin[1],
+            -zeta,
+        ];
+        self.generator(origin, direction).map(|(geo, _)| geo)
+    }
+
     fn shadow_limit(
         self,
         [x, y]: PlanePoint,
@@ -234,12 +305,16 @@ fn push(
 }
 
 fn path_point(eph: &Ephemeris, tt: JulianDate, geo: Geo) -> Result<SolarEclipsePathPoint, Error> {
-    Ok(SolarEclipsePathPoint {
+    Ok(path_point_at(tt, eph.tt_to_ut1(tt)?, geo))
+}
+
+fn path_point_at(tt: JulianDate, ut1: JulianDate, geo: Geo) -> SolarEclipsePathPoint {
+    SolarEclipsePathPoint {
         jd_tt: tt,
-        jd_ut1: eph.tt_to_ut1(tt)?,
+        jd_ut1: ut1,
         latitude_deg: geo.lat * 180.0 / PI,
         longitude_deg: degrees_normalized(geo.lon * 180.0 / PI + 180.0) - 180.0,
-    })
+    }
 }
 
 fn append_limit(
@@ -384,6 +459,66 @@ impl WideSweep {
 }
 
 impl Ephemeris {
+    /// Compute the instantaneous geographic shadow in TT without searching
+    /// for an eclipse, solving contacts, or sampling a route.
+    pub fn solar_eclipse_where_tt(&mut self, tt: JulianDate) -> Result<SolarEclipseWhere, Error> {
+        self.solar_eclipse_where(tt, self.tt_to_ut1(tt)?)
+    }
+
+    /// Compute the instantaneous geographic shadow in UT1.
+    pub fn solar_eclipse_where_ut1(&mut self, ut1: JulianDate) -> Result<SolarEclipseWhere, Error> {
+        self.solar_eclipse_where(self.ut1_to_tt(ut1)?, ut1)
+    }
+
+    fn solar_eclipse_where(
+        &mut self,
+        tt: JulianDate,
+        ut1: JulianDate,
+    ) -> Result<SolarEclipseWhere, Error> {
+        let states = self.solar_eclipse_equatorial_states(tt)?;
+        let gast = self.greenwich_apparent_sidereal_time(ut1, tt);
+        let (e, [dx, dy]) = instantaneous_route(states, gast)?;
+        let frame = Frame::at(&e, gast);
+        let axis = [-e.x, e.y];
+        let limit = |radius, side| {
+            frame
+                .instantaneous_shadow_limit(axis, [-dx, dy], e.zeta, radius, side)
+                .map(|geo| path_point_at(tt, ut1, geo))
+        };
+        let center = frame.shadow_axis(axis);
+        let center_line = center.map(|(geo, _)| path_point_at(tt, ut1, geo));
+        let core_radius = center.map_or(e.l2, |(_, depth)| e.l2 + e.tan_f2 * depth);
+        let (mut north_limit, mut south_limit) = (limit(e.l2, 1.0), limit(e.l2, -1.0));
+        if core_radius < 0.0 {
+            std::mem::swap(&mut north_limit, &mut south_limit);
+        }
+        let center_circumstances = center_line
+            .map(|p| {
+                circumstances_from_pair(
+                    states.map(|state| state.position_km),
+                    gast,
+                    tt,
+                    ut1,
+                    GeodeticObserver::wgs84(
+                        p.longitude_deg * PI / 180.0,
+                        p.latitude_deg * PI / 180.0,
+                        0.0,
+                    ),
+                )
+            })
+            .transpose()?;
+        Ok(SolarEclipseWhere {
+            jd_tt: tt,
+            jd_ut1: ut1,
+            center_line,
+            penumbral_north_limit: limit(e.l1, 1.0),
+            penumbral_south_limit: limit(e.l1, -1.0),
+            north_limit,
+            south_limit,
+            center_circumstances,
+        })
+    }
+
     /// Center line, shadow limits and penumbral sunrise/sunset curves for the
     /// lunation of `near_tt`. Use a time close to greatest eclipse, such as
     /// the maximum returned by the global TT search. `Ok(None)` means no

@@ -4,7 +4,7 @@
 use super::{days_from, degrees, norm, shift_days, sub, EARTH_KM, FAILURE, MOON_KM, SUN_KM};
 use crate::apparent::direction;
 use crate::frames::{cross, dot, Vector};
-use crate::{Error, JulianDate};
+use crate::{Error, JulianDate, State};
 use std::f64::consts::PI;
 
 const HALF_SPAN_HOURS: f64 = 6.0;
@@ -40,20 +40,53 @@ fn signed_degree_delta(mut delta: f64) -> f64 {
     delta
 }
 
-fn elements([moon, sun]: [Vector; 2], gast: f64) -> Result<([f64; FIELDS], [f64; 2]), Error> {
+struct PlaneBasis {
+    axis: Vector,
+    distance: f64,
+    reference_axis: Vector,
+    x_axis_norm: f64,
+    x_hat: Vector,
+    y_hat: Vector,
+}
+
+fn plane_basis(moon: Vector, sun: Vector) -> Result<PlaneBasis, Error> {
     let (axis, distance) = direction(sub(moon, sun))?;
-    let mut x_axis = cross([0.0, 0.0, 1.0], axis);
+    let mut reference_axis = [0.0, 0.0, 1.0];
+    let mut x_axis = cross(reference_axis, axis);
     if norm(x_axis) < 1e-12 {
-        x_axis = cross([1.0, 0.0, 0.0], axis);
+        reference_axis = [1.0, 0.0, 0.0];
+        x_axis = cross(reference_axis, axis);
     }
-    let (x_hat, _) = direction(x_axis)?;
+    let (x_hat, x_axis_norm) = direction(x_axis)?;
     let (y_hat, _) = direction(cross(axis, x_hat))?;
+    Ok(PlaneBasis {
+        axis,
+        distance,
+        reference_axis,
+        x_axis_norm,
+        x_hat,
+        y_hat,
+    })
+}
+
+fn elements([moon, sun]: [Vector; 2], gast: f64) -> Result<([f64; FIELDS], [f64; 2]), Error> {
+    Ok(project_elements(moon, gast, &plane_basis(moon, sun)?))
+}
+
+fn project_elements(moon: Vector, gast: f64, basis: &PlaneBasis) -> ([f64; FIELDS], [f64; 2]) {
+    let PlaneBasis {
+        axis,
+        distance,
+        x_hat,
+        y_hat,
+        ..
+    } = *basis;
     let zeta = -dot(moon, axis);
     let tan_f1 = (SUN_KM + MOON_KM) / distance;
     let tan_f2 = (SUN_KM - MOON_KM) / distance;
     let ra = normalize_degrees(degrees(axis[1].atan2(axis[0])));
     let gast = normalize_degrees(degrees(gast));
-    Ok((
+    (
         [
             dot(moon, x_hat) / EARTH_KM,
             dot(moon, y_hat) / EARTH_KM,
@@ -64,7 +97,7 @@ fn elements([moon, sun]: [Vector; 2], gast: f64) -> Result<([f64; FIELDS], [f64;
             zeta / EARTH_KM,
         ],
         [tan_f1, tan_f2],
-    ))
+    )
 }
 
 fn fit(xs: &[f64], y: impl Fn(usize) -> f64, degree: usize) -> Result<[f64; COEFFICIENTS], Error> {
@@ -134,6 +167,53 @@ pub(in crate::solar_eclipse) struct RouteElements {
     pub l2: f64,
     pub zeta: f64,
     pub tan_f2: f64,
+}
+
+/// Instantaneous Besselian elements and x/y rates, in Earth radii per day.
+/// Unlike a path sweep, an exact-time query has no polynomial fit.
+pub(in crate::solar_eclipse) fn instantaneous_route(
+    [moon, sun]: [State; 2],
+    gast: f64,
+) -> Result<(RouteElements, [f64; 2]), Error> {
+    let basis = plane_basis(moon.position_km, sun.position_km)?;
+    let ([x, y, d_deg, mu_deg, l1, l2, zeta], [_, tan_f2]) =
+        project_elements(moon.position_km, gast, &basis);
+    let unit_rate = |u: Vector, v: Vector, norm: f64| -> Vector {
+        let radial = dot(u, v);
+        std::array::from_fn(|i| (v[i] - u[i] * radial) / norm)
+    };
+    let axis_rate = unit_rate(
+        basis.axis,
+        sub(moon.velocity_km_s, sun.velocity_km_s),
+        basis.distance,
+    );
+    let x_rate = unit_rate(
+        basis.x_hat,
+        cross(basis.reference_axis, axis_rate),
+        basis.x_axis_norm,
+    );
+    let a = cross(axis_rate, basis.x_hat);
+    let b = cross(basis.axis, x_rate);
+    let y_rate = std::array::from_fn(|i| a[i] + b[i]);
+    let project_rate = |unit, rate| {
+        (dot(moon.velocity_km_s, unit) + dot(moon.position_km, rate)) / EARTH_KM * super::DAY
+    };
+    Ok((
+        RouteElements {
+            x,
+            y,
+            d_deg,
+            mu_deg,
+            l1,
+            l2,
+            zeta,
+            tan_f2,
+        },
+        [
+            project_rate(basis.x_hat, x_rate),
+            project_rate(basis.y_hat, y_rate),
+        ],
+    ))
 }
 
 impl Polynomial {

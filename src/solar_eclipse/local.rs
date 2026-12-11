@@ -49,6 +49,23 @@ pub struct LocalSolarEclipse {
     pub central_duration_seconds: Option<f64>,
 }
 
+/// Geometric eclipse and unrefracted solar position at one site and instant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalSolarEclipseCircumstances {
+    pub jd_tt: JulianDate,
+    pub jd_ut1: JulianDate,
+    /// Negative when the solar and lunar discs do not overlap.
+    pub magnitude: f64,
+    /// Obscured fraction of the solar disc, from 0 to 1.
+    pub obscuration: f64,
+    pub center_separation_deg: f64,
+    pub sun_angular_radius_deg: f64,
+    pub moon_angular_radius_deg: f64,
+    pub sun_altitude_deg: f64,
+    /// North through east, in degrees.
+    pub sun_azimuth_deg: f64,
+}
+
 pub(super) fn shift_days(tt: JulianDate, days: f64) -> Result<JulianDate, Error> {
     let (day, fraction) = tt.parts();
     let fractional_day = fraction + days;
@@ -232,15 +249,54 @@ impl LocalGeometry {
         lens / (PI * sr * sr)
     }
 
-    fn altitude(&self, latitude: f64) -> f64 {
+    fn horizontal_components(&self, latitude: f64) -> (f64, f64, f64) {
         let [x, y, z] = self.sun.map(|km| km / AU_KM);
         let (sh, ch) = (self.lst.sin(), self.lst.cos());
         let (sl, cl) = (latitude.sin(), latitude.cos());
         let east = -sh * x + ch * y;
         let north = -sl * ch * x - sl * sh * y + cl * z;
         let up = cl * ch * x + cl * sh * y + sl * z;
+        (east, north, up)
+    }
+
+    fn altitude(&self, latitude: f64) -> f64 {
+        let (east, north, up) = self.horizontal_components(latitude);
         up.atan2((east * east + north * north).sqrt())
     }
+}
+
+pub(super) fn circumstances_from_pair(
+    pair: [Vector; 2],
+    gast: f64,
+    tt: JulianDate,
+    ut1: JulianDate,
+    observer: GeodeticObserver,
+) -> Result<LocalSolarEclipseCircumstances, Error> {
+    let site = Site::new(observer)?;
+    circumstances_at_site(pair, gast, tt, ut1, &site)
+}
+
+fn circumstances_at_site(
+    pair: [Vector; 2],
+    gast: f64,
+    tt: JulianDate,
+    ut1: JulianDate,
+    site: &Site,
+) -> Result<LocalSolarEclipseCircumstances, Error> {
+    let g = site.geometry(pair, gast)?;
+    let (east, north, up) = g.horizontal_components(site.lat);
+    let horizontal = (east * east + north * north).sqrt();
+    Ok(LocalSolarEclipseCircumstances {
+        jd_tt: tt,
+        jd_ut1: ut1,
+        magnitude: g.magnitude(),
+        obscuration: g.obscuration(),
+        center_separation_deg: g.separation,
+        sun_angular_radius_deg: g.sr,
+        moon_angular_radius_deg: g.mr,
+        sun_altitude_deg: degrees(up.atan2(horizontal)),
+        sun_azimuth_deg: degrees(east.atan2(north).rem_euclid(2.0 * PI)),
+    })
 }
 
 pub(super) fn exact_pair(eph: &mut Ephemeris, tt: JulianDate) -> Result<[Vector; 2], Error> {
@@ -458,6 +514,37 @@ fn complete_contacts(
 }
 
 impl Ephemeris {
+    /// Compute local solar eclipse circumstances at an exact TT instant.
+    /// This does not search for an event or discard results below the horizon.
+    pub fn local_solar_eclipse_circumstances_tt(
+        &mut self,
+        tt: JulianDate,
+        observer: GeodeticObserver,
+    ) -> Result<LocalSolarEclipseCircumstances, Error> {
+        self.local_solar_eclipse_circumstances(tt, self.tt_to_ut1(tt)?, observer)
+    }
+
+    /// Compute local solar eclipse circumstances at an exact UT1 instant.
+    pub fn local_solar_eclipse_circumstances_ut1(
+        &mut self,
+        ut1: JulianDate,
+        observer: GeodeticObserver,
+    ) -> Result<LocalSolarEclipseCircumstances, Error> {
+        self.local_solar_eclipse_circumstances(self.ut1_to_tt(ut1)?, ut1, observer)
+    }
+
+    fn local_solar_eclipse_circumstances(
+        &mut self,
+        tt: JulianDate,
+        ut1: JulianDate,
+        observer: GeodeticObserver,
+    ) -> Result<LocalSolarEclipseCircumstances, Error> {
+        let site = Site::new(observer)?;
+        let pair = exact_pair(self, tt)?;
+        let gast = self.greenwich_apparent_sidereal_time(ut1, tt);
+        circumstances_at_site(pair, gast, tt, ut1, &site)
+    }
+
     /// Solve the local geometric eclipse near an approximate global eclipse
     /// maximum or conjunction in TT. Supply a WGS84 observer with no polar
     /// motion/LOD corrections. Returns `None` if the discs do not overlap at

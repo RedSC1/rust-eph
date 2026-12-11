@@ -4,12 +4,14 @@ mod local;
 mod route;
 
 pub use local::{
-    LocalSolarEclipse, LocalSolarEclipseContacts, LocalSolarEclipseSearchMatch,
-    LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum, VisibleLocalSolarContacts,
+    LocalSolarEclipse, LocalSolarEclipseCircumstances, LocalSolarEclipseContacts,
+    LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum,
+    VisibleLocalSolarContacts,
 };
 pub use route::{
     SolarEclipseHorizonCurves, SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge,
     SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon,
+    SolarEclipseWhere,
 };
 
 use std::collections::VecDeque;

@@ -406,6 +406,18 @@ more densely near the ends and follows the umbra or antumbra as a hybrid
 changes phase. Central horizon caps, half-magnitude lines, lunar limb
 profiles, and filled map polygons are not part of this API.
 
+### Instantaneous shadow and local circumstances
+
+Use `solar_eclipse_where_tt` or `solar_eclipse_where_ut1` to get the shadow axis
+and the penumbral and central limits at the requested instant, without sampling
+a path. An intersection that misses Earth is absent.
+
+Use `local_solar_eclipse_circumstances_tt` or
+`local_solar_eclipse_circumstances_ut1` for magnitude, obscuration, and geometric
+solar altitude and azimuth at a WGS84 site. These calls neither search for
+contacts nor filter below-horizon results. No overlap gives negative magnitude
+and zero obscuration.
+
 ### Closed map polygons
 
 Use `solar_eclipse_map_tt` or `solar_eclipse_map_ut1` for a filled map. The

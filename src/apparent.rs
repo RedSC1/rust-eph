@@ -1,6 +1,8 @@
 use crate::time::{tdb_from_tt, Epoch};
 use crate::{ApparentFrame, Ephemeris, Error, JulianDate, State};
 
+mod eclipse_state;
+
 const SSB: i32 = 0;
 const EARTH: i32 = 399;
 pub(crate) const SUN: i32 = 10;

@@ -40,11 +40,12 @@ pub use rise_set::{
 };
 pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition};
 pub use solar_eclipse::{
-    LocalSolarEclipse, LocalSolarEclipseContacts, LocalSolarEclipseSearchMatch,
-    LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum, SolarEclipse, SolarEclipseContacts,
-    SolarEclipseHorizonCurves, SolarEclipseKind, SolarEclipseMap, SolarEclipseMapBounds,
-    SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint,
-    SolarEclipsePolygon, VisibleLocalSolarContacts,
+    LocalSolarEclipse, LocalSolarEclipseCircumstances, LocalSolarEclipseContacts,
+    LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum,
+    SolarEclipse, SolarEclipseContacts, SolarEclipseHorizonCurves, SolarEclipseKind,
+    SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapVertex,
+    SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseWhere,
+    VisibleLocalSolarContacts,
 };
 pub use time::JulianDate;
 

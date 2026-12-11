@@ -43,6 +43,14 @@ void emit(taiyin::Status status, const Result& out, taiyin::SplitJulianDate seed
 }
 
 template <typename Result>
+void emit_circumstances(const Result& result) {
+    std::cout << ' ' << result.magnitude << ' ' << result.obscuration
+              << ' ' << result.center_separation_deg << ' ' << result.sun_angular_radius_deg
+              << ' ' << result.moon_angular_radius_deg << ' ' << result.sun_altitude_deg
+              << ' ' << result.sun_azimuth_deg;
+}
+
+template <typename Result>
 int emit_search(taiyin::Status status, const Result& out, const taiyin::runtime::NativeCalcContext& context,
                 taiyin::SplitJulianDate origin, taiyin::SplitJulianDate maximum,
                 const taiyin::SplitJulianDate* contacts, int mode,
@@ -122,7 +130,36 @@ int main(int argc, char** argv) {
 
         const SplitJulianDate seed(day, fraction);
         const uint64_t contacts = TAIYIN_ECLIPSE_INCLUDE_CONTACTS;
-        if (mode >= 6 && mode <= 9) {
+        if (mode == 10 || mode == 11) {
+            if (native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB)
+                    != TAIYIN_STATUS_OK) return 14;
+            SolarEclipseWhere out;
+            const auto where = mode == 10 ? compute_solar_eclipse_where_tt : compute_solar_eclipse_where_ut;
+            if (where(&context, seed, 0, &out, nullptr) != TAIYIN_STATUS_OK) return 15;
+            std::cout << (out.jd_tt - seed) * 86400.0 << ' ' << (out.jd_ut - seed) * 86400.0;
+            const SolarEclipsePathPoint points[] = {out.center_line, out.penumbral_north_limit,
+                out.penumbral_south_limit, out.north_limit, out.south_limit};
+            for (const auto& point : points) {
+                std::cout << ' ' << point.longitude_deg << ' ' << point.latitude_deg;
+            }
+            const LocalSolarEclipseCircumstances center = {out.jd_tt, out.magnitude, out.obscuration,
+                out.center_separation_deg, out.sun_angular_radius_deg, out.moon_angular_radius_deg,
+                out.center_line.sun_altitude_deg, out.center_line.sun_azimuth_deg};
+            emit_circumstances(center);
+            if (native_context_set_observer_location(&context, site) != TAIYIN_STATUS_OK) return 14;
+            if (mode == 10) {
+                LocalSolarEclipseCircumstances how;
+                if (compute_local_solar_circumstances_tt(&context, seed, &how, nullptr)
+                        != TAIYIN_STATUS_OK) return 16;
+                emit_circumstances(how);
+            } else {
+                LocalSolarEclipseCircumstancesUt how;
+                if (compute_local_solar_circumstances_ut(&context, seed, &how, nullptr)
+                        != TAIYIN_STATUS_OK) return 17;
+                emit_circumstances(how);
+            }
+            std::cout << '\n';
+        } else if (mode >= 6 && mode <= 9) {
             const auto visibility = mode >= 8 ? LocalEclipseVisibility::IncludeInvisible
                                               : LocalEclipseVisibility::VisibleOnly;
             if (mode & 1) {
