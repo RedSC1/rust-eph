@@ -722,6 +722,30 @@ model with explicit weather to use refracted center altitudes; by default
 brackets crossings on a five-minute grid. A below-horizon maximum does not
 discard visible portions before or after it.
 
+### Occultation ground tracks
+
+Pass a reference UT1 epoch (normally the search result's `maximum_ut1`) to
+`lunar_star_occultation_ground_track_ut1` or `lunar_body_occultation_ground_track_ut1`.
+Use the same target, target radius (for a planet), and `OccultationPlace` as
+the original search. The center-line edges are Earth-limb crossings of the
+Moon–target axis, not contacts as seen from a particular observer.
+
+```rust,ignore
+use luna_ephemeris::OccultationPlace;
+
+if let Some(track) = eph.lunar_body_occultation_ground_track_ut1(
+    1, 2_439.7, event.maximum_ut1, OccultationPlace::default(),
+)? {
+    println!("{} center points, {} outer limit pairs", track.center_line.len(), track.outer_limits.len());
+}
+```
+
+Taiyin's geometry samples up to 16 center points and pairs outer limits on
+opposite sides of the track. `None` means the axis misses Earth at the
+reference epoch; a noncentral occultation may still be seen from some sites.
+These are smooth-limb paths, not a visibility polygon. They do not include
+terrain, horizon clipping, or an ephemeris fallback.
+
 ## Lunar nodes and mean Black Moon
 
 ```rust
@@ -877,6 +901,12 @@ Taiyin's headers and static library only. Set `LUNA_OCCULTATION_VISIBILITY_ORACL
 to that executable and keep `DE441_OPM2_SHARD` and `TAIYIN_LITE_TSC1` set.
 Run `cargo test --release --test occultation_visibility_opm2 -- --ignored --nocapture`
 to compare both engines' horizon and darkness windows at the same contact epochs.
+
+For center and outer tracks, compile `tests/occultation_ground_track_oracle.cpp`
+with Taiyin's headers and static library. Set `LUNA_OCCULTATION_GROUND_TRACK_ORACLE`
+to that executable and use the same `DE441_OPM2_SHARD`, `DE441_OPM2_COB` and
+`TAIYIN_LITE_TSC1` inputs as above. Run
+`cargo test --release --test occultation_ground_track_opm2 -- --ignored --nocapture`.
 
 On the same DE441 BSP, the Rust and C++ public searches matched 85 eclipse
 results, including remote dates and all four eclipse kinds. Their largest

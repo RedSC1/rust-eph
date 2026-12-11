@@ -1,0 +1,98 @@
+// Test-only: emit Taiyin's central ground track, without using its polygon.
+#include "taiyin/body_id.h"
+#include "taiyin/corrections.h"
+#include "taiyin/dispatch.h"
+#include "taiyin/runtime/occultation_search.h"
+#include "taiyin/runtime/runtime.h"
+#include "taiyin/runtime/star_position.h"
+
+#include <iomanip>
+#include <iostream>
+#include <string>
+
+using namespace taiyin;
+using namespace taiyin::runtime;
+
+static void time(SplitJulianDate t, SplitJulianDate start) {
+    if (split_julian_date_is_finite(t)) std::cout << ' ' << (t - start) * 86400.0;
+    else std::cout << " nan";
+}
+
+static void point(const LunarOccultationWherePathPoint& p, SplitJulianDate start) {
+    time(p.jd_ut, start);
+    std::cout << ' ' << p.longitude_deg << ' ' << p.latitude_deg;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 4) return 1;
+    const std::string root(argv[1]), cob(argv[2]);
+    const std::string files[] = {root + "/sun.opm2", root + "/emb.opm2", root + "/moon.opm2",
+        root + "/mercury.opm2", root + "/venus.opm2", root + "/mars.opm2", root + "/jupiter.opm2",
+        root + "/saturn.opm2", cob + "/jupiter_cob.opm2", cob + "/saturn_cob.opm2"};
+    const char* paths[10];
+    for (int i = 0; i != 10; ++i) paths[i] = files[i].c_str();
+    EphemerisRuntimeConfig config;
+    config.source_paths = paths;
+    config.source_path_count = 10;
+    config.load_packaged_data = false;
+    config.load_builtin_eop = false;
+    config.strict_discovery = true;
+    if (!initialize_global_ephemeris_runtime(config)
+        || add_global_tsc1_star_catalog(argv[3]) != TAIYIN_STATUS_OK) return 2;
+    NativeCalcContext ctx;
+    if (native_context_set_geocentric_observer(&ctx, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB) != TAIYIN_STATUS_OK
+        || native_context_set_route_rule(&ctx, TAIYIN_EPHEMERIS_ROUTE_OPM2) != TAIYIN_STATUS_OK
+        || native_context_use_solar_deflector(&ctx) != TAIYIN_STATUS_OK
+        || native_context_set_delta_t_model(&ctx, dispatch::DELTA_T_ESTIMATED_DEFAULT,
+            dispatch::EPHEMERIS_FAMILY_DE441) != TAIYIN_STATUS_OK) return 3;
+    ctx.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
+    ctx.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
+
+    std::cout << std::setprecision(17);
+    std::string key;
+    int id, mode;
+    int64_t day;
+    double frac, radius;
+    while (std::cin >> key >> id >> mode >> day >> frac >> radius) {
+        LunarStarOccultationSearchResult event;
+        event.kind = id == 0 ? TAIYIN_OCCULTATION_KIND_LUNAR_STAR : TAIYIN_OCCULTATION_KIND_LUNAR_BODY;
+        event.jd_ut = SplitJulianDate(day, frac);
+        // Deliberately tight, to verify that a route is not cut to C1/C4.
+        event.first_contact_jd_ut = event.jd_ut - 1e-5;
+        event.fourth_contact_jd_ut = event.jd_ut + 1e-5;
+        uint64_t flags = 0;
+        if (mode == 1) flags = TAIYIN_NATIVE_POSITION_TRUEPOS;
+        if (mode == 2) flags = TAIYIN_NATIVE_POSITION_ASTROMETRIC;
+        if (mode == 3) flags = TAIYIN_NATIVE_POSITION_NO_ABERR;
+        LunarOccultationWhereResult result;
+        EphemerisEvalDiagnostic diagnostic;
+        const auto status = id == 0
+            ? compute_lunar_star_occultation_where_ut(&ctx, key.c_str(), &event, flags, &result, &diagnostic)
+            : compute_lunar_body_occultation_where_ut(&ctx, id, radius, &event, flags, &result, &diagnostic);
+        if (status != TAIYIN_STATUS_OK) {
+            char error[512] = {};
+            format_ephemeris_eval_diagnostic(diagnostic, error, sizeof(error));
+            std::cerr << key << '/' << id << ": " << status << ' ' << error << '\n';
+            return 4;
+        }
+        std::cout << result.center_line_hits_earth;
+        if (!result.center_line_hits_earth) {
+            if (result.center_line_path_count != 0 || result.outer_limit_path_count != 0) return 6;
+            std::cout << '\n';
+            continue;
+        }
+        std::cout << ' ' << result.longitude_deg << ' ' << result.latitude_deg;
+        time(result.center_line_begin_jd_ut, event.jd_ut);
+        time(result.center_line_end_jd_ut, event.jd_ut);
+        std::cout << ' ' << result.center_line_path_distance_km << ' ' << result.outer_limit_mean_width_km
+                  << ' ' << result.outer_limit_max_width_km << ' ' << result.center_line_path_count
+                  << ' ' << result.outer_limit_path_count;
+        for (int i = 0; i < result.center_line_path_count; ++i) point(result.center_line_path[i], event.jd_ut);
+        for (int i = 0; i < result.outer_limit_path_count; ++i) {
+            point(result.outer_north_path[i], event.jd_ut);
+            point(result.outer_south_path[i], event.jd_ut);
+        }
+        std::cout << '\n';
+    }
+    return std::cin.eof() ? 0 : 5;
+}

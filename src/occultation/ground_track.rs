@@ -1,0 +1,362 @@
+//! The center line and outer limits from Taiyin's smooth-limb occultation map.
+
+use std::f64::consts::FRAC_PI_2;
+
+use super::{days_between, shift, sphere, OccultationPlace, Target, DEG, SEED_WINDOW};
+use crate::{ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate, StarAstrometry};
+
+// Taiyin's occultation map uses this historical reference ellipsoid, not the
+// WGS84 observer radius. Keep the two constants separate as in the original.
+const EARTH_RADIUS_KM: f64 = 6_378.1366;
+const AXIS_RATIO: f64 = 0.996_647_19;
+const PATH_POINTS: usize = 16;
+const EDGE_SCAN_STEP_DAYS: f64 = 5.0 / 1440.0;
+const EDGE_TOLERANCE_DAYS: f64 = 1e-12;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LunarOccultationTrackPoint {
+    pub ut1: JulianDate,
+    /// East positive, in [-180, 180]. Points lie on the reference surface.
+    pub longitude_deg: f64,
+    pub latitude_deg: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LunarOccultationLimitPair {
+    /// The positive cross-track normal side, as in Taiyin. The two sides
+    /// are not re-sorted by geographic latitude.
+    pub north: LunarOccultationTrackPoint,
+    pub south: LunarOccultationTrackPoint,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LunarOccultationGroundTrack {
+    /// Intersection at the supplied reference epoch, usually the event maximum.
+    pub reference: LunarOccultationTrackPoint,
+    /// Last valid intersections when searching outward from the reference epoch.
+    pub center_line_begin_ut1: Option<JulianDate>,
+    pub center_line_end_ut1: Option<JulianDate>,
+    /// Up to 16 regularly spaced samples between the center-line edges.
+    pub center_line: Vec<LunarOccultationTrackPoint>,
+    pub center_line_distance_km: Option<f64>,
+    /// Only epochs where the two outer limits were both bracketed.
+    pub outer_limits: Vec<LunarOccultationLimitPair>,
+    pub outer_mean_width_km: Option<f64>,
+    pub outer_max_width_km: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Geo {
+    lon: f64,
+    lat: f64,
+}
+
+impl Geo {
+    fn point(self, ut1: JulianDate) -> LunarOccultationTrackPoint {
+        LunarOccultationTrackPoint {
+            ut1,
+            longitude_deg: self.lon.to_degrees(),
+            latitude_deg: self.lat.to_degrees(),
+        }
+    }
+
+    fn from_point(p: LunarOccultationTrackPoint) -> Self {
+        Self {
+            lon: p.longitude_deg * DEG,
+            lat: p.latitude_deg * DEG,
+        }
+    }
+
+    fn offset(self, east_km: f64, north_km: f64) -> Self {
+        let limit = FRAC_PI_2 - 1e-8;
+        let lat = (self.lat + north_km / EARTH_RADIUS_KM).clamp(-limit, limit);
+        let lon = self.lon + east_km / (EARTH_RADIUS_KM * lat.cos().abs().max(1e-6));
+        Self {
+            lon: normalize_lon(lon),
+            lat,
+        }
+    }
+
+    fn distance(self, other: Self) -> f64 {
+        let (s1, c1) = self.lat.sin_cos();
+        let (s2, c2) = other.lat.sin_cos();
+        let cos_d = s1 * s2 + c1 * c2 * (self.lon - other.lon).cos();
+        EARTH_RADIUS_KM * cos_d.clamp(-1.0, 1.0).acos()
+    }
+}
+
+fn normalize_lon(lon: f64) -> f64 {
+    lon.sin().atan2(lon.cos())
+}
+
+fn intersect_axis(moon: [f64; 3], target: [f64; 3], gast: f64) -> Option<Geo> {
+    let d: [f64; 3] = std::array::from_fn(|i| target[i] - moon[i]);
+    let inv_ratio2 = 1.0 / (AXIS_RATIO * AXIS_RATIO);
+    let a = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] * inv_ratio2;
+    let b = 2.0 * (moon[0] * d[0] + moon[1] * d[1] + moon[2] * d[2] * inv_ratio2);
+    let c = moon[0] * moon[0] + moon[1] * moon[1] + moon[2] * moon[2] * inv_ratio2
+        - EARTH_RADIUS_KM * EARTH_RADIUS_KM;
+    let disc = b * b - 4.0 * a * c;
+    if !a.is_finite() || a <= 0.0 || !disc.is_finite() || disc < 0.0 || !gast.is_finite() {
+        return None;
+    }
+    let root = disc.sqrt();
+    let t0 = (-b - root) / (2.0 * a);
+    let t1 = (-b + root) / (2.0 * a);
+    let t = if t0.abs() <= t1.abs() { t0 } else { t1 };
+    let [x, y, z] = std::array::from_fn(|i| moon[i] + d[i] * t);
+    let (s, c) = gast.sin_cos();
+    let fixed_x = x * c + y * s;
+    let fixed_y = -x * s + y * c;
+    let p = fixed_x.hypot(fixed_y);
+    if !p.is_finite() || p <= 0.0 || !z.is_finite() {
+        return None;
+    }
+    Some(Geo {
+        lon: fixed_y.atan2(fixed_x),
+        lat: (z / (AXIS_RATIO * AXIS_RATIO) / p).atan(),
+    })
+}
+
+fn find_edge(
+    maximum: JulianDate,
+    direction: f64,
+    axis: &mut impl FnMut(JulianDate) -> Result<Option<Geo>, Error>,
+) -> Result<Option<JulianDate>, Error> {
+    let mut inside = maximum;
+    let mut outside = None;
+    let mut offset = EDGE_SCAN_STEP_DAYS;
+    while offset <= SEED_WINDOW + 1e-12 {
+        let candidate = shift(maximum, direction * offset)?;
+        if axis(candidate)?.is_none() {
+            outside = Some(candidate);
+            break;
+        }
+        inside = candidate;
+        offset += EDGE_SCAN_STEP_DAYS;
+    }
+    let Some(mut outside) = outside else {
+        return Ok(None);
+    };
+    for _ in 0..48 {
+        let span = days_between(inside, outside);
+        if span.abs() <= EDGE_TOLERANCE_DAYS {
+            break;
+        }
+        let mid = shift(inside, 0.5 * span)?;
+        if axis(mid)?.is_some() {
+            inside = mid;
+        } else {
+            outside = mid;
+        }
+    }
+    Ok(Some(inside))
+}
+
+fn outer_limit(
+    center: Geo,
+    normal: [f64; 2],
+    side: f64,
+    mut margin: impl FnMut(Geo) -> Result<f64, Error>,
+) -> Result<Option<Geo>, Error> {
+    let offset = |distance| center.offset(normal[0] * side * distance, normal[1] * side * distance);
+    let mut signed_margin = |distance| {
+        let value = margin(offset(distance))?;
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err(Error::UndefinedDirection)
+        }
+    };
+    if signed_margin(0.0)? < 0.0 {
+        return Ok(None);
+    }
+    let mut low = 0.0;
+    let mut high = 250.0;
+    let mut bracketed = false;
+    for _ in 0..6 {
+        if signed_margin(high)? <= 0.0 {
+            bracketed = true;
+            break;
+        }
+        low = high;
+        high *= 2.0;
+    }
+    if !bracketed {
+        return Ok(None);
+    }
+    for _ in 0..16 {
+        let mid = 0.5 * (low + high);
+        if signed_margin(mid)? >= 0.0 {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(Some(offset(high)))
+}
+
+impl Ephemeris {
+    /// Ground track of a fixed-star occultation around `reference_ut1`,
+    /// usually the maximum returned by an occultation search. `None` means
+    /// the center line misses Earth at that epoch, not that the event is
+    /// invisible everywhere. The paths do not use C1/C4 or lunar terrain.
+    pub fn lunar_star_occultation_ground_track_ut1(
+        &mut self,
+        star: StarAstrometry,
+        reference_ut1: JulianDate,
+        place: OccultationPlace,
+    ) -> Result<Option<LunarOccultationGroundTrack>, Error> {
+        self.occultation_ground_track(Target::Star(star), reference_ut1, place)
+    }
+
+    /// Ground track of a planetary occultation. Use the same explicit NAIF
+    /// body ID, radius in kilometres and apparent-place options as the
+    /// search. Missing data are not retried on another ephemeris or body ID.
+    pub fn lunar_body_occultation_ground_track_ut1(
+        &mut self,
+        body_id: i32,
+        target_radius_km: f64,
+        reference_ut1: JulianDate,
+        place: OccultationPlace,
+    ) -> Result<Option<LunarOccultationGroundTrack>, Error> {
+        self.occultation_ground_track(
+            Target::body(body_id, target_radius_km)?,
+            reference_ut1,
+            place,
+        )
+    }
+
+    pub(super) fn occultation_axis_point(
+        &mut self,
+        target: Target,
+        t: JulianDate,
+        place: OccultationPlace,
+    ) -> Result<Option<Geo>, Error> {
+        let [m, s] = self.occultation_places::<false, true>(
+            target,
+            t,
+            None,
+            ApparentFrame::TrueEquatorOfDate,
+            place,
+        )?;
+        let tt = self.ut1_to_tt(t)?;
+        let gast = self.greenwich_apparent_sidereal_time(t, tt);
+        Ok(intersect_axis(
+            sphere(m.lon, m.lat, m.range_km),
+            sphere(s.lon, s.lat, s.range_km),
+            gast,
+        ))
+    }
+
+    fn occultation_ground_track(
+        &mut self,
+        target: Target,
+        reference: JulianDate,
+        place: OccultationPlace,
+    ) -> Result<Option<LunarOccultationGroundTrack>, Error> {
+        let mut axis = |t| self.occultation_axis_point(target, t, place);
+        let Some(point) = axis(reference)? else {
+            return Ok(None);
+        };
+        let begin = find_edge(reference, -1.0, &mut axis)?;
+        let end = find_edge(reference, 1.0, &mut axis)?;
+        let mut result = LunarOccultationGroundTrack {
+            reference: point.point(reference),
+            center_line_begin_ut1: begin,
+            center_line_end_ut1: end,
+            center_line: Vec::new(),
+            center_line_distance_km: None,
+            outer_limits: Vec::new(),
+            outer_mean_width_km: None,
+            outer_max_width_km: None,
+        };
+        if let (Some(begin), Some(end)) = (begin, end) {
+            if begin < end {
+                let span = days_between(begin, end);
+                let mut previous: Option<Geo> = None;
+                let mut distance = 0.0;
+                for i in 0..PATH_POINTS {
+                    let frac = i as f64 / (PATH_POINTS - 1) as f64;
+                    let t = shift(begin, frac * span)?;
+                    if let Some(p) = axis(t)? {
+                        if let Some(prev) = previous {
+                            distance += prev.distance(p);
+                        }
+                        previous = Some(p);
+                        result.center_line.push(p.point(t));
+                    }
+                }
+                if result.center_line.len() > 1 {
+                    result.center_line_distance_km = Some(distance);
+                }
+            }
+        }
+        let points = &result.center_line;
+        if points.len() < 3 {
+            return Ok(Some(result));
+        }
+        let mut width_sum = 0.0_f64;
+        let mut width_max = 0.0_f64;
+        for (i, point) in points.iter().copied().enumerate() {
+            let center = Geo::from_point(point);
+            let prev = Geo::from_point(points[i.saturating_sub(1)]);
+            let next = Geo::from_point(points[(i + 1).min(points.len() - 1)]);
+            let east = normalize_lon(next.lon - prev.lon) * center.lat.cos();
+            let north = next.lat - prev.lat;
+            let speed = east.hypot(north);
+            if !speed.is_finite() || speed <= 0.0 {
+                continue;
+            }
+            let normal = [-north / speed, east / speed];
+            let mut margin = |p: Geo| {
+                let site = GeodeticObserver::wgs84(p.lon, p.lat, 0.0);
+                self.occultation_sample::<true>(target, point.ut1, Some(site), place)
+                    .map(|s| s.margin())
+            };
+            let positive = outer_limit(center, normal, 1.0, &mut margin)?;
+            let negative = outer_limit(center, normal, -1.0, &mut margin)?;
+            if let (Some(n), Some(s)) = (positive, negative) {
+                let pair = LunarOccultationLimitPair {
+                    north: n.point(point.ut1),
+                    south: s.point(point.ut1),
+                };
+                let width = Geo::from_point(pair.north).distance(Geo::from_point(pair.south));
+                width_sum += width;
+                width_max = width_max.max(width);
+                result.outer_limits.push(pair);
+            }
+        }
+        if !result.outer_limits.is_empty() {
+            result.outer_mean_width_km = Some(width_sum / result.outer_limits.len() as f64);
+            result.outer_max_width_km = Some(width_max);
+        }
+        Ok(Some(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earth_intersection_uses_moon_facing_root() {
+        let p = intersect_axis([400_000.0, 0.0, 0.0], [1e8, 0.0, 0.0], 0.3).unwrap();
+        assert!((p.lon + 0.3).abs() < 1e-12);
+        assert_eq!(p.lat, 0.0);
+        assert!(intersect_axis([400_000.0, 7_000.0, 0.0], [1e8, 7_000.0, 0.0], 0.0).is_none());
+    }
+
+    #[test]
+    fn center_line_edges_keep_the_last_valid_sample() {
+        let epoch = JulianDate::from_jd(2_451_545.0).unwrap();
+        let mut axis = |t: JulianDate| {
+            Ok((t.seconds_since(epoch).abs() <= 173.0).then_some(Geo { lon: 0.0, lat: 0.0 }))
+        };
+        for sign in [-1.0, 1.0] {
+            let edge = find_edge(epoch, sign, &mut axis).unwrap().unwrap();
+            assert!(axis(edge).unwrap().is_some());
+            assert!((edge.seconds_since(epoch) - sign * 173.0).abs() < 1e-7);
+        }
+    }
+}

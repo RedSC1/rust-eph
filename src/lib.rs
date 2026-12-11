@@ -37,7 +37,8 @@ pub use lunar_points::{LunarPoint, LunarPointFrame, LunarPointPosition};
 pub use observer::{EarthRotationCorrections, GeodeticObserver, HorizontalPosition};
 pub use occultation::{
     BodyOccultationOptions, BodyOccultationSearch, LunarBodyOccultation,
-    LunarBodyOccultationContacts, LunarBodyOccultationKind, LunarOccultationVisibility,
+    LunarBodyOccultationContacts, LunarBodyOccultationKind, LunarOccultationGroundTrack,
+    LunarOccultationLimitPair, LunarOccultationTrackPoint, LunarOccultationVisibility,
     LunarStarOccultation, OccultationCandidate, OccultationCentrality, OccultationDirection,
     OccultationHorizonDirection, OccultationPlace, OccultationSearch, OccultationSearchResult,
     OccultationVisibilityInterval, OccultationVisibilitySample, StarOccultationOptions,

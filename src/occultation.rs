@@ -1,7 +1,11 @@
 //! Taiyin's next/previous lunar occultation search for stars and bodies.
 //! This is the smooth 1737.4 km limb branch, with no visibility clipping.
 
+mod ground_track;
 mod visibility;
+pub use ground_track::{
+    LunarOccultationGroundTrack, LunarOccultationLimitPair, LunarOccultationTrackPoint,
+};
 pub use visibility::{
     LunarOccultationVisibility, OccultationHorizonDirection, OccultationVisibilityInterval,
     OccultationVisibilitySample,
@@ -459,30 +463,37 @@ fn solve_contact(
     shift(inside.t, 0.5 * days_between(inside.t, outside.t))
 }
 
-// Same axis/ellipsoid intersection used by C++ for its centrality flag.
-fn central(moon: [f64; 3], star: [f64; 3], gast: f64) -> bool {
-    let d: [f64; 3] = std::array::from_fn(|i| star[i] - moon[i]);
-    let inv_ratio2 = 1.0 / (0.996_647_19 * 0.996_647_19);
-    let a = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] * inv_ratio2;
-    let b = 2.0 * (moon[0] * d[0] + moon[1] * d[1] + moon[2] * d[2] * inv_ratio2);
-    let c = moon[0] * moon[0] + moon[1] * moon[1] + moon[2] * moon[2] * inv_ratio2
-        - 6_378.1366 * 6_378.1366;
-    let disc = b * b - 4.0 * a * c;
-    if !a.is_finite() || a <= 0.0 || !disc.is_finite() || disc < 0.0 || !gast.is_finite() {
-        return false;
-    }
-    let root = disc.sqrt();
-    let t0 = (-b - root) / (2.0 * a);
-    let t1 = (-b + root) / (2.0 * a);
-    let t = if t0.abs() <= t1.abs() { t0 } else { t1 };
-    let x = moon[0] + d[0] * t;
-    let y = moon[1] + d[1] * t;
-    let (s, c) = gast.sin_cos();
-    let p = (x * c + y * s).hypot(-x * s + y * c);
-    p.is_finite() && p > 0.0
-}
-
 impl Ephemeris {
+    fn occultation_sample<const EARTH_ORIGIN: bool>(
+        &mut self,
+        target: Target,
+        t: JulianDate,
+        observer: Option<GeodeticObserver>,
+        place: OccultationPlace,
+    ) -> Result<Sample, Error> {
+        let [m, s] = self.occultation_places::<false, EARTH_ORIGIN>(
+            target,
+            t,
+            observer,
+            ApparentFrame::TrueEquatorOfDate,
+            place,
+        )?;
+        let radius_km = target.radius_km();
+        if m.range_km <= MOON_MEAN_RADIUS_KM || s.range_km <= radius_km {
+            return Err(Error::ObserverOnOrInsideDisc);
+        }
+        let separation = dot(sphere(m.lon, m.lat, 1.0), sphere(s.lon, s.lat, 1.0))
+            .clamp(-1.0, 1.0)
+            .acos();
+        Ok(Sample {
+            t,
+            separation,
+            radius: (MOON_MEAN_RADIUS_KM / m.range_km).asin(),
+            target_radius: (radius_km / s.range_km).asin(),
+            separation_acceleration: f64::NAN,
+        })
+    }
+
     /// Next or previous occultation as seen from Earth's center, not the
     /// next event anywhere on Earth's surface. The start is strict at maximum;
     /// contacts can straddle it. Coverage errors are not converted to no-event.
@@ -630,28 +641,9 @@ impl Ephemeris {
             let [m, s] = eval_seed(self, seed)?;
             if (m.lat - s.lat).abs() <= latitude_gate {
                 let mut evaluate = |t| {
-                    let [m, s] = self.occultation_places::<false, false>(
-                        target,
-                        t,
-                        observer,
-                        ApparentFrame::TrueEquatorOfDate,
-                        place,
-                    )?;
-                    let radius_km = target.radius_km();
-                    if m.range_km <= MOON_MEAN_RADIUS_KM || s.range_km <= radius_km {
-                        return Err(Error::ObserverOnOrInsideDisc);
-                    }
-                    let separation = dot(sphere(m.lon, m.lat, 1.0), sphere(s.lon, s.lat, 1.0))
-                        .clamp(-1.0, 1.0)
-                        .acos();
+                    let sample = self.occultation_sample::<false>(target, t, observer, place)?;
                     out.evaluation_count += 1;
-                    Ok(Sample {
-                        t,
-                        separation,
-                        radius: (MOON_MEAN_RADIUS_KM / m.range_km).asin(),
-                        target_radius: (radius_km / s.range_km).asin(),
-                        separation_acceleration: f64::NAN,
-                    })
+                    Ok(sample)
                 };
                 let a = shift(seed, -SEED_WINDOW)?;
                 let b = shift(seed, SEED_WINDOW)?;
@@ -734,27 +726,10 @@ impl Ephemeris {
         t: JulianDate,
         place: OccultationPlace,
     ) -> OccultationCentrality {
-        let Ok([m, s]) = self.occultation_places::<false, true>(
-            target,
-            t,
-            None,
-            ApparentFrame::TrueEquatorOfDate,
-            place,
-        ) else {
-            return OccultationCentrality::Unavailable;
-        };
-        let Ok(tt) = self.ut1_to_tt(t) else {
-            return OccultationCentrality::Unavailable;
-        };
-        let gast = self.greenwich_apparent_sidereal_time(t, tt);
-        if central(
-            sphere(m.lon, m.lat, m.range_km),
-            sphere(s.lon, s.lat, s.range_km),
-            gast,
-        ) {
-            OccultationCentrality::Central
-        } else {
-            OccultationCentrality::Noncentral
+        match self.occultation_axis_point(target, t, place) {
+            Ok(Some(_)) => OccultationCentrality::Central,
+            Ok(None) => OccultationCentrality::Noncentral,
+            Err(_) => OccultationCentrality::Unavailable,
         }
     }
 }

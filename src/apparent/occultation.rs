@@ -186,7 +186,7 @@ impl Ephemeris {
         Ok([moon, star])
     }
 
-    pub(crate) fn occultation_places<const SPEED: bool, const CENTER_LINE: bool>(
+    pub(crate) fn occultation_places<const SPEED: bool, const EARTH_ORIGIN: bool>(
         &mut self,
         target: Target,
         ut1: JulianDate,
@@ -212,7 +212,18 @@ impl Ephemeris {
         } else {
             (self.state_at_epoch(EARTH, SSB, reception)?, [0.0; 3])
         };
+        // Taiyin's ground projection selects Earth as the ephemeris origin.
+        // For its topocentric samples only the site offset remains on that
+        // origin. The stellar adapter still uses the barycentric observer.
+        let moon_origin = if EARTH_ORIGIN { EARTH } else { SSB };
         let mut observers = [earth; 2];
+        if EARTH_ORIGIN {
+            debug_assert!(!SPEED);
+            observers[0] = State::default();
+            if stellar.is_none() {
+                observers[1] = State::default();
+            }
+        }
         if let Some(site) = site {
             debug_assert!(
                 !SPEED,
@@ -227,20 +238,9 @@ impl Ephemeris {
                 observer.accumulate(offset, 1.0);
             }
         }
-        // The optional C++ center-line classification explicitly selects
-        // Earth-relative lunar states. The stellar adapter still recovers
-        // the Earth-to-SSB vector. This never affects contact solving.
-        let moon_origin = if CENTER_LINE { EARTH } else { SSB };
-        if CENTER_LINE {
-            debug_assert!(site.is_none() && !SPEED);
-            observers[0] = State::default();
-            if stellar.is_none() {
-                observers[1] = State::default();
-            }
-        }
         let suns = if aberration || deflection {
             let sun = self.state_at_epoch(SUN, SSB, reception)?;
-            let moon_sun = if CENTER_LINE {
+            let moon_sun = if EARTH_ORIGIN {
                 self.state_at_epoch(SUN, EARTH, reception)?
             } else {
                 sun
