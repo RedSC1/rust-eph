@@ -211,16 +211,26 @@ fixed across the window. No data are read outside the search window for the
 purpose of bracketing (the position calculation still needs emission-time
 SPK coverage).
 
-- The threshold is geometric with `Refraction::None`, apparent with Bennett.
+- The threshold is geometric with `Refraction::None`, apparent when a model is selected.
   No horizon dip is inferred from site height. For civil twilight, use
   `Disc::Center`, no refraction, and a −6° threshold.
 - Upper-limb searches use the caller's spherical radius and the instantaneous
   topocentric range. The Moon's mean radius is also provided; neither radius
   is selected automatically, and no fitted lunar limb profile is implied.
-- Bennett is Taiyin's true-to-apparent formula. Local pressure and temperature
-  are required, with 0 < pressure ≤ 1500 hPa and −100 ≤ temperature ≤ 100 °C.
-  Apparent thresholds below the value mapped from a geometric altitude of −1°
-  return `RefractionOutsideModel`. Use no refraction for deeper thresholds.
+- Choose `Bennett`, `Skyfield`, `Hybrid`, `AuerStandish`, or `Sofa`.
+  All require local pressure (0 < pressure ≤ 1500 hPa) and temperature
+  (−100 ≤ temperature ≤ 100 °C). `Sofa` also takes
+  `relative_humidity_percent` (0–100) and `wavelength_micrometer` (optical
+  through 100 µm; radio above). Luna neither infers the weather nor switches
+  refraction models.
+- The corrections have Taiyin's −1° true-altitude cutoff. Apparent thresholds
+  below the value mapped from −1° return `RefractionOutsideModel`, rather than
+  mistaking the cutoff for a crossing. Use `None` for deeper geometric thresholds.
+  Skyfield also cuts off at 89.9°; the horizon search rejects a requested
+  apparent altitude in the overlap rather than choosing one of two roots.
+  Auer–Standish uses the same 10-iteration cap as Taiyin, with the center
+  tolerance for ordinary center searches and the visibility tolerance for
+  upper-limb searches and solar Fast2.
 - `AboveHorizon` and `BelowHorizon` describe only the searched window, not the
   object's long-term visibility. A tangency is `Grazes`, and a crossing in
   only the opposite direction is `NoRequestedCrossing`. The search refines
@@ -1062,7 +1072,24 @@ The Swiss geometric upper-limb comparison uses its own built-in radii,
 not the caller-supplied Taiyin radii. The refracted comparison keeps each
 library's own atmospheric model. These differences are not accuracy bounds.
 
-The near-equal maxima against Taiyin share a sidereal-time offset: its event
+The model-specific refraction test uses the same DE441 OPM2 shard for both
+libraries, covering center and upper-limb crossings down to a true altitude
+just above −1°. It also tests the fast solar pair and SOFA's radio branch.
+The oracle passes the same physical inputs to both libraries, including
+50% relative humidity for the high-latitude radio moonrise. Use a Taiyin
+build with the SOFA observed-center humidity unit fix.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
+    tests/refraction_rise_set_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" \
+    -pthread -o /tmp/luna-refraction-oracle
+DE441_OPM2_SHARD=/absolute/path/to/de441-opm2 \
+    LUNA_REFRACTION_ORACLE=/tmp/luna-refraction-oracle \
+    cargo test --release --lib four_refraction_models_match_taiyin_on_opm2 -- --ignored --nocapture
+```
+
+In the older BSP comparison, the near-equal maxima against Taiyin share a
+sidereal-time offset: its event
 path uses an equinox-based equation of the equinoxes, while the selected
 Luna IAU 2006/2000A mode uses ERA minus the equation of the origins. In a
 diagnostic run, converting the measured sidereal-angle difference at the

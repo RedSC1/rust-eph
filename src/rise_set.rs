@@ -6,6 +6,10 @@ use crate::event_root::{next_epoch, refine_root, require_interval, sample, Evalu
 use crate::solar_horizon_seed::{solar_horizon_seed, SolarHorizonSeed};
 use crate::{Ephemeris, Error, GeodeticObserver, HorizontalPosition, JulianDate};
 
+mod refraction;
+pub use refraction::Refraction;
+use refraction::{RefractionPath, MIN_TRUE_ALTITUDE_RAD, SKYFIELD_MAX_TRUE_RAD};
+
 pub const SUN_MEAN_RADIUS_KM: f64 = 695_700.0;
 pub const MOON_MEAN_RADIUS_KM: f64 = 1_737.4;
 const MOON: i32 = 301;
@@ -13,7 +17,6 @@ const MOON: i32 = 301;
 const SCAN_STEP_S: f64 = 3600.0;
 const EXTREMUM_TOLERANCE_S: f64 = 0.0005;
 const GRAZE_TOLERANCE_RAD: f64 = 1e-11;
-const BENNETT_MIN_TRUE_RAD: f64 = -std::f64::consts::PI / 180.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RiseSet {
@@ -28,17 +31,6 @@ pub enum Disc {
     /// instantaneous topocentric range. The target's ID does not pick a radius.
     UpperLimb {
         radius_km: f64,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Refraction {
-    None,
-    /// Bennett/Saemundsson true-to-apparent refraction as used by Taiyin.
-    /// Provide local pressure (hPa) and temperature (°C); no meteo is inferred.
-    Bennett {
-        pressure_hpa: f64,
-        temperature_c: f64,
     },
 }
 
@@ -95,36 +87,59 @@ pub struct SolarRiseSet {
 }
 
 impl HorizonOptions {
+    fn refraction_path(self) -> RefractionPath {
+        match self.disc {
+            Disc::Center => RefractionPath::ObservedCenter,
+            Disc::UpperLimb { .. } => RefractionPath::Visibility,
+        }
+    }
+
     pub(crate) fn geometric_threshold(self) -> Result<f64, Error> {
+        self.geometric_threshold_with_path(self.refraction_path())
+    }
+
+    fn geometric_threshold_with_path(self, path: RefractionPath) -> Result<f64, Error> {
         let threshold = self.horizon_altitude_rad;
         if !(-FRAC_PI_2 < threshold && threshold < FRAC_PI_2)
             || matches!(self.disc, Disc::UpperLimb { radius_km } if !radius_km.is_finite() || radius_km <= 0.0)
         {
             return Err(Error::InvalidHorizonOptions);
         }
-        let Refraction::Bennett {
-            pressure_hpa,
-            temperature_c,
-        } = self.refraction
-        else {
+        if self.refraction == Refraction::None {
             return Ok(threshold);
-        };
-        // The terrestrial input domain keeps the altitude mapping monotone.
-        if !(0.0 < pressure_hpa
-            && pressure_hpa <= 1500.0
-            && (-100.0..=100.0).contains(&temperature_c))
-        {
+        }
+        self.refraction.validate()?;
+        let apparent = |altitude| self.refraction.apparent(altitude, path);
+        let min = apparent(MIN_TRUE_ALTITUDE_RAD);
+        if !min.is_finite() {
             return Err(Error::InvalidHorizonOptions);
         }
-        if threshold < self.apparent(BENNETT_MIN_TRUE_RAD) {
+        if threshold < min {
             return Err(Error::RefractionOutsideModel);
         }
+        let hi = if matches!(self.refraction, Refraction::Skyfield { .. }) {
+            if threshold > SKYFIELD_MAX_TRUE_RAD {
+                // Skyfield jumps back to the uncorrected value above 89.9°.
+                // Do not silently choose a root in the overlapping range.
+                if threshold <= apparent(SKYFIELD_MAX_TRUE_RAD) {
+                    return Err(Error::RefractionOutsideModel);
+                }
+                return Ok(threshold);
+            }
+            SKYFIELD_MAX_TRUE_RAD
+        } else {
+            FRAC_PI_2
+        };
         // Invert the requested altitude once. Sampling a piecewise refraction
         // correction would turn its -1° discontinuity into a false crossing.
-        let (mut lo, mut hi) = (BENNETT_MIN_TRUE_RAD, FRAC_PI_2);
+        let (mut lo, mut hi) = (MIN_TRUE_ALTITUDE_RAD, hi);
         for _ in 0..56 {
             let mid = (lo + hi) * 0.5;
-            if self.apparent(mid) < threshold {
+            let value = apparent(mid);
+            if !value.is_finite() {
+                return Err(Error::InvalidHorizonOptions);
+            }
+            if value < threshold {
                 lo = mid;
             } else {
                 hi = mid;
@@ -133,34 +148,9 @@ impl HorizonOptions {
         Ok((lo + hi) * 0.5)
     }
 
-    fn apparent(self, geometric: f64) -> f64 {
-        match self.refraction {
-            Refraction::None => geometric,
-            Refraction::Bennett {
-                pressure_hpa,
-                temperature_c,
-            } => {
-                let deg = geometric.to_degrees();
-                let tan = (deg + 10.3 / (deg + 5.11)).to_radians().tan();
-                if tan <= 0.0 {
-                    geometric
-                } else {
-                    geometric
-                        + (1.02 / tan * (pressure_hpa / 1010.0) * (283.0 / (273.0 + temperature_c))
-                            / 60.0)
-                            .to_radians()
-                }
-            }
-        }
-    }
-
     /// Forward observed altitude, with Taiyin's no-correction region below -1°.
     pub(crate) fn observed_altitude(self, geometric: f64) -> f64 {
-        if geometric < BENNETT_MIN_TRUE_RAD {
-            geometric
-        } else {
-            self.apparent(geometric)
-        }
+        self.refraction.apparent(geometric, self.refraction_path())
     }
 
     fn geometric_limb(self, position: HorizontalPosition) -> Result<f64, Error> {
@@ -191,7 +181,7 @@ impl Ephemeris {
         options: HorizonOptions,
     ) -> Result<SolarRiseSet, Error> {
         const DAY: f64 = 86400.;
-        options.geometric_threshold()?;
+        options.geometric_threshold_with_path(RefractionPath::Visibility)?;
         let start = center_ut1.add_seconds(-DAY * 0.5)?;
         let end = center_ut1.add_seconds(DAY * 0.5)?;
         let mut one = |direction| {
@@ -274,13 +264,7 @@ impl Ephemeris {
                     azimuth_rad: None,
                     light_time_seconds: 0.,
                 })?;
-                let apparent = |a: f64| {
-                    if refract && a >= BENNETT_MIN_TRUE_RAD {
-                        options.apparent(a)
-                    } else {
-                        a
-                    }
-                };
+                let apparent = |a: f64| options.refraction.apparent(a, RefractionPath::Visibility);
                 let derivative = if refract {
                     (apparent(limb + 1e-5) - apparent(limb - 1e-5)) / 2e-5
                 } else {
@@ -414,16 +398,16 @@ impl Ephemeris {
         let event_at = |eph: &mut Self, ut1| -> Result<HorizonEvent, Error> {
             let center = eph.horizontal_ut1(target, ut1, observer)?;
             let geometric = options.geometric_limb(center)?;
-            // Roundoff near the lowest supported Bennett horizon is not a
+            // Roundoff near the lowest supported refracted horizon is not a
             // reason to switch refraction off at the reported result.
             let geometric = match options.refraction {
                 Refraction::None => geometric,
-                _ => geometric.max(BENNETT_MIN_TRUE_RAD),
+                _ => geometric.max(MIN_TRUE_ALTITUDE_RAD),
             };
             Ok(HorizonEvent {
                 ut1,
                 center,
-                event_altitude_rad: options.apparent(geometric),
+                event_altitude_rad: options.observed_altitude(geometric),
             })
         };
         Ok(match result {
@@ -537,6 +521,10 @@ fn daily_moon_bracket(
     let span = end.seconds_since(start) / DAY;
     if target != MOON
         || !(0.95..=1.05).contains(&span)
+        || !matches!(
+            options.refraction,
+            Refraction::None | Refraction::Bennett { .. }
+        )
         || observer.latitude_rad.abs() > 65_f64.to_radians()
         || options.horizon_altitude_rad.abs() > 2_f64.to_radians()
         || matches!(options.disc, Disc::UpperLimb { radius_km } if radius_km > 5000.)
@@ -818,7 +806,7 @@ mod tests {
         };
         let true_threshold = options.geometric_threshold().unwrap();
         assert!((-0.58..-0.57).contains(&true_threshold.to_degrees()));
-        assert!(options.apparent(true_threshold).abs() < 1e-15);
+        assert!(options.observed_altitude(true_threshold).abs() < 1e-15);
         options.horizon_altitude_rad = (-0.5_f64).to_radians();
         assert!(matches!(
             options.geometric_threshold(),

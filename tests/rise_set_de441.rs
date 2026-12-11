@@ -186,6 +186,7 @@ fn horizon_events_on_same_bsp_as_taiyin_and_against_swiss() {
                 pressure_hpa,
                 temperature_c,
             } => (pressure_hpa, temperature_c),
+            _ => unreachable!("this comparison only supplies Bennett or no refraction"),
         };
         writeln!(input, "{} {event} {limb} {day} {frac:.17e} {} {dt:.17e} {lon} {lat} {height} {} {pressure} {temp}",
             q.target, q.window_days, options.horizon_altitude_rad.to_degrees()).unwrap();

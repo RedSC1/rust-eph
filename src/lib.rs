@@ -194,7 +194,7 @@ impl fmt::Display for Error {
                 f.write_str("invalid horizon, refraction inputs or disc radius")
             }
             Self::RefractionOutsideModel => f.write_str(
-                "the chosen apparent horizon is below the Bennett model's altitude range",
+                "the chosen apparent horizon is outside the selected refraction model's supported search range",
             ),
             Self::UndefinedMeridian => {
                 f.write_str("the local meridian or the target's hour angle is undefined")
