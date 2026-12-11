@@ -13,6 +13,7 @@ mod lunar_eclipse;
 mod lunar_events;
 mod lunar_points;
 mod observer;
+mod occultation;
 mod opm2;
 mod phenomena;
 mod rise_set;
@@ -34,6 +35,10 @@ pub use lunar_eclipse::{
 pub use lunar_events::{LunarNode, LunarPhase};
 pub use lunar_points::{LunarPoint, LunarPointFrame, LunarPointPosition};
 pub use observer::{EarthRotationCorrections, GeodeticObserver, HorizontalPosition};
+pub use occultation::{
+    LunarStarOccultation, OccultationCandidate, OccultationCentrality, OccultationDirection,
+    OccultationPlace, OccultationSearch, StarOccultationOptions,
+};
 pub use phenomena::BodyPhenomena;
 pub use rise_set::{
     Disc, HorizonEvent, HorizonOptions, MeridianTransit, Refraction, RiseSet, RiseSetOutcome,
@@ -142,6 +147,7 @@ pub enum Error {
     InvalidSearchInterval,
     InvalidEventLongitude,
     LunarEclipseDidNotConverge,
+    LunarOccultationDidNotConverge,
     SolarEclipseDidNotConverge,
     InvalidSolarRouteSampleCount,
     InvalidHorizonOptions,
@@ -191,6 +197,9 @@ impl fmt::Display for Error {
             Self::InvalidEventLongitude => f.write_str("event longitude must be finite"),
             Self::LunarEclipseDidNotConverge => {
                 f.write_str("could not bracket or evaluate the lunar shadow geometry")
+            }
+            Self::LunarOccultationDidNotConverge => {
+                f.write_str("could not seed or bracket the lunar occultation")
             }
             Self::SolarEclipseDidNotConverge => {
                 f.write_str("could not bracket or evaluate the solar shadow geometry")
@@ -344,21 +353,40 @@ impl Ephemeris {
     }
 
     fn state_at_epoch(&mut self, target: i32, center: i32, et: Epoch) -> Result<State, Error> {
+        self.state_at_epoch_with_derivatives::<false>(target, center, et)
+            .map(|s| s.0)
+    }
+
+    fn state_at_epoch_with_derivatives<const ACCEL: bool>(
+        &mut self,
+        target: i32,
+        center: i32,
+        et: Epoch,
+    ) -> Result<(State, [f64; 3]), Error> {
         if target == center {
-            return Ok(State::default());
+            return Ok((State::default(), [0.0; 3]));
         }
         let kernels = match &mut self.source {
-            Source::Opm2(opm) => return opm.state(target, center, et.split_jd()?),
+            Source::Opm2(opm) => {
+                return opm.state_with_derivatives::<ACCEL>(target, center, et.split_jd()?)
+            }
             Source::Spk(kernels) => kernels,
         };
         let target_chain = Self::chain(kernels, target, et)?;
         let center_chain = Self::chain(kernels, center, et)?;
-        let mut out = State::default();
+        let mut out = (State::default(), [0.0; 3]);
         for (i, (id, _)) in target_chain.iter().enumerate() {
             if let Some(j) = center_chain.iter().position(|(other, _)| id == other) {
                 for (chain, count, sign) in [(&target_chain, i, 1.0), (&center_chain, j, -1.0)] {
                     for leg in chain[..count].iter().filter_map(|(_, leg)| *leg) {
-                        out.accumulate(kernels[leg.kernel].evaluate(leg.segment, et)?, sign);
+                        let (state, acc) =
+                            kernels[leg.kernel].evaluate::<ACCEL>(leg.segment, et)?;
+                        out.0.accumulate(state, sign);
+                        if ACCEL {
+                            for (out, a) in out.1.iter_mut().zip(acc) {
+                                *out += a * sign;
+                            }
+                        }
                     }
                 }
                 return Ok(out);

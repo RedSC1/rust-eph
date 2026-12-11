@@ -640,6 +640,35 @@ the selected ΔT model. Horizontal altitudes are unrefracted. An unknown alias
 or missing Earth/Sun coverage is an error. Barnard's Star is not in the lite
 catalog; pass its astrometry or opt in to a catalog containing HIP 87937.
 
+### Lunar occultations of fixed stars
+
+Pass the same astrometry to `search_geocentric_lunar_star_occultation_ut1`
+or `search_local_lunar_star_occultation_ut1`. The geocentric search tests
+the apparent disks from Earth's center, not from a point anywhere on Earth.
+The local search takes a WGS84 site; it returns the geometric event even if
+part or all of it is below the horizon. It does not use polar motion,
+refraction, terrain, or a lunar limb-topography file.
+
+```rust,ignore
+use luna_ephemeris::{GeodeticObserver, JulianDate, StarOccultationOptions};
+
+let star = stars.find("Spica")?.astrometry;
+let start = JulianDate::from_jd(2_460_310.5)?;
+let site = GeodeticObserver::wgs84(76.0281623659_f64.to_radians(), 61.2488816605_f64.to_radians(), 0.0);
+let search = eph.search_local_lunar_star_occultation_ut1(star, start, site, StarOccultationOptions::default())?;
+if let Some(event) = search.event {
+    println!("{:?} to {:?}", event.ingress_ut1, event.egress_ut1);
+}
+```
+
+The fixed-star search follows Taiyin: geocentric conjunction seeds, a
+latitude gate, golden-section minimum separation, then bracketed outer
+contacts against a smooth **1737.4 km** lunar radius. A star is a point
+source and has no two inner contacts. The start is strict at maximum,
+not at ingress. Set `direction` to `Backward` for the previous event,
+or `one_candidate` to probe just the first conjunction. Missing coverage
+is an error, not a reason to try a different source.
+
 ## Lunar nodes and mean Black Moon
 
 ```rust
@@ -768,6 +797,16 @@ DE441_OPM2_SHARD=/path/to/de441-opm2 \
     LUNA_FIXED_STAR_ORACLE=/tmp/luna-fixed-star-oracle \
     cargo test --release --test fixed_stars_de441 -- --ignored --nocapture
 ```
+
+To verify lunar occultation contacts, substitute
+`tests/star_occultation_oracle.cpp` in that command, linking those same
+Taiyin and Swiss libraries. Set `LUNA_OCCULTATION_ORACLE` to the compiled
+executable and run `cargo test --release --test star_occultation_de441 --
+--ignored --nocapture` with the same catalog and data variables. The test
+checks Taiyin on identical OPM2 and catalogs, and independently solves
+contacts from Swiss 3 positions with a matched lunar radius. For fixed
+sites it also checks the native Swiss local occultation contacts, which
+use a different effective lunar radius.
 
 On the same DE441 BSP, the Rust and C++ public searches matched 85 eclipse
 results, including remote dates and all four eclipse kinds. Their largest

@@ -2,6 +2,7 @@ use crate::time::{tdb_from_tt, Epoch};
 use crate::{ApparentFrame, Ephemeris, Error, JulianDate, State};
 
 mod eclipse_state;
+mod occultation;
 
 const SSB: i32 = 0;
 const EARTH: i32 = 399;
@@ -142,10 +143,21 @@ impl Ephemeris {
         observer: Vector,
         geometric: Vector,
     ) -> Result<(Vector, Vector, f64, f64), Error> {
+        self.astrometric_direction_from_origin(target, SSB, reception, observer, geometric)
+    }
+
+    fn astrometric_direction_from_origin(
+        &mut self,
+        target: i32,
+        origin: i32,
+        reception: Epoch,
+        observer: Vector,
+        geometric: Vector,
+    ) -> Result<(Vector, Vector, f64, f64), Error> {
         let (_, initial_distance) = direction(geometric)?;
         let mut delay = initial_distance * LIGHT_SECONDS_PER_KM;
         for _ in 0..8 {
-            let emitted = self.state_at_epoch(target, SSB, reception.shifted(-delay))?;
+            let emitted = self.state_at_epoch(target, origin, reception.shifted(-delay))?;
             let source = sub(emitted.position_km, observer);
             let (p, distance) = direction(source)?;
             let next_delay = distance * LIGHT_SECONDS_PER_KM;

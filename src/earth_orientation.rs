@@ -58,6 +58,17 @@ fn standard_mean_eo(p: PrecessionModel, t: f64, tt: JulianDate) -> Option<f64> {
     }
 }
 
+pub(crate) fn mean_equation_of_origins(
+    cache: &mut OriginCache,
+    p: PrecessionModel,
+    tt: JulianDate,
+) -> f64 {
+    let days = crate::frames::j2000_days(tt);
+    standard_mean_eo(p, days / CENTURY_DAYS, tt).unwrap_or_else(|| {
+        iers::equation_of_origins(mean_equator(days, p).0, mean_locator(cache, p, days))
+    })
+}
+
 fn anchor(model: PrecessionModel) -> f64 {
     let j2000 = JulianDate::from_parts(2_451_545, 0.0).expect("valid J2000");
     if let Some(eo) = standard_mean_eo(model, 0.0, j2000) {

@@ -3,14 +3,17 @@
 
 use super::*;
 
-fn unit_rate(position: Vector, velocity: Vector) -> Result<(Vector, Vector, f64, f64), Error> {
+pub(super) fn unit_rate(
+    position: Vector,
+    velocity: Vector,
+) -> Result<(Vector, Vector, f64, f64), Error> {
     let (unit, distance) = direction(position)?;
     let radial = dot(unit, velocity);
     let rate = scale(sub(velocity, scale(unit, radial)), distance.recip());
     Ok((unit, rate, distance, radial))
 }
 
-fn deflect(
+pub(super) fn deflect(
     p: Vector,
     dp: Vector,
     source: State,

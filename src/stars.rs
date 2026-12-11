@@ -43,7 +43,7 @@ impl StarAstrometry {
         self.state_at_epoch(Epoch::from_split_jd(tdb))
     }
 
-    fn state_at_epoch(self, tdb: Epoch) -> Result<State, Error> {
+    pub(crate) fn state_at_epoch(self, tdb: Epoch) -> Result<State, Error> {
         let Self {
             right_ascension_rad: ra,
             declination_rad: dec,

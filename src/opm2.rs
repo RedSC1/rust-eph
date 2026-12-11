@@ -415,7 +415,10 @@ impl File {
             ))
     }
 
-    fn state(&self, t: JulianDate) -> Result<State, Error> {
+    fn state_with_derivatives<const ACCEL: bool>(
+        &self,
+        t: JulianDate,
+    ) -> Result<(State, Vec3), Error> {
         let segment = self.select_segment(t)?;
         let tau =
             2.0 * (days_from(t, self.starts[segment]) + self.left_pad) / self.domain_days - 1.0;
@@ -423,19 +426,26 @@ impl File {
         let n = self.terms_per_axis;
         let mut p = [0.0; 3];
         let mut v = [0.0; 3];
+        let mut a = [0.0; 3];
         for axis in 0..3 {
             let start = (3 * segment + axis) * n;
-            let (pos, rate) = cheb(&self.coefficients[start..start + n], tau);
-            (p[axis], v[axis]) = if let Model::Shared { shapes, .. } = &self.model {
+            let (pos, rate, second) =
+                cheb_derivatives::<ACCEL>(&self.coefficients[start..start + n], tau);
+            let (pos, rate, second) = if let Model::Shared { shapes, .. } = &self.model {
                 if axis < 2 {
-                    let (base, base_rate) = cheb(&shapes[axis], tau);
-                    (base + pos, (base_rate + rate) * scale)
+                    let (base, base_rate, base_second) =
+                        cheb_derivatives::<ACCEL>(&shapes[axis], tau);
+                    (base + pos, base_rate + rate, base_second + second)
                 } else {
-                    (pos, rate * scale)
+                    (pos, rate, second)
                 }
             } else {
-                (pos, rate * scale)
+                (pos, rate, second)
             };
+            (p[axis], v[axis]) = (pos, rate * scale);
+            if ACCEL {
+                a[axis] = second * scale * scale;
+            }
         }
 
         let transform = match &self.model {
@@ -480,29 +490,51 @@ impl File {
         };
         let position_km = transform.apply(p);
         let velocity_km_s = transform.apply(v).map(|x| x / DAY);
+        let acceleration = if ACCEL {
+            transform.apply(a).map(|x| x / (DAY * DAY))
+        } else {
+            [0.0; 3]
+        };
         if !position_km
             .iter()
             .chain(&velocity_km_s)
+            .chain(&acceleration)
             .all(|x| x.is_finite())
         {
             return Err(Error::InvalidOpm2("non-finite reconstructed state"));
         }
-        Ok(State {
-            position_km,
-            velocity_km_s,
-        })
+        Ok((
+            State {
+                position_km,
+                velocity_km_s,
+            },
+            acceleration,
+        ))
     }
 }
 
 // Mirrors chebyshev_eval_with_first_derivative in src/chebyshev.cpp.
 fn cheb(c: &[f64], x: f64) -> (f64, f64) {
+    let (v, d, _) = cheb_derivatives::<false>(c, x);
+    (v, d)
+}
+
+fn cheb_derivatives<const ACCEL: bool>(c: &[f64], x: f64) -> (f64, f64, f64) {
     let (mut b1, mut b2, mut d1, mut d2) = (0.0, 0.0, 0.0, 0.0);
+    let (mut a1, mut a2) = (0.0, 0.0);
     for &c in c[1..].iter().rev() {
         let b = (2.0 * x).mul_add(b1, -b2) + c;
         let d = (2.0 * x).mul_add(d1, -d2) + 2.0 * b1;
+        if ACCEL {
+            (a1, a2) = ((2.0 * x).mul_add(a1, -a2) + 4.0 * d1, a1);
+        }
         (b1, b2, d1, d2) = (b, b1, d, d1);
     }
-    (x.mul_add(b1, -b2) + c[0], x.mul_add(d1, -d2) + b1)
+    (
+        x.mul_add(b1, -b2) + c[0],
+        x.mul_add(d1, -d2) + b1,
+        x.mul_add(a1, -a2) + 2.0 * d1,
+    )
 }
 
 fn unit(v: Vec3) -> Result<Vec3, Error> {
@@ -626,22 +658,40 @@ impl Set {
     }
 
     pub(crate) fn state(&self, target: i32, center: i32, t: JulianDate) -> Result<State, Error> {
+        self.state_with_derivatives::<false>(target, center, t)
+            .map(|s| s.0)
+    }
+
+    pub(crate) fn state_with_derivatives<const ACCEL: bool>(
+        &self,
+        target: i32,
+        center: i32,
+        t: JulianDate,
+    ) -> Result<(State, Vec3), Error> {
         if let Some(f) = self.direct(target, center, t) {
-            return f.state(t);
+            return f.state_with_derivatives::<ACCEL>(t);
         }
         if let Some(f) = self.direct(center, target, t) {
+            let (state, acc) = f.state_with_derivatives::<ACCEL>(t)?;
             let mut out = State::default();
-            out.accumulate(f.state(t)?, -1.0);
-            return Ok(out);
+            out.accumulate(state, -1.0);
+            return Ok((out, acc.map(|a| -a)));
         }
         let target_chain = self.chain(target, t)?;
         let center_chain = self.chain(center, t)?;
-        let mut out = State::default();
+        let mut out = (State::default(), [0.0; 3]);
         for (i, (id, _)) in target_chain.iter().enumerate() {
             if let Some(j) = center_chain.iter().position(|(other, _)| id == other) {
                 for (chain, count, sign) in [(&target_chain, i, 1.0), (&center_chain, j, -1.0)] {
                     for Leg(file, factor) in chain[..count].iter().filter_map(|(_, leg)| *leg) {
-                        out.accumulate(file.state(t)?, sign * factor);
+                        let (state, acc) = file.state_with_derivatives::<ACCEL>(t)?;
+                        let scale = sign * factor;
+                        out.0.accumulate(state, scale);
+                        if ACCEL {
+                            for (out, a) in out.1.iter_mut().zip(acc) {
+                                *out += a * scale;
+                            }
+                        }
                     }
                 }
                 return Ok(out);
@@ -667,6 +717,14 @@ impl Set {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn analytic_second_derivative_does_not_change_the_existing_state() {
+        let c = [2.0, 3.0, 5.0];
+        let x = 0.25;
+        assert_eq!(cheb_derivatives::<true>(&c, x), (-1.625, 8.0, 20.0));
+        assert_eq!(cheb(&c, x), (-1.625, 8.0));
+    }
 
     fn raw_file(source: u32, start_index: i64, body_x: [u8; 2]) -> Vec<u8> {
         const T0: f64 = 2_451_545.0;
@@ -726,12 +784,12 @@ mod tests {
             (seam.add_seconds(0.001).unwrap(), 20.0),
             (jd(2_451_547.0).unwrap(), 20.0),
         ] {
-            let state = file.state(time).unwrap();
+            let (state, _) = file.state_with_derivatives::<false>(time).unwrap();
             assert_eq!(state.position_km, [x, 0.0, 0.0]);
             assert_eq!(state.velocity_km_s, [0.0; 3]);
         }
         assert!(matches!(
-            file.state(jd(2_451_547.001).unwrap()),
+            file.state_with_derivatives::<false>(jd(2_451_547.001).unwrap()),
             Err(Error::OutOfCoverage(8))
         ));
     }

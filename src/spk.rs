@@ -239,7 +239,11 @@ impl Kernel {
             .find(|s| et.seconds_from(s.start) >= 0.0 && et.seconds_from(s.end) <= 0.0)
     }
 
-    pub fn evaluate(&mut self, s: Segment, et: Epoch) -> Result<State, Error> {
+    pub fn evaluate<const ACCEL: bool>(
+        &mut self,
+        s: Segment,
+        et: Epoch,
+    ) -> Result<(State, [f64; 3]), Error> {
         let rec = record_index(s.init, s.interval, s.count, et);
         let bytes = (s.words * 8) as usize;
         let record = self
@@ -255,18 +259,22 @@ impl Kernel {
         }
         let n = (s.words as usize - 2) / 3;
         let mut out = State::default();
-        for axis in 0..3 {
+        let mut acceleration = [0.0; 3];
+        for (axis, acc) in acceleration.iter_mut().enumerate() {
             let offset = 16 + axis * n * 8;
             let coeff = |i| self.endian.f64(record, offset + i * 8);
-            let (position, derivative) = chebyshev(n, coeff, x);
+            let (position, derivative, second) = chebyshev_derivatives::<ACCEL>(n, coeff, x);
             let velocity = derivative / radius;
-            if !position.is_finite() || !velocity.is_finite() {
+            if ACCEL {
+                *acc = second / (radius * radius);
+            }
+            if !position.is_finite() || !velocity.is_finite() || !acc.is_finite() {
                 return Err(Error::InvalidSpk("non-finite Chebyshev state"));
             }
             out.position_km[axis] = position;
             out.velocity_km_s[axis] = velocity;
         }
-        Ok(out)
+        Ok((out, acceleration))
     }
 }
 
@@ -283,14 +291,26 @@ fn record_index(init: f64, interval: f64, count: u64, et: Epoch) -> u64 {
     idx
 }
 
-fn chebyshev(n: usize, coeff: impl Fn(usize) -> f64, x: f64) -> (f64, f64) {
+fn chebyshev_derivatives<const ACCEL: bool>(
+    n: usize,
+    coeff: impl Fn(usize) -> f64,
+    x: f64,
+) -> (f64, f64, f64) {
     let (mut b1, mut b2, mut d1, mut d2) = (0.0, 0.0, 0.0, 0.0);
+    let (mut a1, mut a2) = (0.0, 0.0);
     for i in (1..n).rev() {
         let b = coeff(i) + (2.0 * x) * b1 - b2;
         let d = 2.0 * b1 + (2.0 * x) * d1 - d2;
+        if ACCEL {
+            (a1, a2) = (4.0 * d1 + (2.0 * x) * a1 - a2, a1);
+        }
         (b1, b2, d1, d2) = (b, b1, d, d1);
     }
-    (coeff(0) + x * b1 - b2, b1 + x * d1 - d2)
+    (
+        coeff(0) + x * b1 - b2,
+        b1 + x * d1 - d2,
+        2.0 * d1 + x * a1 - a2,
+    )
 }
 
 #[cfg(test)]
@@ -384,8 +404,14 @@ mod tests {
     fn clenshaw_derivative_and_constant() {
         let x = 0.25;
         let c = [2.0, 3.0, 5.0];
-        assert_eq!(chebyshev(c.len(), |i| c[i], x), (-1.625, 8.0));
-        assert_eq!(chebyshev(1, |_| 5.0, x), (5.0, 0.0));
+        assert_eq!(
+            chebyshev_derivatives::<true>(c.len(), |i| c[i], x),
+            (-1.625, 8.0, 20.0)
+        );
+        assert_eq!(
+            chebyshev_derivatives::<true>(1, |_| 5.0, x),
+            (5.0, 0.0, 0.0)
+        );
     }
 
     #[test]
