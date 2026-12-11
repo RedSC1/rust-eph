@@ -5,7 +5,7 @@ use super::{LunarEclipse, Scale, MOON};
 use crate::event_root::require_interval;
 use crate::{
     Disc, Ephemeris, Error, GeodeticObserver, HorizonOptions, JulianDate, LocalEclipseVisibility,
-    Refraction, RiseSet, RiseSetOutcome,
+    LocalEclipseVisibilityOptions, Refraction, RiseSetOutcome, VisibilitySearchMode,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +62,7 @@ impl Ephemeris {
         observer: GeodeticObserver,
         horizon: HorizonOptions,
         scale: Scale,
+        search_mode: VisibilitySearchMode,
     ) -> Result<LocalLunarEclipse, Error> {
         let to_ut1 = |eph: &Self, t| match scale {
             Scale::Tt => eph.tt_to_ut1(t),
@@ -119,9 +120,9 @@ impl Ephemeris {
             p4: at(c.p4)?,
         };
 
-        let mut crossing = |direction| match self
-            .search_rise_set_ut1(MOON, start, end, observer, direction, horizon)?
-        {
+        let [rise, set] =
+            self.search_lunar_eclipse_horizon_ut1(start, end, observer, horizon, search_mode)?;
+        let mut crossing = |event| match event {
             RiseSetOutcome::Found(event) => {
                 above = true;
                 to_output(self, event.ut1).map(Some)
@@ -134,8 +135,8 @@ impl Ephemeris {
             // uses altitude >= 0 at the named contact epochs, as in Taiyin.
             _ => Ok(None),
         };
-        let moonrise = crossing(RiseSet::Rise)?;
-        let moonset = crossing(RiseSet::Set)?;
+        let moonrise = crossing(rise)?;
+        let moonset = crossing(set)?;
         Ok(LocalLunarEclipse {
             eclipse: *eclipse,
             contacts,
@@ -154,7 +155,29 @@ impl Ephemeris {
         observer: GeodeticObserver,
         refraction: Refraction,
     ) -> Result<LocalLunarEclipse, Error> {
-        self.project_lunar_eclipse(eclipse, observer, prepare(observer, refraction)?, Scale::Tt)
+        self.local_lunar_eclipse_visibility_tt_with_mode(
+            eclipse,
+            observer,
+            refraction,
+            VisibilitySearchMode::Fast,
+        )
+    }
+
+    /// Projects an existing TT eclipse with an explicit horizon search mode.
+    pub fn local_lunar_eclipse_visibility_tt_with_mode(
+        &mut self,
+        eclipse: &LunarEclipse,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        mode: VisibilitySearchMode,
+    ) -> Result<LocalLunarEclipse, Error> {
+        self.project_lunar_eclipse(
+            eclipse,
+            observer,
+            prepare(observer, refraction)?,
+            Scale::Tt,
+            mode,
+        )
     }
 
     /// Same projection as [`Self::local_lunar_eclipse_visibility_tt`], with
@@ -165,11 +188,28 @@ impl Ephemeris {
         observer: GeodeticObserver,
         refraction: Refraction,
     ) -> Result<LocalLunarEclipse, Error> {
+        self.local_lunar_eclipse_visibility_ut1_with_mode(
+            eclipse,
+            observer,
+            refraction,
+            VisibilitySearchMode::Fast,
+        )
+    }
+
+    /// Projects an existing UT1 eclipse with an explicit horizon search mode.
+    pub fn local_lunar_eclipse_visibility_ut1_with_mode(
+        &mut self,
+        eclipse: &LunarEclipse,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        mode: VisibilitySearchMode,
+    ) -> Result<LocalLunarEclipse, Error> {
         self.project_lunar_eclipse(
             eclipse,
             observer,
             prepare(observer, refraction)?,
             Scale::Ut1,
+            mode,
         )
     }
 
@@ -180,7 +220,7 @@ impl Ephemeris {
         observer: GeodeticObserver,
         refraction: Refraction,
         scale: Scale,
-        visibility: LocalEclipseVisibility,
+        options: LocalEclipseVisibilityOptions,
     ) -> Result<Option<LocalLunarEclipse>, Error> {
         require_interval(start, end)?;
         let horizon = prepare(observer, refraction)?;
@@ -189,8 +229,14 @@ impl Ephemeris {
             let Some(eclipse) = self.search_global_lunar_eclipse(cursor, end, scale)? else {
                 break;
             };
-            let result = self.project_lunar_eclipse(&eclipse, observer, horizon, scale)?;
-            if result.visible || visibility == LocalEclipseVisibility::IncludeInvisible {
+            let result = self.project_lunar_eclipse(
+                &eclipse,
+                observer,
+                horizon,
+                scale,
+                options.search_mode,
+            )?;
+            if result.visible || options.visibility == LocalEclipseVisibility::IncludeInvisible {
                 return Ok(Some(result));
             }
             cursor = eclipse.maximum;
@@ -245,7 +291,13 @@ impl Ephemeris {
         refraction: Refraction,
         visibility: LocalEclipseVisibility,
     ) -> Result<Option<LocalLunarEclipse>, Error> {
-        self.search_local_lunar_eclipse(start, end, observer, refraction, Scale::Tt, visibility)
+        self.search_next_local_lunar_eclipse_tt_with_options(
+            start,
+            end,
+            observer,
+            refraction,
+            visibility.into(),
+        )
     }
 
     /// Same explicit horizon filter with UT1 input and output times.
@@ -257,6 +309,36 @@ impl Ephemeris {
         refraction: Refraction,
         visibility: LocalEclipseVisibility,
     ) -> Result<Option<LocalLunarEclipse>, Error> {
-        self.search_local_lunar_eclipse(start, end, observer, refraction, Scale::Ut1, visibility)
+        self.search_next_local_lunar_eclipse_ut1_with_options(
+            start,
+            end,
+            observer,
+            refraction,
+            visibility.into(),
+        )
+    }
+
+    /// Searches in TT with explicit visibility filtering and horizon search mode.
+    pub fn search_next_local_lunar_eclipse_tt_with_options(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        options: LocalEclipseVisibilityOptions,
+    ) -> Result<Option<LocalLunarEclipse>, Error> {
+        self.search_local_lunar_eclipse(start, end, observer, refraction, Scale::Tt, options)
+    }
+
+    /// Searches in UT1 with explicit visibility filtering and horizon search mode.
+    pub fn search_next_local_lunar_eclipse_ut1_with_options(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        options: LocalEclipseVisibilityOptions,
+    ) -> Result<Option<LocalLunarEclipse>, Error> {
+        self.search_local_lunar_eclipse(start, end, observer, refraction, Scale::Ut1, options)
     }
 }

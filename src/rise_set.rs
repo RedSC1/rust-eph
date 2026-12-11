@@ -8,6 +8,7 @@ use crate::{Ephemeris, Error, GeodeticObserver, HorizontalPosition, JulianDate};
 
 pub const SUN_MEAN_RADIUS_KM: f64 = 695_700.0;
 pub const MOON_MEAN_RADIUS_KM: f64 = 1_737.4;
+const MOON: i32 = 301;
 
 const SCAN_STEP_S: f64 = 3600.0;
 const EXTREMUM_TOLERANCE_S: f64 = 0.0005;
@@ -334,13 +335,71 @@ impl Ephemeris {
         direction: RiseSet,
         options: HorizonOptions,
     ) -> Result<RiseSetOutcome, Error> {
+        self.search_rise_set_with_samples_ut1(
+            target, start, end, observer, direction, options, true, None,
+        )
+    }
+
+    // A lunar eclipse needs both directions over exactly the same few-hour
+    // interval. Reuse successful exact samples, not brackets or roots.
+    pub(crate) fn search_lunar_eclipse_horizon_ut1(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        options: HorizonOptions,
+        mode: crate::VisibilitySearchMode,
+    ) -> Result<[RiseSetOutcome; 2], Error> {
+        let mut samples = Vec::new();
+        let mut solve = |direction| {
+            self.search_rise_set_with_samples_ut1(
+                MOON,
+                start,
+                end,
+                observer,
+                direction,
+                options,
+                false,
+                (mode == crate::VisibilitySearchMode::Fast).then_some(&mut samples),
+            )
+        };
+        Ok([solve(RiseSet::Rise)?, solve(RiseSet::Set)?])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_rise_set_with_samples_ut1(
+        &mut self,
+        target: i32,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        direction: RiseSet,
+        options: HorizonOptions,
+        allow_daily_prediction: bool,
+        mut samples: Option<&mut Vec<(JulianDate, f64)>>,
+    ) -> Result<RiseSetOutcome, Error> {
         let threshold = options.geometric_threshold()?;
-        let bracket = daily_moon_bracket(
-            self, target, start, end, observer, direction, options, threshold,
-        );
+        let bracket = if allow_daily_prediction {
+            daily_moon_bracket(
+                self, target, start, end, observer, direction, options, threshold,
+            )
+        } else {
+            None
+        };
         let mut altitude = |ut1| {
+            if let Some(cache) = samples.as_deref() {
+                if let Some((_, f)) = cache.iter().find(|(epoch, _)| *epoch == ut1) {
+                    return Ok(*f);
+                }
+            }
             let center = self.horizontal_ut1(target, ut1, observer)?;
-            Ok(options.geometric_limb(center)? - threshold)
+            let f = options.geometric_limb(center)? - threshold;
+            if let Some(cache) = samples.as_deref_mut() {
+                if cache.len() < 128 {
+                    cache.push((ut1, f));
+                }
+            }
+            Ok(f)
         };
         let exact_bracket = bracket.and_then(|(lo, hi)| {
             let a = sample(lo, &mut altitude).ok()?;
@@ -476,7 +535,7 @@ fn daily_moon_bracket(
     const DAY: f64 = 86400.;
     let guard = 0.2_f64.to_radians();
     let span = end.seconds_since(start) / DAY;
-    if target != 301
+    if target != MOON
         || !(0.95..=1.05).contains(&span)
         || observer.latitude_rad.abs() > 65_f64.to_radians()
         || options.horizon_altitude_rad.abs() > 2_f64.to_radians()

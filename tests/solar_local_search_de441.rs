@@ -113,6 +113,49 @@ fn explicit_solar_visibility_matches_cpp() {
 }
 
 #[test]
+#[ignore = "requires the J2000 DE441 OPM2 shard"]
+fn precise_solar_visibility_keeps_geometric_contacts_and_sunrise_event() {
+    use luna_ephemeris::{LocalEclipseVisibilityOptions, VisibilitySearchMode};
+    let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
+    let paths = ["sun", "emb", "moon"].map(|name| root.join(format!("{name}.opm2")));
+    let mut eph = Ephemeris::load_opm2_parts(paths, JplRelease::De441).unwrap();
+    let start = JulianDate::from_jd(2_457_090.0).unwrap();
+    let end = JulianDate::from_jd(2_457_103.0).unwrap();
+    let site = GeodeticObserver::wgs84((-53.67_f64).to_radians(), 66.94_f64.to_radians(), 20.0);
+    let mut visible = |search_mode| match eph
+        .search_next_local_solar_eclipse_ut1_with_options(
+            start,
+            end,
+            site,
+            LocalEclipseVisibilityOptions {
+                visibility: LocalEclipseVisibility::VisibleOnly,
+                search_mode,
+            },
+        )
+        .unwrap()
+        .unwrap()
+    {
+        LocalSolarEclipseSearchMatch::Visible(result) => result,
+        _ => panic!("a phase is visible at sunrise"),
+    };
+    let fast = visible(VisibilitySearchMode::Fast);
+    let precise = visible(VisibilitySearchMode::Precise);
+    assert_eq!(fast.geometric, precise.geometric);
+    for result in [fast, precise] {
+        assert_eq!(
+            result.visible_maximum_kind,
+            LocalSolarVisibleMaximum::AtSunrise
+        );
+        assert!(result.geometric.maximum < result.visible_maximum);
+        assert!(result.visible_contacts.c1.is_none());
+        assert_eq!(
+            result.visible_contacts.c4,
+            Some(result.geometric.contacts.c4)
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires the J2000 DE441 OPM2 shard and the separately built C++ local eclipse oracle"]
 fn next_local_event_and_visibility_match_taiyin_opm2() {
     use LocalSolarVisibleMaximum::*;

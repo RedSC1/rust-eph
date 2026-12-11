@@ -143,6 +143,26 @@ fn local_lunar_visibility_matches_taiyin_on_same_opm2() {
             local.eclipse, global,
             "projection must not move global contacts"
         );
+        let precise = if ut {
+            eph.local_lunar_eclipse_visibility_ut1_with_mode(
+                &global,
+                site,
+                refraction,
+                luna_ephemeris::VisibilitySearchMode::Precise,
+            )
+        } else {
+            eph.local_lunar_eclipse_visibility_tt_with_mode(
+                &global,
+                site,
+                refraction,
+                luna_ephemeris::VisibilitySearchMode::Precise,
+            )
+        };
+        assert_eq!(
+            precise.unwrap(),
+            local,
+            "{name}: sample reuse changes the result"
+        );
         let selected = if ut {
             eph.search_next_local_lunar_eclipse_ut1(start, end, site, refraction)
         } else {
@@ -150,6 +170,20 @@ fn local_lunar_visibility_matches_taiyin_on_same_opm2() {
         }
         .unwrap();
         assert_eq!(selected, local.visible.then_some(local), "{name}");
+        let options = luna_ephemeris::LocalEclipseVisibilityOptions {
+            visibility: LocalEclipseVisibility::IncludeInvisible,
+            search_mode: luna_ephemeris::VisibilitySearchMode::Precise,
+        };
+        let selected_precise = if ut {
+            eph.search_next_local_lunar_eclipse_ut1_with_options(
+                start, end, site, refraction, options,
+            )
+        } else {
+            eph.search_next_local_lunar_eclipse_tt_with_options(
+                start, end, site, refraction, options,
+            )
+        };
+        assert_eq!(selected_precise.unwrap(), Some(local), "{name}");
         if name.starts_with("London") {
             assert!(local.visible && !local.contacts.maximum.visible, "{name}");
             let rise = local.moonrise.unwrap();

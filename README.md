@@ -329,6 +329,15 @@ events with their geometric contacts. For solar searches, match on
 `LocalSolarEclipseSearchMatch::Visible` or `::Invisible`. The shorter search
 methods still return only visible events.
 
+For an explicit horizon search strategy, use the corresponding
+`*_with_options` method with `LocalEclipseVisibilityOptions`. The default
+`VisibilitySearchMode::Fast` uses the existing solar fast path or shares
+exact lunar altitude samples between moonrise and moonset.
+`VisibilitySearchMode::Precise` uses the full horizon search separately for
+each direction. Neither option changes the geometric eclipse contacts,
+refraction settings, or selected ephemeris. Existing lunar results can
+also be projected with `local_lunar_eclipse_visibility_{tt,ut1}_with_mode`.
+
 ## Global solar eclipses
 
 `search_solar_eclipse_tt` and `search_solar_eclipse_ut1` return the first

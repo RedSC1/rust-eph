@@ -7,7 +7,10 @@ use super::{
 use crate::apparent::SUN;
 use crate::solar_eclipse::CorrectionSeries;
 use crate::solar_horizon_seed::{solar_horizon_seed, SolarHorizonSeed};
-use crate::{ApparentFrame, Ephemeris, Error, JulianDate};
+use crate::{
+    ApparentFrame, Disc, Ephemeris, Error, GeodeticObserver, HorizonOptions, JulianDate,
+    Refraction, RiseSet, RiseSetOutcome,
+};
 use std::f64::consts::{PI, TAU};
 
 const RESIDUAL_TOL: f64 = 1e-10;
@@ -475,4 +478,31 @@ pub(super) fn rise_set(
         return Ok(out);
     }
     slow.scan(shallow_rise || shallow_set)
+}
+
+pub(super) fn rise_set_precise(
+    eph: &mut Ephemeris,
+    observer: GeodeticObserver,
+    center_tt: JulianDate,
+) -> Result<Horizon, Error> {
+    let ut1 = eph.tt_to_ut1(center_tt)?;
+    let start = shift_days(ut1, -0.5)?;
+    let end = shift_days(ut1, 0.5)?;
+    let options = HorizonOptions {
+        horizon_altitude_rad: 0.0,
+        disc: Disc::UpperLimb { radius_km: SUN_KM },
+        refraction: Refraction::None,
+    };
+    let rise = eph.search_rise_set_ut1(SUN, start, end, observer, RiseSet::Rise, options)?;
+    let set = eph.search_rise_set_ut1(SUN, start, end, observer, RiseSet::Set, options)?;
+    let tt = |outcome| match outcome {
+        RiseSetOutcome::Found(event) => eph.ut1_to_tt(event.ut1).map(Some),
+        _ => Ok(None),
+    };
+    Ok(Horizon {
+        rise: tt(rise)?,
+        set: tt(set)?,
+        always_above: matches!(rise, RiseSetOutcome::AboveHorizon)
+            && matches!(set, RiseSetOutcome::AboveHorizon),
+    })
 }

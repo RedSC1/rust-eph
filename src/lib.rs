@@ -58,6 +58,33 @@ pub enum LocalEclipseVisibility {
     IncludeInvisible,
 }
 
+/// Selects the horizon search only; geometric contacts are not recomputed
+/// with a different ephemeris or apparent-position model.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VisibilitySearchMode {
+    /// Use the default solar fast path or reuse exact lunar altitude samples.
+    #[default]
+    Fast,
+    /// Search each direction with the unrestricted horizon solver.
+    Precise,
+}
+
+/// Observer visibility controls shared by local solar and lunar searches.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LocalEclipseVisibilityOptions {
+    pub visibility: LocalEclipseVisibility,
+    pub search_mode: VisibilitySearchMode,
+}
+
+impl From<LocalEclipseVisibility> for LocalEclipseVisibilityOptions {
+    fn from(visibility: LocalEclipseVisibility) -> Self {
+        Self {
+            visibility,
+            search_mode: VisibilitySearchMode::Fast,
+        }
+    }
+}
+
 use std::fmt;
 use std::io;
 use std::path::Path;

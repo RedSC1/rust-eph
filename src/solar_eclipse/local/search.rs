@@ -7,7 +7,10 @@ use super::{
 use crate::apparent::ECLIPSE_TARGETS;
 use crate::event_root::require_interval;
 use crate::solar_eclipse::{meeus_filter, meeus_index, meeus_solar_seed};
-use crate::{Ephemeris, Error, GeodeticObserver, JulianDate, LocalEclipseVisibility};
+use crate::{
+    Ephemeris, Error, GeodeticObserver, JulianDate, LocalEclipseVisibility,
+    LocalEclipseVisibilityOptions, VisibilitySearchMode,
+};
 
 /// Which instant supplied the maximum magnitude visible at the site.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,8 +186,15 @@ fn visibility(
     series: &mut CorrectionSeries<'_>,
     site: &Site,
     peak: &LocalPeak,
+    observer: GeodeticObserver,
+    mode: VisibilitySearchMode,
 ) -> Result<Visibility, Error> {
-    let horizon = horizon::rise_set(series.eph, site, peak.maximum)?;
+    let horizon = match mode {
+        VisibilitySearchMode::Fast => horizon::rise_set(series.eph, site, peak.maximum)?,
+        VisibilitySearchMode::Precise => {
+            horizon::rise_set_precise(series.eph, observer, peak.maximum)?
+        }
+    };
     let mut at_horizon = |tt: Option<_>| -> Result<f64, Error> {
         match tt {
             Some(t) => Ok(geometry(series, site, t)?.magnitude().max(0.0)),
@@ -316,7 +326,7 @@ impl Ephemeris {
         end: JulianDate,
         observer: GeodeticObserver,
         ut1: bool,
-        visibility_filter: LocalEclipseVisibility,
+        options: LocalEclipseVisibilityOptions,
         legacy_probe: bool,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
         require_interval(start, end)?;
@@ -357,7 +367,9 @@ impl Ephemeris {
             }
             if legacy_probe
                 && peak.altitude <= 0.0
-                && visibility(&mut series, &site, &peak)?.max.is_none()
+                && visibility(&mut series, &site, &peak, observer, options.search_mode)?
+                    .max
+                    .is_none()
             {
                 continue;
             }
@@ -388,10 +400,10 @@ impl Ephemeris {
                     sunset: 0.0,
                 }
             } else {
-                visibility(&mut series, &site, &peak)?
+                visibility(&mut series, &site, &peak, observer, options.search_mode)?
             };
             let Some((visible_maximum_kind, visible_maximum, visible_magnitude)) = v.max else {
-                if visibility_filter == LocalEclipseVisibility::IncludeInvisible {
+                if options.visibility == LocalEclipseVisibility::IncludeInvisible {
                     let geometric = if ut1 {
                         geometric.into_ut1(self)?
                     } else {
@@ -442,7 +454,7 @@ impl Ephemeris {
             end,
             observer,
             false,
-            LocalEclipseVisibility::VisibleOnly,
+            LocalEclipseVisibilityOptions::default(),
             true,
         )
         .map(|m| m.and_then(LocalSolarEclipseSearchMatch::into_visible))
@@ -461,7 +473,7 @@ impl Ephemeris {
             end,
             observer,
             true,
-            LocalEclipseVisibility::VisibleOnly,
+            LocalEclipseVisibilityOptions::default(),
             true,
         )
         .map(|m| m.and_then(LocalSolarEclipseSearchMatch::into_visible))
@@ -477,7 +489,12 @@ impl Ephemeris {
         observer: GeodeticObserver,
         visibility: LocalEclipseVisibility,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
-        self.search_local_solar_eclipse(start, end, observer, false, visibility, false)
+        self.search_next_local_solar_eclipse_tt_with_options(
+            start,
+            end,
+            observer,
+            visibility.into(),
+        )
     }
 
     /// Same explicit horizon filter with UT1 input and output times.
@@ -488,6 +505,33 @@ impl Ephemeris {
         observer: GeodeticObserver,
         visibility: LocalEclipseVisibility,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
-        self.search_local_solar_eclipse(start, end, observer, true, visibility, false)
+        self.search_next_local_solar_eclipse_ut1_with_options(
+            start,
+            end,
+            observer,
+            visibility.into(),
+        )
+    }
+
+    /// Searches in TT with explicit visibility filtering and horizon search mode.
+    pub fn search_next_local_solar_eclipse_tt_with_options(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        options: LocalEclipseVisibilityOptions,
+    ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
+        self.search_local_solar_eclipse(start, end, observer, false, options, false)
+    }
+
+    /// Searches in UT1 with explicit visibility filtering and horizon search mode.
+    pub fn search_next_local_solar_eclipse_ut1_with_options(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        options: LocalEclipseVisibilityOptions,
+    ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
+        self.search_local_solar_eclipse(start, end, observer, true, options, false)
     }
 }
