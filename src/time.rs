@@ -1,6 +1,12 @@
 use crate::delta_t_data::{ANNUAL, ANNUAL_START, HISTORICAL};
 use crate::{Ephemeris, Error, JplRelease};
 
+mod eop;
+mod utc;
+
+pub use eop::{Dut1Sample, EopTable};
+pub use utc::{tai_to_tt, tt_to_tai, LeapSeconds, UtcDateTime};
+
 const J2000: i64 = 2_451_545;
 const DAY: f64 = 86_400.0;
 const MIN_JD_DAY: i64 = -10_000_000;

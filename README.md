@@ -115,6 +115,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   in the rounded historical spline. No alternate model is selected if a
   conversion fails, or if the reception or emission epoch is outside the BSP.
 
+### UTC, TAI, TT and UT1 from Earth orientation data
+
+UTC is a civil label with nanosecond resolution, not an ordinary Julian
+date. For example, `23:59:60.25` on 2016-12-31 is distinct from
+`00:00:00.25` on 2017-01-01.
+
+```rust,no_run
+use rust_eph::{EopTable, LeapSeconds, UtcDateTime};
+
+fn main() -> Result<(), rust_eph::Error> {
+    let leaps = LeapSeconds::load("leap-seconds.list")?;
+    let eop = EopTable::load_finals2000a("finals2000A.all")?;
+    let utc = UtcDateTime::new(2016, 12, 31, 23, 59, 60.25)?;
+    let tt = leaps.utc_to_tt(utc)?;
+    let ut1 = eop.utc_to_ut1(utc, &leaps)?;
+    let (year, month, day, hour, minute, second) = eop.ut1_to_utc(ut1, &leaps)?.calendar_parts();
+    println!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:06.3} UTC; TT {tt:?}");
+    Ok(())
+}
+```
+
+- Supply an [IERS/NTP leap-second list](https://data.iana.org/time-zones/tzdb/leap-seconds.list)
+  and [IERS finals2000A data](https://datacenter.iers.org/versionMetadata.php?filename=latestVersionMeta%2F9_FINALS.ALL_IAU2000_V2013_019.txt)
+  yourself. UTC ↔ TAI/TT needs only the leap-second list. TAI ↔ TT needs no
+  file (`tai_to_tt`, `tt_to_tai`). UTC dates before 1972 or at or beyond the
+  list's `#@` expiration are unsupported. No files are downloaded or bundled.
+- UT1 conversions use Bulletin A DUT1 only. `eop.dut1(utc, &leaps)` reports
+  whether any contributing row is predicted. Interpolation uses continuous
+  UT1−TAI between adjacent daily records, including on leap-second days.
+  Missing days, uncovered dates and expired leap data are errors. Polar
+  motion, LOD and celestial pole offsets are not applied by this table.
+- The existing `Ephemeris::*_ut1` calls still use their historical ΔT model
+  when they need TT. To use your loaded data, pass `tt` to a `_tt` method or
+  both `ut1` and `tt` to an explicit-pair call such as `horizontal_at`.
+
+To compare the two libraries on the same tables (no BSP needed):
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/time_scales_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rust-eph-time-oracle
+IERS_LEAP_SECONDS=/path/to/leap-seconds.list IERS_FINALS2000A=/path/to/finals2000A.all \
+    RUST_EPH_TIME_SCALES_ORACLE=/tmp/rust-eph-time-oracle \
+    cargo test --release --locked --test time_scales -- --include-ignored --nocapture
+```
+
+Use the `all` series for this test: it covers dates from 1973. On a leap day,
+the test deliberately checks the difference caused by Taiyin's raw DUT1
+interpolation instead of treating it as the reference.
+
 ### Geocentric apparent longitude rate
 
 ```rust

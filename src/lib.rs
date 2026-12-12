@@ -84,7 +84,7 @@ pub use solar_transit::{
     SolarTransitRadiusTarget,
 };
 pub use stars::{CatalogStar, StarAstrometry, StarCatalog};
-pub use time::JulianDate;
+pub use time::{tai_to_tt, tt_to_tai, Dut1Sample, EopTable, JulianDate, LeapSeconds, UtcDateTime};
 
 /// Horizon filter shared by the explicit local solar and lunar searches.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -167,6 +167,11 @@ pub enum Error {
     UnsupportedOpm2(&'static str, u32),
     UnsupportedSegment { target: i32, kind: i32, frame: i32 },
     InvalidEpoch,
+    InvalidUtcDateTime,
+    InvalidLeapSecondTable(&'static str),
+    LeapSecondsOutOfCoverage,
+    InvalidEopFile { line: usize, reason: &'static str },
+    EopOutOfCoverage,
     TimeConversionDidNotConverge,
     InvalidSolarTimeLongitude,
     SolarTimeDidNotConverge,
@@ -227,6 +232,11 @@ impl fmt::Display for Error {
                 )
             }
             Self::InvalidEpoch => f.write_str("invalid or out-of-range epoch"),
+            Self::InvalidUtcDateTime => f.write_str("invalid UTC date or clock label"),
+            Self::InvalidLeapSecondTable(reason) => write!(f, "invalid leap-seconds.list: {reason}"),
+            Self::LeapSecondsOutOfCoverage => f.write_str("epoch is outside the loaded leap-second table's coverage"),
+            Self::InvalidEopFile { line, reason } => write!(f, "invalid finals2000A data at line {line}: {reason}"),
+            Self::EopOutOfCoverage => f.write_str("epoch is outside the loaded DUT1 coverage or falls in a data gap"),
             Self::TimeConversionDidNotConverge => f.write_str("TT to UT1 did not converge"),
             Self::InvalidSolarTimeLongitude => f.write_str("solar-time longitude must be finite and in [-π, π] radians"),
             Self::SolarTimeDidNotConverge => f.write_str("apparent to mean solar time did not converge"),
