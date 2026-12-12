@@ -1,0 +1,334 @@
+//! Position, velocity and acceleration for the geocentric apparent pipeline.
+//! Acceleration follows the light-time and local correction derivatives in
+//! Taiyin's corrections.cpp. The propagation uses km and seconds.
+
+use super::eclipse_state::{deflect, unit_rate};
+use super::longitude_rate::aberrate_state;
+use super::*;
+use crate::frames::Matrix;
+use crate::StarAstrometry;
+
+const DAY_SECONDS: f64 = 86_400.0;
+const CORRECTION_STEP_SECONDS: f64 = 1e-4 * DAY_SECONDS;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Motion {
+    pub(crate) position: Vector,
+    pub(crate) velocity: Vector,
+    pub(crate) acceleration: Vector,
+}
+
+impl Motion {
+    fn from_state(s: State, acceleration: Vector) -> Self {
+        Self {
+            position: s.position_km,
+            velocity: s.velocity_km_s,
+            acceleration,
+        }
+    }
+
+    fn as_state(self) -> State {
+        State {
+            position_km: self.position,
+            velocity_km_s: self.velocity,
+        }
+    }
+
+    fn difference(self, other: Self) -> Self {
+        Self {
+            position: sub(self.position, other.position),
+            velocity: sub(self.velocity, other.velocity),
+            acceleration: sub(self.acceleration, other.acceleration),
+        }
+    }
+
+    fn shifted(self, h: f64) -> Self {
+        Self {
+            position: add(
+                add(self.position, scale(self.velocity, h)),
+                scale(self.acceleration, 0.5 * h * h),
+            ),
+            velocity: add(self.velocity, scale(self.acceleration, h)),
+            acceleration: self.acceleration,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ApparentObserver {
+    reception: Epoch,
+    earth: Motion,
+    sun: Motion,
+}
+
+pub(super) struct ApparentMotion {
+    pub(super) unit: Vector,
+    pub(super) unit_rate: Vector,
+    pub(super) distance: f64,
+    pub(super) delay: f64,
+    state: Motion,
+}
+
+fn velocity_at_range(unit: Vector, rate: Vector, distance: f64, radial: f64) -> Vector {
+    add(scale(unit, radial), scale(rate, distance))
+}
+
+// Centered difference of the local correction's velocity on the quadratic
+// input state, as in C++. It never samples an off-epoch ephemeris.
+fn correction_acceleration(
+    mut eval: impl FnMut(f64) -> Result<Vector, Error>,
+) -> Result<Vector, Error> {
+    let h = CORRECTION_STEP_SECONDS;
+    Ok(scale(sub(eval(h)?, eval(-h)?), (2.0 * h).recip()))
+}
+
+fn deflected_velocity(source: Motion, from_sun: Motion) -> Result<Vector, Error> {
+    let (p, dp, distance, radial) = unit_rate(source.position, source.velocity)?;
+    let (u, du) = deflect(p, dp, source.as_state(), from_sun.as_state())?;
+    Ok(velocity_at_range(u, du, distance, radial))
+}
+
+fn aberrated_velocity(source: Motion, observer: Motion, from_sun: Motion) -> Result<Vector, Error> {
+    let (p, dp, distance, radial) = unit_rate(source.position, source.velocity)?;
+    let (_, _, sun_distance, sun_rate) = unit_rate(from_sun.position, from_sun.velocity)?;
+    let (u, du) = aberrate_state(
+        p,
+        dp,
+        observer.velocity,
+        observer.acceleration,
+        sun_distance,
+        sun_rate,
+    )?;
+    Ok(velocity_at_range(u, du, distance, radial))
+}
+
+fn rotate_ecliptic_motion<const ACCEL: bool>(
+    state: Motion,
+    (r, dr, ddr): (Matrix, Matrix, Matrix),
+) -> Motion {
+    let apply = |m: Matrix, v| m.map(|row| dot(row, v));
+    let v = scale(state.velocity, DAY_SECONDS);
+    let acceleration = if ACCEL {
+        let a = scale(state.acceleration, DAY_SECONDS * DAY_SECONDS);
+        add(
+            add(apply(r, a), scale(apply(dr, v), 2.0)),
+            apply(ddr, state.position),
+        )
+    } else {
+        [0.0; 3]
+    };
+    Motion {
+        position: apply(r, state.position),
+        velocity: add(apply(r, v), apply(dr, state.position)),
+        acceleration,
+    }
+}
+
+fn apparent_star_motion(star: StarAstrometry, obs: ApparentObserver) -> Result<Motion, Error> {
+    let barycentric = Motion::from_state(star.state_at_epoch(obs.reception)?, [0.0; 3]);
+    let source = barycentric.difference(obs.earth);
+    let from_sun = obs.earth.difference(obs.sun);
+    let (p, dp, distance, radial) = unit_rate(source.position, source.velocity)?;
+    let (p, dp) = deflect(p, dp, source.as_state(), from_sun.as_state())?;
+    let (p, dp, distance, radial) = unit_rate(
+        scale(p, distance),
+        velocity_at_range(p, dp, distance, radial),
+    )?;
+    let (_, _, sun_distance, sun_rate) = unit_rate(from_sun.position, from_sun.velocity)?;
+    let (u, du) = aberrate_state(
+        p,
+        dp,
+        obs.earth.velocity,
+        obs.earth.acceleration,
+        sun_distance,
+        sun_rate,
+    )?;
+    Ok(Motion {
+        position: scale(u, distance),
+        velocity: velocity_at_range(u, du, distance, radial),
+        acceleration: [0.0; 3],
+    })
+}
+
+impl Ephemeris {
+    fn apparent_motion_observer<const ACCEL: bool>(
+        &mut self,
+        reception: Epoch,
+    ) -> Result<ApparentObserver, Error> {
+        let (earth, earth_acc) =
+            self.state_at_epoch_with_derivatives::<true>(EARTH, SSB, reception)?;
+        let (sun, sun_acc) = self.state_at_epoch_with_derivatives::<ACCEL>(SUN, SSB, reception)?;
+        Ok(ApparentObserver {
+            reception,
+            earth: Motion::from_state(earth, earth_acc),
+            sun: Motion::from_state(sun, sun_acc),
+        })
+    }
+
+    fn apparent_motion_from_observer<const ACCEL: bool>(
+        &mut self,
+        target: i32,
+        obs: ApparentObserver,
+    ) -> Result<ApparentMotion, Error> {
+        if target == EARTH {
+            return Err(Error::UndefinedDirection);
+        }
+        let target_now = if target == SUN {
+            obs.sun.position
+        } else {
+            self.state_at_epoch(target, SSB, obs.reception)?.position_km
+        };
+        let from_sun = obs.earth.difference(obs.sun);
+        let (position, p, distance, delay) = self.astrometric_direction(
+            target,
+            obs.reception,
+            obs.earth.position,
+            sub(target_now, obs.earth.position),
+        )?;
+        let (emitted, emitted_acc) = self.state_at_epoch_with_derivatives::<ACCEL>(
+            target,
+            SSB,
+            obs.reception.shifted(-delay),
+        )?;
+        let v = emitted.velocity_km_s;
+        let target_radial = dot(p, v);
+        let observer_radial = dot(p, obs.earth.velocity);
+        let denom = 1.0 + LIGHT_SECONDS_PER_KM * target_radial;
+        if !denom.is_finite() || denom.abs() <= 1e-15 {
+            return Err(Error::UndefinedDirection);
+        }
+        let delay_rate = LIGHT_SECONDS_PER_KM * (target_radial - observer_radial) / denom;
+        let alpha = 1.0 - delay_rate;
+        let velocity = sub(scale(v, alpha), obs.earth.velocity);
+        let radial = dot(p, velocity);
+        let dp = scale(sub(velocity, scale(p, radial)), distance.recip());
+        let acceleration = if ACCEL {
+            let transverse = (dot(velocity, velocity) - radial * radial) / distance;
+            let scaled = scale(emitted_acc, alpha * alpha);
+            let delay_acceleration = LIGHT_SECONDS_PER_KM
+                * (dot(p, sub(scaled, obs.earth.acceleration)) + transverse)
+                / denom;
+            sub(
+                sub(scaled, scale(v, delay_acceleration)),
+                obs.earth.acceleration,
+            )
+        } else {
+            [0.0; 3]
+        };
+        let (p, dp) = if target == SUN {
+            (p, dp)
+        } else {
+            deflect(
+                p,
+                dp,
+                State {
+                    position_km: position,
+                    velocity_km_s: velocity,
+                },
+                from_sun.as_state(),
+            )?
+        };
+        let deflected = if ACCEL && target != SUN {
+            let source = Motion {
+                position,
+                velocity,
+                acceleration,
+            };
+            Motion {
+                position: scale(p, distance),
+                velocity: velocity_at_range(p, dp, distance, radial),
+                acceleration: correction_acceleration(|h| {
+                    deflected_velocity(source.shifted(h), from_sun.shifted(h))
+                })?,
+            }
+        } else {
+            Motion {
+                position,
+                velocity,
+                acceleration,
+            }
+        };
+        let (_, _, sun_distance, sun_rate) = unit_rate(from_sun.position, from_sun.velocity)?;
+        let (u, du) = aberrate_state(
+            p,
+            dp,
+            obs.earth.velocity,
+            obs.earth.acceleration,
+            sun_distance,
+            sun_rate,
+        )?;
+        let state = if ACCEL {
+            Motion {
+                position: scale(u, distance),
+                velocity: velocity_at_range(u, du, distance, radial),
+                acceleration: correction_acceleration(|h| {
+                    aberrated_velocity(
+                        deflected.shifted(h),
+                        obs.earth.shifted(h),
+                        from_sun.shifted(h),
+                    )
+                })?,
+            }
+        } else {
+            Motion::default()
+        };
+        Ok(ApparentMotion {
+            unit: u,
+            unit_rate: du,
+            distance,
+            delay,
+            state,
+        })
+    }
+
+    pub(super) fn apparent_first_derivative(
+        &mut self,
+        target: i32,
+        tt: JulianDate,
+    ) -> Result<ApparentMotion, Error> {
+        if target == EARTH {
+            return Err(Error::UndefinedDirection);
+        }
+        let observer = self.apparent_motion_observer::<false>(tdb_from_tt(tt))?;
+        self.apparent_motion_from_observer::<false>(target, observer)
+    }
+
+    /// True ecliptic of date: km, km/day, km/day².
+    pub(crate) fn apparent_ecliptic_pair_with_acceleration(
+        &mut self,
+        a: i32,
+        b: i32,
+        tt: JulianDate,
+    ) -> Result<[Motion; 2], Error> {
+        let observer = self.apparent_motion_observer::<true>(tdb_from_tt(tt))?;
+        let a = self
+            .apparent_motion_from_observer::<true>(a, observer)?
+            .state;
+        let b = self
+            .apparent_motion_from_observer::<true>(b, observer)?
+            .state;
+        let rotation = self.true_ecliptic_rotation_with_derivatives(tt)?;
+        // The caller and Taiyin's geometry work in per-day derivatives.
+        Ok([a, b].map(|s| rotate_ecliptic_motion::<true>(s, rotation)))
+    }
+
+    pub(crate) fn apparent_body_star_ecliptic_pair(
+        &mut self,
+        body: i32,
+        star: StarAstrometry,
+        tt: JulianDate,
+    ) -> Result<[Motion; 2], Error> {
+        let observer = self.apparent_motion_observer::<true>(tdb_from_tt(tt))?;
+        let body = self
+            .apparent_motion_from_observer::<true>(body, observer)?
+            .state;
+        let star = apparent_star_motion(star, observer)?;
+        let rotation = self.true_ecliptic_rotation_with_derivatives(tt)?;
+        // C++ uses apparent stellar speed, including the moving axes, and
+        // zero Cartesian acceleration for the guarded curvature estimate.
+        Ok([
+            rotate_ecliptic_motion::<true>(body, rotation),
+            rotate_ecliptic_motion::<false>(star, rotation),
+        ])
+    }
+}

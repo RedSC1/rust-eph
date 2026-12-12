@@ -1,0 +1,95 @@
+//! Geocentric apparent position and first derivative, following Taiyin's
+//! apparent_position.cpp, corrections.cpp and output-matrix derivative.
+
+use super::eclipse_state::unit_rate;
+use super::kinematics::ApparentMotion;
+use super::*;
+
+// Also used by the occultation longitude seed.
+pub(super) fn aberrate_state(
+    p: Vector,
+    p_rate: Vector,
+    observer_velocity: Vector,
+    observer_acceleration: Vector,
+    sun_distance: f64,
+    sun_rate: f64,
+) -> Result<(Vector, Vector), Error> {
+    let beta = scale(observer_velocity, LIGHT_SECONDS_PER_KM);
+    let beta_rate = scale(observer_acceleration, LIGHT_SECONDS_PER_KM);
+    let g = (1.0 - dot(beta, beta)).sqrt();
+    let g_rate = -dot(beta, beta_rate) / g;
+    let ub = dot(p, beta);
+    let ub_rate = dot(p_rate, beta) + dot(p, beta_rate);
+    let q = 1.0 + g;
+    let w1 = 1.0 + ub / q;
+    let w1_rate = (ub_rate * q - ub * g_rate) / (q * q);
+    let w2 = SOLAR_SCHWARZSCHILD_KM / sun_distance;
+    let w2_rate = -w2 * sun_rate / sun_distance;
+    let potential = sub(beta, scale(p, ub));
+    let potential_rate = sub(beta_rate, add(scale(p_rate, ub), scale(p, ub_rate)));
+    let raw = add(add(scale(p, g), scale(beta, w1)), scale(potential, w2));
+    let raw_rate = add(
+        add(
+            add(scale(p_rate, g), scale(p, g_rate)),
+            add(scale(beta_rate, w1), scale(beta, w1_rate)),
+        ),
+        add(scale(potential_rate, w2), scale(potential, w2_rate)),
+    );
+    let (p, p_rate, _, _) = unit_rate(raw, raw_rate)?;
+    Ok((p, p_rate))
+}
+
+impl Ephemeris {
+    /// Apparent geocentric place in the true ecliptic of date and its native
+    /// longitude rate (radians per day), in one calculation at reception TT.
+    ///
+    /// The velocity propagates through light time, solar deflection and
+    /// annual aberration. As in Taiyin, only the frame matrix derivative
+    /// uses a centered difference (TT ±0.001 day). The rate never falls back
+    /// to finite differences of apparent positions.
+    pub fn apparent_ecliptic_tt_with_longitude_rate(
+        &mut self,
+        target: i32,
+        tt: JulianDate,
+    ) -> Result<(FramedApparentPosition, f64), Error> {
+        let ApparentMotion {
+            unit: u,
+            unit_rate: du,
+            distance,
+            delay,
+            ..
+        } = self.apparent_first_derivative(target, tt)?;
+        let (rotation, rotation_rate, _) = self.true_ecliptic_rotation_with_derivatives(tt)?;
+        let direction = rotation.map(|row| dot(row, u));
+        // du is per second, while the frame rate is per day. The radial
+        // part of velocity cancels from the longitude derivative.
+        let du_per_day = scale(du, 86_400.0);
+        let rate_per_day = add(
+            rotation.map(|row| dot(row, du_per_day)),
+            rotation_rate.map(|row| dot(row, u)),
+        );
+        let [x, y, _] = direction;
+        let [dx, dy, _] = rate_per_day;
+        let rate = (x * dy - y * dx) / (x * x + y * y);
+        if !rate.is_finite() {
+            return Err(Error::UndefinedDirection);
+        }
+        let place = ApparentCartesian {
+            direction,
+            distance_km: distance,
+            light_time_seconds: delay,
+        };
+        Ok((place.framed(ApparentFrame::TrueEclipticOfDate), rate))
+    }
+
+    /// Native geocentric apparent longitude rate in the true ecliptic of
+    /// date at TT, in radians per day. Negative means retrograde.
+    pub fn apparent_longitude_rate_tt(
+        &mut self,
+        target: i32,
+        tt: JulianDate,
+    ) -> Result<f64, Error> {
+        self.apparent_ecliptic_tt_with_longitude_rate(target, tt)
+            .map(|(_, rate)| rate)
+    }
+}

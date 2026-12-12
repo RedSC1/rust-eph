@@ -5,6 +5,49 @@ use crate::{Error, JulianDate};
 pub(crate) const ROOT_TOLERANCE_S: f64 = 0.00005;
 
 #[derive(Clone, Copy)]
+pub(crate) struct BoundedGrid {
+    pub(crate) start: JulianDate,
+    pub(crate) end: JulianDate,
+    pub(crate) span: f64,
+    pub(crate) step: f64,
+    pub(crate) count: usize,
+}
+
+impl BoundedGrid {
+    pub(crate) fn new(start: JulianDate, end: JulianDate, max_step: f64) -> Result<Self, Error> {
+        require_interval(start, end)?;
+        let span = end.seconds_since(start) / 86_400.0;
+        let count = (span / max_step).ceil();
+        if !max_step.is_finite() || max_step <= 0.0 || !(1.0..=100_000.0).contains(&count) {
+            return Err(Error::InvalidEventSearchStep);
+        }
+        Ok(Self {
+            start,
+            end,
+            span,
+            step: span / count,
+            count: count as usize,
+        })
+    }
+
+    pub(crate) fn offset(self, i: usize) -> f64 {
+        if i == self.count {
+            self.span
+        } else {
+            self.step * i as f64
+        }
+    }
+
+    pub(crate) fn time(self, offset: f64) -> Result<JulianDate, Error> {
+        if offset == self.span {
+            Ok(self.end)
+        } else {
+            self.start.add_seconds(offset * 86_400.0)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Sample {
     pub(crate) t: JulianDate,
     pub(crate) f: f64,

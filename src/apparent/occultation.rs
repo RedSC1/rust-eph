@@ -4,6 +4,7 @@
 //! only the output rotation derivative uses a centered 0.001-day step.
 
 use super::eclipse_state::{deflect, unit_rate};
+use super::longitude_rate::aberrate_state;
 use super::*;
 use crate::frames::{equator_at, j2000_days, mean_equator, multiply, rx, rz, Matrix};
 use crate::observer::{WGS84_A_M, WGS84_E2};
@@ -33,41 +34,6 @@ fn matrix_rate(lo: Matrix, hi: Matrix) -> Matrix {
 
 fn apply_mat(m: Matrix, v: Vector) -> Vector {
     m.map(|row| dot(row, v))
-}
-
-// Position and first derivative of Taiyin's relativistic aberration,
-// including observer acceleration for the longitude seed.
-fn aberrate_state(
-    p: Vector,
-    p_rate: Vector,
-    observer_velocity: Vector,
-    observer_acceleration: Vector,
-    sun_distance: f64,
-    sun_rate: f64,
-) -> Result<(Vector, Vector), Error> {
-    let beta = scale(observer_velocity, LIGHT_SECONDS_PER_KM);
-    let beta_rate = scale(observer_acceleration, LIGHT_SECONDS_PER_KM);
-    let g = (1.0 - dot(beta, beta)).sqrt();
-    let g_rate = -dot(beta, beta_rate) / g;
-    let ub = dot(p, beta);
-    let ub_rate = dot(p_rate, beta) + dot(p, beta_rate);
-    let q = 1.0 + g;
-    let w1 = 1.0 + ub / q;
-    let w1_rate = (ub_rate * q - ub * g_rate) / (q * q);
-    let w2 = SOLAR_SCHWARZSCHILD_KM / sun_distance;
-    let w2_rate = -w2 * sun_rate / sun_distance;
-    let potential = sub(beta, scale(p, ub));
-    let potential_rate = sub(beta_rate, add(scale(p_rate, ub), scale(p, ub_rate)));
-    let raw = add(add(scale(p, g), scale(beta, w1)), scale(potential, w2));
-    let raw_rate = add(
-        add(
-            add(scale(p_rate, g), scale(p, g_rate)),
-            add(scale(beta_rate, w1), scale(beta, w1_rate)),
-        ),
-        add(scale(potential_rate, w2), scale(potential, w2_rate)),
-    );
-    let (p, p_rate, _, _) = unit_rate(raw, raw_rate)?;
-    Ok((p, p_rate))
 }
 
 #[derive(Clone, Copy)]

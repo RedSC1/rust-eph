@@ -123,14 +123,17 @@ println!("Mercury: {:.8}°/day", rate.to_degrees());
 let retrograde = rate < 0.0;
 ```
 
-`apparent_longitude_rate_tt` accepts TT directly. Both entry points return
-the rate with respect to TT in the selected true ecliptic of date. The speed
-is a fourth-order centered difference of the same full apparent-position
-pipeline at ±30 and ±60 seconds, using signed arcs so 359° → 0° is not a jump.
-This adds four samples to the center evaluation; it does not change the
-  cost or results of an ordinary position call. If any necessary epoch is
-outside coverage or the longitude is undefined, the rate call returns an
-error instead of extrapolating, using a one-sided stencil, or switching data.
+`apparent_longitude_rate_tt` accepts TT directly. Use
+`apparent_ecliptic_tt_with_longitude_rate` to get both the place and its
+longitude rate from one calculation. The native path propagates the
+ephemeris velocity through retarded light time, solar deflection and
+aberration, using Earth's acceleration. Only the output rotation matrix
+is differenced at TT ±0.001 day, as in Taiyin. There is no difference of
+wrapped longitudes, including at 359° → 0°.
+
+For comparison, `apparent_longitude_rate_differential_tt` retains the
+independent fourth-order stencil of whole apparent places at TT ±30 and
+±60 seconds. Neither route extrapolates or uses the other as a fallback.
 
 ## Equation of time and local solar time
 
@@ -292,6 +295,148 @@ ephemeris data. An evaluation failure is returned immediately; neither the
 selected precession or nutation models nor the loaded SPK are replaced. The solver
 samples only reception epochs inside the window; apparent-place light time
 still requires coverage at the corresponding emission epochs.
+
+## Planetary longitude events
+
+```rust
+use luna_ephemeris::{Ephemeris, JplRelease, JulianDate};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["sun.opm2", "emb.opm2", "moon.opm2", "mercury.opm2"],
+        JplRelease::De442,
+    )?;
+    let start = JulianDate::from_jd(2_460_375.5)?;
+    let end = JulianDate::from_jd(2_460_460.5)?;
+    let crossings = eph.search_body_longitude_crossings_tt(
+        1, 20_f64.to_radians(), start, end, None,
+    )?;
+    let stations = eph.search_body_longitude_stations_tt(1, start, end, None)?;
+    let aspects = eph.search_body_exact_aspects_tt(
+        1, 10, &[0.0, 20_f64.to_radians()], start, end, None,
+    )?;
+    println!("{} crossings, {} stations, {} aspects", crossings.len(), stations.len(), aspects.len());
+    Ok(())
+}
+```
+
+These searches return events in the closed interval `[start, end]`. The
+`_ut1` forms use UT1 for both input and output. Angles are apparent geocentric
+longitudes in the true ecliptic of date. Use barycenter IDs with a
+barycenter-only bundle. Exact aspects use unsigned separations and report the
+directed branches separately; for a single direction use
+`search_body_aspect_crossings_tt` or its UT1 counterpart. A station that
+touches the requested aspect without crossing can also be reported.
+
+Set `max_step_days` to override the default body-specific grid. Use a finer
+grid when multiple crossings could lie close together. The search follows
+Taiyin's sign-change and station refinement, using the native apparent
+longitude rate. No event returns an empty list; a failed ephemeris
+evaluation returns an error without changing sources.
+
+### Greatest elongation and closest approach
+
+```rust,ignore
+use luna_ephemeris::InnerPlanet;
+
+let elongation = eph.search_greatest_elongation_ut1(InnerPlanet::Mercury, start_ut1, end_ut1)?;
+let closest = eph.search_minimum_angular_separation_tt(4, 5, start_tt, end_tt, 0.5)?;
+println!("Mars–Jupiter: {:.3}°", closest.separation_rad.to_degrees());
+```
+
+Greatest elongation returns the largest **internal** apparent elongation in
+the window (or `None`), its eastern or western direction, and the planet's
+phase and apparent diameter. It uses the Mercury or Venus system barycenter
+explicitly. A window covering several peaks returns the largest, not the first.
+
+Closest approach minimizes the apparent **great-circle** angle between two
+body directions, not their difference in ecliptic longitude. It supports
+TT and UT1, with a caller-supplied maximum step in days. If no internal
+minimum is found, a window endpoint can be the answer. Both searches use
+the supplied data only; outside coverage is an error.
+
+To search the minimum separation from a fixed star on the same kind of
+bounded interval, pass its astrometry explicitly:
+
+```rust,ignore
+let spica = stars.find("Spica")?.astrometry;
+let closest = eph.search_minimum_body_star_angular_separation_tt(
+    301, spica, start, end, 0.4,
+)?;
+```
+
+This uses geocentric apparent positions, includes stellar parallax and
+proper motion, and can return a window endpoint. Use the `_ut1` variant
+for a UT1 search. The loaded ephemeris is not changed.
+
+### Osculating orbits, reference points, apsides, and nodes
+
+```rust,ignore
+use luna_ephemeris::{ApsisKind, ApsisSearchDirection, OrbitFrame};
+
+let mars = eph.osculating_orbit_tt(4, tt, OrbitFrame::J2000Ecliptic)?;
+let points = eph.orbit_reference_points_tt(4, tt, OrbitFrame::J2000Ecliptic)?;
+let next = eph.search_body_apsis_tt(4, ApsisKind::Pericenter, tt, ApsisSearchDirection::Next)?;
+println!("a = {} au, e = {}", mars.semi_major_axis_au, mars.eccentricity);
+```
+
+The orbit uses the instantaneous **geometric** state, relative to Earth for
+the Moon and to the Sun for the major planets, Earth and the Earth–Moon
+barycenter. It reports the classical elements in the selected frame; the
+frame rotates the physical velocity without adding the frame's motion.
+Use the actual NAIF ID in your files: `4` is the Mars system barycenter,
+while `499` is the physical center and requires its own coverage.
+
+`points` gives Cartesian positions, angles and distances for the ellipse's
+ascending and descending nodes, periapsis, apoapsis, and second focus. These
+are points on the instantaneous ellipse; they do not give the times or
+locations of actual passages.
+
+An apsis search uses the osculating orbit to seed a search, but solves for
+zero radial velocity on the loaded ephemeris. It can search forward or
+backward, and starting at an apsis searches for a different occurrence.
+These operations also have `_ut1` variants. Missing coverage remains an error;
+an apsis search with no bracketed event in its local scan returns `None`.
+
+```rust,ignore
+use luna_ephemeris::{OrbitFrame, OrbitNodeKind, OrbitalSearchDirection};
+
+let crossing = eph.search_body_plane_node_tt(
+    301, OrbitNodeKind::Ascending, tt,
+    OrbitFrame::TrueEclipticOfDate, OrbitalSearchDirection::Next,
+)?;
+```
+
+Unlike the instantaneous nodes in `points`, this search returns the time
+of an actual crossing, its angle in the chosen plane, and its distance from
+the orbit's center. Of-date planes move with the epoch. The `_ut1` variant
+accepts and returns UT1. No local bracket returns `None`; failure to refine
+a bracket returns an error. Neither case switches ephemeris source.
+
+## Mercury and Venus transits
+
+```rust,ignore
+use luna_ephemeris::{InnerPlanet, SolarTransitOptions};
+
+let event = eph.search_solar_transit_ut1(
+    InnerPlanet::Mercury, start, SolarTransitOptions::default(),
+)?;
+```
+
+This searches for a transit as seen from Earth's center and returns greatest
+transit, minimum separation, semidiameters and T1–T4 in UT1. A grazing
+transit has no T2 or T3. Forward and backward searches exclude a transit
+whose greatest phase is at the start.
+
+As in Taiyin, the search uses the planet's system barycenter for the
+center-to-center separation; by default the semidiameter uses the distance
+to the physical center (NAIF 199 or 299). If the loaded OPM2 only has the
+system barycenters, explicitly set
+`SolarTransitOptions::radius_target` to `SolarTransitRadiusTarget::Barycenter`.
+The engine never silently substitutes the barycenter or switches sources.
+The initial conjunction search also needs coverage on both sides of its
+seed; otherwise it returns a coverage error. Local visibility is not
+calculated by this API.
 
 ## Global lunar eclipses
 
@@ -1158,13 +1303,12 @@ difference was 4.08 mm; both true-of-date frames stayed below 15.2 mm in
 Cartesian position and 0.000056 mas in direction. The sample includes remote
 epochs near year 10000 to exercise the long-term obliquity model.
 
-On that same BSP, 2,069 true-ecliptic longitude rates differed from
-Taiyin's native speed path by at most **3.78 × 10⁻⁸ deg/day**.
-The comparison includes both Mercury stations in April 2024 and the Sun's
-passage through 0° that March. Station and wrap side samples stayed within
-**8.91 × 10⁻¹¹ deg/day** of Taiyin. A separate coverage test checks that the
-rate fails when the center position succeeds but a sample's light-time
-solution leaves the kernel.
+On that BSP the 2,069 true-ecliptic longitude rates differed from Taiyin's
+native speed path by at most **8.66 × 10⁻¹¹ deg/day** in the local run. The
+sample includes both Mercury stations in April 2024 and the Sun's passage
+through 0° that March. At the start of coverage, a native rate
+can succeed when the center is covered but an off-epoch sample needed by
+the independent differential reference is not.
 
 The house oracle is a separate **test-only** executable. To run it, provide
 the Swiss headers and a built library exposing its internal frame functions
@@ -1386,6 +1530,33 @@ c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/solar_time_oracle.cpp \
 DE442_OPM2_BUNDLE="$TAIYIN_SRC/data/ephemerides/opm2/major-bodies/de442-full" \
     LUNA_SOLAR_TIME_ORACLE=/tmp/luna-solar-time-oracle \
     cargo test --release --test solar_time_de442 -- --ignored --nocapture
+```
+
+The body–star separation oracle uses the same DE442 OPM2 files and TSC1
+lite catalog for both implementations. It checks interior minima, monotone
+windows with an endpoint minimum, and canonical names and aliases.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/body_star_minimum_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -pthread -o /tmp/luna-body-star-oracle
+DE442_OPM2_BUNDLE="$TAIYIN_SRC/data/ephemerides/opm2/major-bodies/de442-full" \
+    TAIYIN_LITE_TSC1="$TAIYIN_SRC/data/stars/catalogs/lite/stars-bright-v5.tsc1" \
+    LUNA_BODY_STAR_ORACLE=/tmp/luna-body-star-oracle \
+    cargo test --release --test body_star_minimum_opm2 -- --ignored --nocapture
+```
+
+The transit oracle checks geocentric Mercury/Venus transits against
+Taiyin on both the same original DE442 BSP and the same DE442 OPM2 (with
+the barycenter option explicitly enabled). It includes the grazing Mercury
+transit of May 1937 and forward and backward searches.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/solar_transit_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -pthread -o /tmp/luna-solar-transit-oracle
+DE442_BSP=/absolute/path/to/de442.bsp \
+    DE442_OPM2_BUNDLE="$TAIYIN_SRC/data/ephemerides/opm2/major-bodies/de442-full" \
+    LUNA_SOLAR_TRANSIT_ORACLE=/tmp/luna-solar-transit-oracle \
+    cargo test --release --test solar_transit_de442 -- --ignored --nocapture
 ```
 
 Format references: [NAIF DAF](https://naif.jpl.nasa.gov/pub/naif/toolkit_docs/C/req/daf.html)

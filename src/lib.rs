@@ -1,5 +1,6 @@
 //! Geometric and apparent positions from explicitly supplied SPK or OPM2 data.
 
+mod angular_events;
 mod apparent;
 mod delta_t_data;
 mod earth_orientation;
@@ -15,17 +16,21 @@ mod lunar_points;
 mod observer;
 mod occultation;
 mod opm2;
+mod orbital;
 mod phenomena;
+mod planetary_events;
 mod rise_set;
 mod sidereal;
 mod sidereal_terms;
 mod solar_eclipse;
 mod solar_horizon_seed;
 mod solar_time;
+mod solar_transit;
 mod spk;
 mod stars;
 mod time;
 
+pub use angular_events::{AngularSeparationMinimum, ElongationDirection, GreatestElongation, InnerPlanet};
 pub use apparent::{ApparentPosition, FramedApparentPosition};
 pub use frames::{ApparentFrame, NutationModel, PrecessionModel};
 pub use houses::{HouseChart, HouseGeometry, HousePosition, HouseSystem};
@@ -46,7 +51,12 @@ pub use occultation::{
     OccultationHorizonDirection, OccultationPlace, OccultationSearch, OccultationSearchResult,
     OccultationVisibilityInterval, OccultationVisibilitySample, StarOccultationOptions,
 };
+pub use orbital::{
+    ApsisEvent, ApsisKind, ApsisSearchDirection, OrbitFrame, OrbitNodeEvent, OrbitNodeKind,
+    OrbitReferencePoint, OrbitReferencePoints, OrbitalSearchDirection, OsculatingOrbit,
+};
 pub use phenomena::BodyPhenomena;
+pub use planetary_events::{ExactAspect, LongitudeStation};
 pub use rise_set::{
     Disc, HorizonEvent, HorizonOptions, MeridianTransit, Refraction, RiseSet, RiseSetOutcome,
     SolarRiseSet, TransitKind, MOON_MEAN_RADIUS_KM, SUN_MEAN_RADIUS_KM,
@@ -61,6 +71,10 @@ pub use solar_eclipse::{
     VisibleLocalSolarContacts,
 };
 pub use solar_time::EquationOfTime;
+pub use solar_transit::{
+    SolarTransit, SolarTransitContacts, SolarTransitDirection, SolarTransitKind, SolarTransitOptions,
+    SolarTransitRadiusTarget,
+};
 pub use stars::{CatalogStar, StarAstrometry, StarCatalog};
 pub use time::JulianDate;
 
@@ -159,6 +173,12 @@ pub enum Error {
     ObserverOnOrInsideDisc,
     InvalidSearchInterval,
     InvalidEventLongitude,
+    InvalidEventSearchStep,
+    InvalidEventBodies,
+    UnsupportedOrbitalBody(i32),
+    UndefinedOsculatingOrbit,
+    EmptyAspectList,
+    EventSearchDidNotConverge,
     LunarEclipseDidNotConverge,
     LunarOccultationDidNotConverge,
     SolarEclipseDidNotConverge,
@@ -216,6 +236,14 @@ impl fmt::Display for Error {
             }
             Self::InvalidSearchInterval => f.write_str("search end must be after its start"),
             Self::InvalidEventLongitude => f.write_str("event longitude must be finite"),
+            Self::InvalidEventSearchStep => {
+                f.write_str("event search step must be positive and finite and use at most 100000 cells")
+            }
+            Self::InvalidEventBodies => f.write_str("event search requires distinct nonzero body IDs"),
+            Self::UnsupportedOrbitalBody(body) => write!(f, "no osculating-orbit model for body {body}"),
+            Self::UndefinedOsculatingOrbit => f.write_str("undefined or unbound osculating orbit for the requested calculation"),
+            Self::EmptyAspectList => f.write_str("provide at least one aspect separation"),
+            Self::EventSearchDidNotConverge => f.write_str("could not refine the bracketed event"),
             Self::LunarEclipseDidNotConverge => {
                 f.write_str("could not bracket or evaluate the lunar shadow geometry")
             }

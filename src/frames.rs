@@ -58,6 +58,7 @@ pub(crate) struct OfDateRotations {
     pub(crate) longitude_nutation_rad: f64,
     equator: Matrix,
     ecliptic: Matrix,
+    ecliptic_derivatives: Option<(Matrix, Matrix)>,
     true_eps: f64,
     equation_of_origins: f64,
 }
@@ -83,18 +84,25 @@ impl OfDateRotations {
             longitude_nutation_rad: f.dpsi,
             equator: f.equator,
             ecliptic: multiply(rx(f.true_eps), f.equator),
+            ecliptic_derivatives: None,
             true_eps: f.true_eps,
             equation_of_origins,
         }
     }
 
-    pub(crate) fn rotate(&self, frame: ApparentFrame, direction: Vector) -> Vector {
-        let matrix = match frame {
-            ApparentFrame::Icrf => return direction,
+    pub(crate) fn rotation_matrix(&self, frame: ApparentFrame) -> Matrix {
+        match frame {
+            ApparentFrame::Icrf => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             ApparentFrame::TrueEquatorOfDate => self.equator,
             ApparentFrame::TrueEclipticOfDate => self.ecliptic,
-        };
-        matrix.map(|row| dot(row, direction))
+        }
+    }
+
+    pub(crate) fn rotate(&self, frame: ApparentFrame, direction: Vector) -> Vector {
+        if frame == ApparentFrame::Icrf {
+            return direction;
+        }
+        self.rotation_matrix(frame).map(|row| dot(row, direction))
     }
 
     pub(crate) fn true_equator_to_icrf(&self, direction: Vector) -> Vector {
@@ -111,6 +119,10 @@ impl OfDateRotations {
             (iers::era(ut1) - self.equation_of_origins).rem_euclid(TAU),
             self.true_eps,
         )
+    }
+
+    pub(crate) fn cirs_matrix(&self) -> Matrix {
+        multiply(rz(-self.equation_of_origins), self.equator)
     }
 }
 
@@ -148,6 +160,10 @@ impl crate::Ephemeris {
     }
 
     pub(crate) fn of_date_rotations(&mut self, tt: JulianDate) -> &OfDateRotations {
+        self.cached_of_date_rotations(tt)
+    }
+
+    fn cached_of_date_rotations(&mut self, tt: JulianDate) -> &mut OfDateRotations {
         if self
             .of_date_cache
             .as_ref()
@@ -163,6 +179,38 @@ impl crate::Ephemeris {
                 &mut self.origin_cache,
             )
         })
+    }
+
+    pub(crate) fn true_ecliptic_rotation_with_derivatives(
+        &mut self,
+        tt: JulianDate,
+    ) -> Result<(Matrix, Matrix, Matrix), crate::Error> {
+        let p = self.precession_model;
+        let n = self.nutation_model;
+        let rotations = self.cached_of_date_rotations(tt);
+        if let Some((rate, acceleration)) = rotations.ecliptic_derivatives {
+            return Ok((rotations.ecliptic, rate, acceleration));
+        }
+        // Taiyin differences only the output matrix at TT ±0.001 day.
+        // No off-epoch ephemeris state or Earth rotation angle is needed.
+        const STEP_DAYS: f64 = 1.0e-3;
+        let matrix = |epoch| {
+            let f = equator_at(j2000_days(epoch), p, n);
+            multiply(rx(f.true_eps), f.equator)
+        };
+        let before = matrix(tt.add_seconds(-STEP_DAYS * 86_400.0)?);
+        let after = matrix(tt.add_seconds(STEP_DAYS * 86_400.0)?);
+        let rate = std::array::from_fn(|i| {
+            std::array::from_fn(|j| (after[i][j] - before[i][j]) * (0.5 / STEP_DAYS))
+        });
+        let acceleration = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                ((after[i][j] - 2.0 * rotations.ecliptic[i][j]) + before[i][j])
+                    * (1.0 / (STEP_DAYS * STEP_DAYS))
+            })
+        });
+        rotations.ecliptic_derivatives = Some((rate, acceleration));
+        Ok((rotations.ecliptic, rate, acceleration))
     }
 }
 

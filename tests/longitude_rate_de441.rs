@@ -187,8 +187,9 @@ fn longitude_rate_does_not_extrapolate_at_emission_coverage_edge() {
         }
     }
     assert!(eph.apparent_tt_in_frame(10, hi, ECLIPTIC).is_ok());
+    assert!(eph.apparent_longitude_rate_tt(10, hi).is_ok());
     assert!(matches!(
-        eph.apparent_longitude_rate_tt(10, hi),
+        eph.apparent_longitude_rate_differential_tt(10, hi),
         Err(Error::OutOfCoverage(10))
     ));
     assert!(eph

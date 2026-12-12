@@ -391,8 +391,9 @@ fn de441_coverage_errors_are_not_no_event_and_in_bounds_endpoints_work() {
         eph.search_solar_longitude_tt(start, end, target).unwrap(),
         Some(end)
     );
+    assert!(eph.apparent_longitude_rate_tt(10, start).is_ok());
     assert!(matches!(
-        eph.apparent_longitude_rate_tt(10, start),
+        eph.apparent_longitude_rate_differential_tt(10, start),
         Err(Error::OutOfCoverage(10))
     ));
     assert!(matches!(

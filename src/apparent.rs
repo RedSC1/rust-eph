@@ -2,7 +2,11 @@ use crate::time::{tdb_from_tt, Epoch};
 use crate::{ApparentFrame, Ephemeris, Error, JulianDate, State};
 
 mod eclipse_state;
+mod kinematics;
+mod longitude_rate;
 mod occultation;
+
+pub(crate) use kinematics::Motion;
 
 const SSB: i32 = 0;
 const EARTH: i32 = 399;
@@ -55,6 +59,22 @@ pub(crate) struct ApparentCartesian {
 impl ApparentCartesian {
     pub(crate) fn position_km(&self) -> Vector {
         self.direction.map(|component| component * self.distance_km)
+    }
+
+    fn framed(&self, frame: ApparentFrame) -> FramedApparentPosition {
+        let [x, y, z] = self.direction;
+        let mut longitude = y.atan2(x).rem_euclid(std::f64::consts::TAU);
+        if longitude == std::f64::consts::TAU {
+            longitude = 0.0;
+        }
+        FramedApparentPosition {
+            frame,
+            position_km: self.position_km(),
+            distance_km: self.distance_km,
+            longitude_rad: longitude,
+            latitude_rad: z.atan2(x.hypot(y)),
+            light_time_seconds: self.light_time_seconds,
+        }
     }
 }
 
@@ -289,20 +309,7 @@ impl Ephemeris {
         frame: ApparentFrame,
         offset: Option<State>,
     ) -> Result<FramedApparentPosition, Error> {
-        let cartesian = self.apparent_cartesian_at_offset(target, tt, frame, offset)?;
-        let [x, y, z] = cartesian.direction;
-        let mut longitude = y.atan2(x).rem_euclid(std::f64::consts::TAU);
-        if longitude == std::f64::consts::TAU {
-            longitude = 0.0;
-        }
-        Ok(FramedApparentPosition {
-            frame,
-            position_km: cartesian.position_km(),
-            distance_km: cartesian.distance_km,
-            longitude_rad: longitude,
-            latitude_rad: z.atan2(x.hypot(y)),
-            light_time_seconds: cartesian.light_time_seconds,
-        })
+        Ok(self.apparent_cartesian_at_offset(target, tt, frame, offset)?.framed(frame))
     }
 
     /// The Cartesian part of the apparent solve. A reception ICRF offset is
@@ -378,14 +385,14 @@ impl Ephemeris {
         self.apparent_tt_in_frame(target, self.ut1_to_tt(ut1)?, frame)
     }
 
-    /// Geocentric apparent longitude rate in the true ecliptic of date,
-    /// in radians per TT day. Negative means retrograde.
+    /// Independent finite-difference reference for the native geocentric
+    /// apparent longitude rate, in radians per TT day.
     ///
     /// Uses a fixed fourth-order centered difference of the complete apparent
     /// positions at TT ±30 s and ±60 s. An undefined longitude or a failed
     /// position evaluation at the center or any sample is returned as an
     /// error; there is no one-sided or geometric fallback.
-    pub fn apparent_longitude_rate_tt(
+    pub fn apparent_longitude_rate_differential_tt(
         &mut self,
         target: i32,
         tt: JulianDate,
