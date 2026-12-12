@@ -3,6 +3,7 @@
 mod angular_events;
 mod apparent;
 mod delta_t_data;
+mod eclipse_search;
 mod earth_orientation;
 mod event_root;
 mod frame_data;
@@ -14,6 +15,7 @@ mod iers;
 mod iers_data;
 mod lunar_eclipse;
 mod lunar_events;
+mod lunar_limb;
 mod lunar_points;
 mod magnitude;
 mod observer;
@@ -36,6 +38,7 @@ mod tkc1;
 
 pub use angular_events::{AngularSeparationMinimum, ElongationDirection, GreatestElongation, InnerPlanet};
 pub use apparent::{ApparentPosition, FramedApparentPosition};
+pub use eclipse_search::EclipseSearchDirection;
 pub use frames::{ApparentFrame, NutationModel, PrecessionModel};
 pub use heliacal::{
     HeliacalExtinction, HeliacalModel, HeliacalOptions, HeliacalTarget, HeliacalVisibility,
@@ -48,6 +51,10 @@ pub use lunar_eclipse::{
     LunarEclipseContacts, LunarEclipseKind,
 };
 pub use lunar_events::{LunarNode, LunarPhase};
+pub use lunar_limb::{
+    iau2009_moon_j2000_to_mean_earth_matrix, lunar_limb_view_body_fixed, lunar_limb_view_j2000,
+    LunarLimbModel, LunarLimbView,
+};
 pub use lunar_points::{LunarPoint, LunarPointFrame, LunarPointPosition};
 pub use observer::{EarthRotationCorrections, GeodeticObserver, HorizontalPosition};
 pub use occultation::{
@@ -77,7 +84,8 @@ pub use solar_eclipse::{
     LocalSolarVisibleMaximum,
     SolarBesselianCoefficients, SolarBesselianElements, SolarBesselianFitOptions,
     SolarBesselianPolynomial, SolarBesselianResiduals,
-    SolarEclipse, SolarEclipseContacts, SolarEclipseHorizonCurves, SolarEclipseKind,
+    SolarEclipse, SolarEclipseCentrality, SolarEclipseContacts, SolarEclipseFilter,
+    SolarEclipseHorizonCurves, SolarEclipseKind,
     SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapVertex,
     SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseWhere,
     VisibleLocalSolarContacts,
@@ -170,6 +178,11 @@ pub enum Error {
     InvalidSpk(&'static str),
     InvalidOpm2(&'static str),
     InvalidTsc1(&'static str),
+    InvalidTkc1(&'static str),
+    InvalidTll1(&'static str),
+    InvalidLunarLimbView,
+    LunarLimbOutOfCoverage,
+    LunarLimbContactDidNotConverge,
     InvalidStarAstrometry,
     StarNotFound,
     SmallBodyNotFound,
@@ -233,6 +246,10 @@ impl fmt::Display for Error {
             Self::InvalidOpm2(reason) => write!(f, "invalid OPM2: {reason}"),
             Self::InvalidTsc1(reason) => write!(f, "invalid TSC1: {reason}"),
             Self::InvalidTkc1(reason) => write!(f, "invalid TKC1: {reason}"),
+            Self::InvalidTll1(reason) => write!(f, "invalid TLL1: {reason}"),
+            Self::InvalidLunarLimbView => f.write_str("invalid lunar libration or limb direction"),
+            Self::LunarLimbOutOfCoverage => f.write_str("libration is outside the TLL1 grid"),
+            Self::LunarLimbContactDidNotConverge => f.write_str("TLL1 contact correction is undefined or exceeds 30 seconds"),
             Self::InvalidStarAstrometry => f.write_str("invalid fixed-star astrometry"),
             Self::StarNotFound => f.write_str("fixed star not found in the selected catalog"),
             Self::SmallBodyNotFound => f.write_str("small-body alias not found in the selected catalog"),

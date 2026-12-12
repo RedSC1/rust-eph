@@ -42,6 +42,7 @@ pub(crate) struct OccultationAngles {
     pub(crate) lat: f64,
     pub(crate) range_km: f64,
     pub(crate) lon_rate_per_day: f64,
+    pub(crate) direction: Vector,
 }
 
 impl Ephemeris {
@@ -305,6 +306,7 @@ impl Ephemeris {
                 lat: z.atan2(x.hypot(y)),
                 range_km,
                 lon_rate_per_day,
+                direction: [x, y, z],
             })
         };
         Ok([

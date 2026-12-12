@@ -3,7 +3,10 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use rust_eph::{Ephemeris, Error, JplRelease, JulianDate, LunarEclipseKind, SolarEclipseKind};
+use rust_eph::{
+    EclipseSearchDirection, Ephemeris, Error, JplRelease, JulianDate, LunarEclipse,
+    LunarEclipseKind, SolarEclipse, SolarEclipseCentrality, SolarEclipseFilter, SolarEclipseKind,
+};
 
 fn jd(value: f64) -> JulianDate {
     JulianDate::from_jd(value).unwrap()
@@ -286,4 +289,270 @@ fn full_ranges_and_fixed_lunations_match_taiyin() {
         search_lunar_eclipse_ut1,
         search_lunar_eclipses_ut1
     );
+}
+
+fn solar_kind_mask(e: SolarEclipse) -> u32 {
+    let kind = match e.kind {
+        SolarEclipseKind::Partial => 2,
+        SolarEclipseKind::Total => 4,
+        SolarEclipseKind::Annular => 8,
+        SolarEclipseKind::Hybrid => 16,
+    };
+    kind | match e.centrality() {
+        SolarEclipseCentrality::Central => 32,
+        SolarEclipseCentrality::Noncentral => 64,
+    }
+}
+
+fn lunar_kind_mask(e: LunarEclipse) -> u32 {
+    match e.kind {
+        LunarEclipseKind::Penumbral => 1,
+        LunarEclipseKind::Partial => 2,
+        LunarEclipseKind::Total => 4,
+    }
+}
+
+struct FilterResult {
+    mask: u32,
+    times: Vec<Option<JulianDate>>,
+}
+
+fn from_solar(event: SolarEclipse) -> FilterResult {
+    let c = event.contacts;
+    FilterResult {
+        mask: solar_kind_mask(event),
+        times: vec![Some(c.p1), c.c1, Some(event.maximum), c.c4, Some(c.p4)],
+    }
+}
+
+fn from_lunar(event: LunarEclipse) -> FilterResult {
+    let c = event.contacts;
+    FilterResult {
+        mask: lunar_kind_mask(event),
+        times: vec![
+            Some(c.p1),
+            c.u1,
+            c.u2,
+            Some(event.maximum),
+            c.u3,
+            c.u4,
+            Some(c.p4),
+        ],
+    }
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2 and the Taiyin global eclipse oracle"]
+fn filtered_windows_and_direction_match_taiyin() {
+    use EclipseSearchDirection::{Next, Previous};
+    use LunarEclipseKind::{Partial as LunarPartial, Penumbral, Total as LunarTotal};
+    use SolarEclipseCentrality::{Central, Noncentral};
+    use SolarEclipseKind::{Annular, Hybrid, Partial, Total};
+
+    let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
+    let paths = ["sun", "emb", "moon"].map(|n| root.join(format!("{n}.opm2")));
+    let mut eph = Ephemeris::load_opm2_parts(paths, JplRelease::De441).unwrap();
+    let (start, end) = (jd(2_451_544.5), jd(2_462_502.5));
+    let (mut queries, mut total) = (0_usize, 0_usize);
+    let mut maxima = [0.0_f64; 2];
+    let mut contacts = [0.0_f64; 2];
+
+    for solar in [true, false] {
+        let mode = if solar {
+            "--solar-opm2"
+        } else {
+            "--lunar-opm2-public"
+        };
+        let mut input = String::new();
+        let mut expected = Vec::new();
+        for ut1 in [false, true] {
+            let batch_solar = if ut1 {
+                Ephemeris::search_solar_eclipses_ut1_with_filter
+            } else {
+                Ephemeris::search_solar_eclipses_tt_with_filter
+            };
+            let first_solar = if ut1 {
+                Ephemeris::search_solar_eclipse_ut1_with_filter
+            } else {
+                Ephemeris::search_solar_eclipse_tt_with_filter
+            };
+            let batch_lunar = if ut1 {
+                Ephemeris::search_lunar_eclipses_ut1_with_filter
+            } else {
+                Ephemeris::search_lunar_eclipses_tt_with_filter
+            };
+            let first_lunar = if ut1 {
+                Ephemeris::search_lunar_eclipse_ut1_with_filter
+            } else {
+                Ephemeris::search_lunar_eclipse_tt_with_filter
+            };
+            let (a, af) = start.parts();
+            let (b, bf) = end.parts();
+            let batch_code = if ut1 { 'u' } else { 't' };
+            let directions = [
+                (Next, if ut1 { 'g' } else { 'f' }),
+                (Previous, if ut1 { 'c' } else { 'b' }),
+            ];
+
+            if solar {
+                let all = batch_solar(&mut eph, start, end, SolarEclipseFilter::default()).unwrap();
+                for (mask, kinds, centrality) in [
+                    (0, &[][..], None),
+                    (2, &[Partial][..], None),
+                    (4, &[Total][..], None),
+                    (8, &[Annular][..], None),
+                    (16, &[Hybrid][..], None),
+                    (32, &[][..], Some(Central)),
+                    (64, &[][..], Some(Noncentral)),
+                    (32 | 4 | 16, &[Total, Hybrid][..], Some(Central)),
+                    (64 | 8, &[Annular][..], Some(Noncentral)),
+                    (64 | 16, &[Hybrid][..], Some(Noncentral)),
+                ] {
+                    let filter = SolarEclipseFilter { kinds, centrality };
+                    let result = batch_solar(&mut eph, start, end, filter).unwrap();
+                    let from_all: Vec<_> = all
+                        .iter()
+                        .copied()
+                        .filter(|event| {
+                            (kinds.is_empty() || kinds.contains(&event.kind))
+                                && centrality.is_none_or(|c| event.centrality() == c)
+                        })
+                        .collect();
+                    assert_eq!(result, from_all, "solar mask {mask} batch UT1={ut1}");
+                    if mask == (64 | 8) {
+                        assert!(
+                            !result.is_empty(),
+                            "no noncentral annular eclipse exercised"
+                        );
+                    }
+                    writeln!(input, "{batch_code} {a} {af:.17e} {b} {bf:.17e} {mask}").unwrap();
+                    expected.push(result.iter().copied().map(from_solar).collect::<Vec<_>>());
+                    for (direction, code) in directions {
+                        let e = first_solar(&mut eph, start, end, direction, filter).unwrap();
+                        let sample = if direction == Next {
+                            result.first()
+                        } else {
+                            result.last()
+                        }
+                        .copied();
+                        assert_eq!(e, sample, "solar mask {mask} {direction:?} UT1={ut1}");
+                        // The native single-event API searches outside our window;
+                        // compare empty batches without sending an unbounded request.
+                        if e.is_some() {
+                            writeln!(input, "{code} {a} {af:.17e} {b} {bf:.17e} {mask}").unwrap();
+                            expected.push(e.into_iter().map(from_solar).collect());
+                        }
+                    }
+                }
+                let sample = all.last().unwrap();
+                let before = sample.maximum.add_seconds(-3600.0).unwrap();
+                let after = sample.maximum.add_seconds(3600.0).unwrap();
+                let any = SolarEclipseFilter::default();
+                assert_eq!(
+                    first_solar(&mut eph, before, sample.maximum, Previous, any).unwrap(),
+                    None
+                );
+                assert_eq!(
+                    first_solar(&mut eph, sample.maximum, after, Previous, any).unwrap(),
+                    Some(*sample)
+                );
+                assert!(matches!(
+                    first_solar(&mut eph, after, before, Previous, any),
+                    Err(Error::InvalidSearchInterval)
+                ));
+                assert!(matches!(
+                    first_solar(&mut eph, jd(2_300_000.0), jd(2_300_365.0), Previous, any),
+                    Err(Error::OutOfCoverage(_))
+                ));
+            } else {
+                let all = batch_lunar(&mut eph, start, end, &[]).unwrap();
+                for (mask, kinds) in [
+                    (0, &[][..]),
+                    (1, &[Penumbral][..]),
+                    (2, &[LunarPartial][..]),
+                    (4, &[LunarTotal][..]),
+                    (6, &[LunarPartial, LunarTotal][..]),
+                ] {
+                    let result = batch_lunar(&mut eph, start, end, kinds).unwrap();
+                    let from_all: Vec<_> = all
+                        .iter()
+                        .copied()
+                        .filter(|e| kinds.is_empty() || kinds.contains(&e.kind))
+                        .collect();
+                    assert_eq!(result, from_all, "lunar mask {mask} batch UT1={ut1}");
+                    writeln!(input, "{batch_code} {a} {af:.17e} {b} {bf:.17e} {mask}").unwrap();
+                    expected.push(result.iter().copied().map(from_lunar).collect());
+                    for (direction, code) in directions {
+                        let e = first_lunar(&mut eph, start, end, direction, kinds).unwrap();
+                        let sample = if direction == Next {
+                            result.first()
+                        } else {
+                            result.last()
+                        }
+                        .copied();
+                        assert_eq!(e, sample, "lunar mask {mask} {direction:?} UT1={ut1}");
+                        assert!(e.is_some());
+                        writeln!(input, "{code} {a} {af:.17e} {b} {bf:.17e} {mask}").unwrap();
+                        expected.push(e.into_iter().map(from_lunar).collect());
+                    }
+                }
+                let sample = all.last().unwrap();
+                let before = sample.maximum.add_seconds(-3600.0).unwrap();
+                let after = sample.maximum.add_seconds(3600.0).unwrap();
+                assert_eq!(
+                    first_lunar(&mut eph, before, sample.maximum, Previous, &[]).unwrap(),
+                    None
+                );
+                assert_eq!(
+                    first_lunar(&mut eph, sample.maximum, after, Previous, &[]).unwrap(),
+                    Some(*sample)
+                );
+                assert!(matches!(
+                    first_lunar(&mut eph, after, before, Previous, &[]),
+                    Err(Error::InvalidSearchInterval)
+                ));
+                assert!(matches!(
+                    first_lunar(&mut eph, jd(2_300_000.0), jd(2_300_365.0), Previous, &[]),
+                    Err(Error::OutOfCoverage(_))
+                ));
+            }
+        }
+        let output = oracle(&root, mode, input);
+        let mut lines = output.lines();
+        for (index, expected) in expected.into_iter().enumerate() {
+            queries += 1;
+            let (status, count) = lines.next().unwrap().split_once(' ').unwrap();
+            assert_eq!(status, "0", "{mode} query {index}");
+            assert_eq!(
+                count.parse::<usize>().unwrap(),
+                expected.len(),
+                "{mode} query {index}"
+            );
+            for event in expected {
+                total += 1;
+                let row: Vec<f64> = lines
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|v| v.parse().unwrap())
+                    .collect();
+                assert_eq!(event.mask, row[0] as u32, "{mode} query {index}");
+                let (t, peak, i, tol) = if solar {
+                    (&row[1..], 2, 0, 1e-3)
+                } else {
+                    (&row[4..], 3, 1, 10e-6)
+                };
+                assert_eq!(event.times.len(), t.len());
+                for (j, (date, &reference)) in event.times.into_iter().zip(t).enumerate() {
+                    if j == peak {
+                        date_differences(start, [date], &[reference], &mut maxima[i], 50e-6);
+                    } else {
+                        date_differences(start, [date], &[reference], &mut contacts[i], tol);
+                    }
+                }
+            }
+        }
+        assert!(lines.next().is_none());
+    }
+    eprintln!("{queries} filtered TT/UT1 queries, {total} matched events; max differences in seconds [Sun, Moon]: peaks {maxima:?}, contacts {contacts:?}");
 }

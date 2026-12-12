@@ -349,7 +349,7 @@ impl Ephemeris {
             let Some(seed) = probe(self, &site, conjunction)? else {
                 continue;
             };
-            let Some(peak) = refine_peak(self, &site, seed)? else {
+            let Some(peak) = refine_peak(self, &site, seed, None)? else {
                 continue;
             };
             // Check the geometric maximum, including for events first visible
@@ -380,7 +380,7 @@ impl Ephemeris {
                     Ok((series.at(tt)?, gast_at(series.eph, tt)?))
                 })?
             };
-            let geometric = complete_contacts(self, &site, &peak, &seed_poly)?;
+            let geometric = complete_contacts(self, &site, &peak, &seed_poly, None)?;
             let c = geometric.contacts;
             let c1_alt = geometry(self, &site, c.c1)?.altitude(site.lat);
             let c4_alt = geometry(self, &site, c.c4)?.altitude(site.lat);

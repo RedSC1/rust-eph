@@ -87,7 +87,9 @@ fn global_solar_same_seed_matches_cpp() {
         assert!(r.len() == 7 || r.len() == 11);
         cpp_s += r[6];
         let clock = Instant::now();
-        let actual = eph.solve_solar_seed(seed, None, false).unwrap();
+        let actual = eph
+            .solve_filtered_solar_seed(seed, None, false, Default::default(), None)
+            .unwrap();
         rust_s += clock.elapsed().as_secs_f64();
         let Some(e) = actual else {
             assert_eq!(r.len(), 7);

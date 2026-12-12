@@ -4,6 +4,8 @@
 #include "taiyin/runtime/eclipse_search.h"
 #include "taiyin/runtime/runtime.h"
 #include "taiyin/geodetic_constants.h"
+#include "taiyin/lunar_limb_tll1.h"
+#include "taiyin/lunar_orientation.h"
 #include "runtime/eclipse/eclipse_time.h"
 #include "runtime/eclipse/eclipse_radius_model.h"
 #include "runtime/eclipse/lunar_shadow_geometry.h"
@@ -145,12 +147,15 @@ static void print_solar_row(const NativeCalcContext& ctx, std::uint32_t kind,
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 && argc != 3) return 1;
-    const std::string mode = argc == 3 ? argv[2] : "";
+    if (argc < 2 || argc > 4) return 1;
+    const std::string mode = argc >= 3 ? argv[2] : "";
+    const bool tll1 = mode == "--lunar-opm2-tll1" || mode == "--solar-opm2-tll1";
+    if ((argc == 4) != tll1) return 1;
     const bool solar_direct = argc == 3 && std::string(argv[2]) == "--solar";
-    const bool solar = solar_direct || mode == "--solar-public" || mode == "--solar-opm2";
+    const bool solar = solar_direct || mode == "--solar-public" || mode == "--solar-opm2"
+        || mode == "--solar-opm2-tll1";
     const bool benchmark = mode == "--lunar-opm2-bench";
-    const bool opm2 = benchmark || mode == "--lunar-opm2" || mode == "--solar-opm2"
+    const bool opm2 = tll1 || benchmark || mode == "--lunar-opm2" || mode == "--solar-opm2"
         || mode == "--lunar-opm2-public";
     const bool lunar_direct = mode == "--lunar-direct" || mode == "--lunar-opm2";
     if (argc == 3 && !solar && !lunar_direct && !opm2) return 1;
@@ -163,6 +168,7 @@ int main(int argc, char** argv) {
     config.load_packaged_data = false;
     config.load_builtin_eop = false;
     if (!initialize_global_ephemeris_runtime(config)) return 2;
+    if (tll1 && load_global_lunar_limb_model(argv[3]) != TAIYIN_STATUS_OK) return 2;
     NativeCalcContext ctx;
     if (native_context_set_geocentric_observer(&ctx, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB) != TAIYIN_STATUS_OK
         || native_context_use_solar_deflector(&ctx) != TAIYIN_STATUS_OK
@@ -215,9 +221,70 @@ int main(int argc, char** argv) {
     double af, bf;
     while (std::cin >> scale >> a >> af >> b >> bf) {
         const SplitJulianDate start(a, af), end(b, bf);
-        constexpr uint64_t flags = TAIYIN_ECLIPSE_INCLUDE_CONTACTS;
+        const uint64_t flags = TAIYIN_ECLIPSE_INCLUDE_CONTACTS
+            | (tll1 ? TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION : 0);
         size_t count = 0;
         EphemerisEvalDiagnostic diagnostic;
+        if (tll1 && scale == 'G') {
+            Matrix3x3 matrix;
+            LunarLimbViewCoordinates view;
+            // `start` is TDB in this low-level query; the two rays are J2000.
+            const bool valid_matrix = iau2009_moon_j2000_to_mean_earth_matrix(start, &matrix);
+            const Status status = lunar_limb_view_coordinates_j2000(
+                start, {1.0, 0.1, -0.08}, {0.02, -0.6, 1.0}, &view);
+            double offset;
+            const Status interpolation = tll1_lunar_limb_offset_m(global_lunar_limb_model(),
+                -1.37, 3.51, bf, &offset);
+            if (!valid_matrix || status != TAIYIN_STATUS_OK || interpolation != TAIYIN_STATUS_OK)
+                return 10;
+            for (const auto& row : matrix.m) for (double x : row) std::cout << x << ' ';
+            std::cout << view.libration_longitude_deg << ' ' << view.libration_latitude_deg
+                      << ' ' << view.position_angle_deg << ' ' << offset << '\n';
+            continue;
+        }
+        uint32_t kind_filter = 0;
+        // Lowercase queries provide one extra field: the native kind mask.
+        // t/u are filtered ranges; f/g and b/c are forward and backward TT/UT1.
+        if (scale == 't' || scale == 'u' || scale == 'f' || scale == 'g' || scale == 'b' || scale == 'c') {
+            if (!(std::cin >> kind_filter)) return 9;
+        }
+        if (scale == 'f' || scale == 'g' || scale == 'b' || scale == 'c') {
+            const bool ut1 = scale == 'g' || scale == 'c';
+            const bool backward = scale == 'b' || scale == 'c';
+            const auto anchor = backward ? end : start;
+            const uint64_t search_flags = flags | (backward ? TAIYIN_ECLIPSE_BACKWARD : 0);
+            const auto in_window = [&](const SplitJulianDate& peak) {
+                return backward ? start <= peak && peak < end : start < peak && peak <= end;
+            };
+            if (solar && !ut1) {
+                auto& r = solar_tt[0];
+                const auto status = search_next_solar_eclipse_tt(&ctx, anchor, kind_filter, search_flags, &r, &diagnostic);
+                count = status == TAIYIN_STATUS_OK && in_window(r.maximum_jd_tt);
+                std::cout << status << ' ' << count << '\n';
+                if (count) print_solar_row(ctx, r.kind, start, r.contact_jd_tt, false, false);
+            } else if (solar) {
+                auto& r = solar_ut[0];
+                const auto status = search_next_solar_eclipse_ut(&ctx, anchor, kind_filter, search_flags, &r, &diagnostic);
+                count = status == TAIYIN_STATUS_OK && in_window(r.maximum_jd_ut);
+                std::cout << status << ' ' << count << '\n';
+                if (count) print_solar_row(ctx, r.kind, start, r.contact_jd_ut, true, false);
+            } else if (!ut1) {
+                auto& r = tt_results[0];
+                const auto status = search_next_lunar_eclipse_tt(&ctx, anchor, kind_filter, search_flags, &r, &diagnostic);
+                count = status == TAIYIN_STATUS_OK && in_window(r.maximum_jd_tt);
+                std::cout << status << ' ' << count << '\n';
+                if (count) print_row(ctx, r, start, r.maximum_jd_tt, r.contact_jd_tt, false, false);
+            } else {
+                auto& r = ut_results[0];
+                const auto status = search_next_lunar_eclipse_ut(&ctx, anchor, kind_filter, search_flags, &r, &diagnostic);
+                count = status == TAIYIN_STATUS_OK && in_window(r.maximum_jd_ut);
+                std::cout << status << ' ' << count << '\n';
+                if (count) print_row(ctx, r, start, r.maximum_jd_ut, r.contact_jd_ut, false, true);
+            }
+            continue;
+        }
+        if (scale == 't') scale = 'T';
+        if (scale == 'u') scale = 'U';
         // S/V solve only the Meeus lunation of `start`, in TT/UT1 respectively.
         if (scale == 'S' || scale == 'V') {
             const bool ut1 = scale == 'V';
@@ -250,21 +317,21 @@ int main(int argc, char** argv) {
             continue;
         }
         if (solar && scale == 'T') {
-            const auto status = search_solar_eclipses_tt(&ctx, start, end, 0, flags,
+            const auto status = search_solar_eclipses_tt(&ctx, start, end, kind_filter, flags,
                 solar_tt, cap, &count, &diagnostic);
             std::cout << status << ' ' << count << '\n';
             if (status != TAIYIN_STATUS_OK) continue;
             for (size_t i = 0; i < count; ++i)
                 print_solar_row(ctx, solar_tt[i].kind, start, solar_tt[i].contact_jd_tt, false, solar_direct);
         } else if (solar && scale == 'U') {
-            const auto status = search_solar_eclipses_ut(&ctx, start, end, 0, flags,
+            const auto status = search_solar_eclipses_ut(&ctx, start, end, kind_filter, flags,
                 solar_ut, cap, &count, &diagnostic);
             std::cout << status << ' ' << count << '\n';
             if (status != TAIYIN_STATUS_OK) continue;
             for (size_t i = 0; i < count; ++i)
                 print_solar_row(ctx, solar_ut[i].kind, start, solar_ut[i].contact_jd_ut, true, solar_direct);
         } else if (scale == 'T') {
-            const auto status = search_lunar_eclipses_tt(&ctx, start, end, 0, flags,
+            const auto status = search_lunar_eclipses_tt(&ctx, start, end, kind_filter, flags,
                 tt_results, cap, &count, &diagnostic);
             std::cout << status << ' ' << count << '\n';
             if (status != TAIYIN_STATUS_OK) continue;
@@ -273,7 +340,7 @@ int main(int argc, char** argv) {
                 print_row(ctx, r, start, r.maximum_jd_tt, r.contact_jd_tt, lunar_direct, false);
             }
         } else if (scale == 'U') {
-            const auto status = search_lunar_eclipses_ut(&ctx, start, end, 0, flags,
+            const auto status = search_lunar_eclipses_ut(&ctx, start, end, kind_filter, flags,
                 ut_results, cap, &count, &diagnostic);
             std::cout << status << ' ' << count << '\n';
             if (status != TAIYIN_STATUS_OK) continue;

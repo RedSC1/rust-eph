@@ -194,7 +194,13 @@ fn geographic_route_curves_match_cpp() {
             seed
         };
         let actual = eph
-            .solve_solar_seed(meeus_solar_seed(meeus_index(near_tt)).unwrap(), None, false)
+            .solve_filtered_solar_seed(
+                meeus_solar_seed(meeus_index(near_tt)).unwrap(),
+                None,
+                false,
+                Default::default(),
+                None,
+            )
             .unwrap()
             .unwrap();
         let actual_epochs = [

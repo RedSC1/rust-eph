@@ -4,8 +4,9 @@
 use super::{LunarEclipse, Scale, MOON};
 use crate::event_root::require_interval;
 use crate::{
-    Disc, Ephemeris, Error, GeodeticObserver, HorizonOptions, JulianDate, LocalEclipseVisibility,
-    LocalEclipseVisibilityOptions, Refraction, RiseSetOutcome, VisibilitySearchMode,
+    Disc, EclipseSearchDirection, Ephemeris, Error, GeodeticObserver, HorizonOptions, JulianDate,
+    LocalEclipseVisibility, LocalEclipseVisibilityOptions, Refraction, RiseSetOutcome,
+    VisibilitySearchMode,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -226,7 +227,14 @@ impl Ephemeris {
         let horizon = prepare(observer, refraction)?;
         let mut cursor = start;
         while cursor < end {
-            let Some(eclipse) = self.search_global_lunar_eclipse(cursor, end, scale)? else {
+            let Some(eclipse) = self.search_global_lunar_eclipse(
+                cursor,
+                end,
+                scale,
+                EclipseSearchDirection::Next,
+                &[],
+            )?
+            else {
                 break;
             };
             let result = self.project_lunar_eclipse(

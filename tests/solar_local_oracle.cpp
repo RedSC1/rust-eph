@@ -92,7 +92,7 @@ int emit_search(taiyin::Status status, const Result& out, const taiyin::runtime:
 int main(int argc, char** argv) {
     using namespace taiyin;
     using namespace taiyin::runtime;
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
     const std::string root(argv[1]);
     const std::string sun = root + "/sun.opm2";
     const std::string emb = root + "/emb.opm2";
@@ -105,6 +105,7 @@ int main(int argc, char** argv) {
     config.load_builtin_eop = false;
     config.strict_discovery = true;
     if (!initialize_global_ephemeris_runtime(config)) return 3;
+    if (argc == 3 && load_global_lunar_limb_model(argv[2]) != TAIYIN_STATUS_OK) return 3;
 
     std::cout << std::setprecision(17);
     int mode;
@@ -130,7 +131,24 @@ int main(int argc, char** argv) {
 
         const SplitJulianDate seed(day, fraction);
         const uint64_t contacts = TAIYIN_ECLIPSE_INCLUDE_CONTACTS;
-        if (mode == 10 || mode == 11) {
+        if (mode == 12 || mode == 13) {
+            if (argc != 3) return 18;
+            const auto flags = contacts | TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION;
+            if (mode == 12) {
+                if (native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB)
+                        != TAIYIN_STATUS_OK) return 19;
+                LocalSolarEclipseResult out{};
+                const auto status = solve_local_solar_eclipse_at_tt_with_besselian_seed(
+                    &context, seed, lon, lat, height, flags,
+                    SplitJulianDate(0, std::numeric_limits<double>::quiet_NaN()),
+                    nullptr, nullptr, false, &out, nullptr);
+                emit(status, out, seed, out.maximum_jd_tt, out.contact_jd_tt, true);
+            } else {
+                LocalSolarEclipseResultUt out{};
+                const auto status = solve_local_solar_eclipse_at_ut(&context, seed, flags, &out, nullptr);
+                emit(status, out, seed, out.maximum_jd_ut, out.contact_jd_ut, true);
+            }
+        } else if (mode == 10 || mode == 11) {
             if (native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB)
                     != TAIYIN_STATUS_OK) return 14;
             SolarEclipseWhere out;

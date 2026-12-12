@@ -1,4 +1,4 @@
-//! Circular-limb global solver from Taiyin's lunar_eclipse_search.cpp.
+//! Global solver from Taiyin's lunar_eclipse_search.cpp.
 
 use super::{
     dot, Boundary, Error, JulianDate, LunarEclipseContacts, LunarEclipseKind, Shadow, Vec3,
@@ -267,6 +267,11 @@ fn cubic(coeff: [f64; 4], offset: f64) -> f64 {
     coeff[0] + x * (coeff[1] + x * (coeff[2] + x * coeff[3]))
 }
 
+fn cubic_derivative(coeff: [f64; 4], offset: f64) -> f64 {
+    let x = offset / ELEMENT_HALF_SPAN;
+    (coeff[1] + x * (2.0 * coeff[2] + 3.0 * x * coeff[3])) / ELEMENT_HALF_SPAN
+}
+
 impl ShadowElements {
     fn fit(
         maximum: JulianDate,
@@ -276,11 +281,7 @@ impl ShadowElements {
         let offsets_days = std::array::from_fn(|i| -ELEMENT_HALF_SPAN + spacing * i as f64);
         let mut elements = Self {
             offsets_days,
-            samples: [Shadow {
-                transverse_km: [0.0; 3],
-                penumbra_km: 0.0,
-                umbra_km: 0.0,
-            }; ELEMENT_COUNT],
+            samples: [Shadow::default(); ELEMENT_COUNT],
             q: [[0.0; 4]; 3],
             radius: [[0.0; 4]; 3],
         };
@@ -303,6 +304,24 @@ impl ShadowElements {
         let q = self.q.map(|c| cubic(c, offset));
         let radius = cubic(self.radius[boundary.index()], offset);
         dot(q, q) - radius * radius
+    }
+
+    fn refine_tll1(&self, boundary: Boundary, offset: f64, exact: Shadow) -> Result<f64, Error> {
+        let q = self.q.map(|c| cubic(c, offset));
+        let velocity = self.q.map(|c| cubic_derivative(c, offset));
+        let coeff = self.radius[boundary.index()];
+        let radius = cubic(coeff, offset);
+        let radius_rate = cubic_derivative(coeff, offset);
+        let derivative = 2.0 * dot(q, velocity) - 2.0 * radius * radius_rate;
+        let residual = exact.residual(boundary);
+        if !residual.is_finite() || !derivative.is_finite() || derivative.abs() < 1.0e-12 {
+            return Err(Error::LunarLimbContactDidNotConverge);
+        }
+        let correction = -residual / derivative;
+        if !correction.is_finite() || correction.abs() > 30.0 / DAY_SECONDS {
+            return Err(Error::LunarLimbContactDidNotConverge);
+        }
+        Ok(offset + correction)
     }
 
     fn solve(&self, boundary: Boundary, later: bool) -> Option<f64> {
@@ -349,6 +368,7 @@ impl ShadowElements {
 pub(super) fn solve_contacts(
     maximum: JulianDate,
     kind: LunarEclipseKind,
+    tll1: bool,
     at: &mut impl FnMut(JulianDate) -> Result<Shadow, Error>,
 ) -> Result<LunarEclipseContacts, Error> {
     let elements = ShadowElements::fit(maximum, at)?;
@@ -367,6 +387,10 @@ pub(super) fn solve_contacts(
                 .and_then(|m| m.solve(boundary, later))
                 .ok_or(Error::LunarEclipseDidNotConverge)?
         };
+        if tll1 {
+            let exact = at(shift_days(maximum, dt)?)?;
+            return shift_days(maximum, elements.refine_tll1(boundary, dt, exact)?);
+        }
         shift_days(maximum, dt)
     };
     let p1 = contact(Boundary::Penumbra, false)?;
@@ -411,10 +435,11 @@ mod tests {
                 transverse_km: [50_000.0 * t + 500.0 * t * t * t, 500.0, 100.0],
                 penumbra_km: 8000.0 + 40.0 * t,
                 umbra_km: 4500.0 + 10.0 * t,
+                ..Shadow::default()
             })
         };
         let mut samples = Vec::new();
-        let contacts = solve_contacts(maximum, LunarEclipseKind::Total, &mut |tt| {
+        let contacts = solve_contacts(maximum, LunarEclipseKind::Total, false, &mut |tt| {
             samples.push(tt);
             geometry(tt)
         })
@@ -442,13 +467,14 @@ mod tests {
     fn missing_cubic_bracket_samples_linear_motion_once() {
         let maximum = JulianDate::from_parts(2_451_545, 0.5).unwrap();
         let mut samples = Vec::new();
-        let contacts = solve_contacts(maximum, LunarEclipseKind::Penumbral, &mut |tt| {
+        let contacts = solve_contacts(maximum, LunarEclipseKind::Penumbral, false, &mut |tt| {
             samples.push(tt);
             let t = tt.seconds_since(maximum) / DAY_SECONDS;
             Ok(Shadow {
                 transverse_km: [20_000.0 * t, 0.0, 0.0],
                 penumbra_km: 6000.0 - MOON_RADIUS_KM,
                 umbra_km: 0.0,
+                ..Shadow::default()
             })
         })
         .unwrap();
@@ -465,7 +491,7 @@ mod tests {
     fn failed_fitting_sample_propagates_without_trying_linear_motion() {
         let maximum = JulianDate::from_parts(2_451_545, 0.5).unwrap();
         let mut calls = 0;
-        let result = solve_contacts(maximum, LunarEclipseKind::Penumbral, &mut |_| {
+        let result = solve_contacts(maximum, LunarEclipseKind::Penumbral, false, &mut |_| {
             calls += 1;
             Err(Error::OutOfCoverage(MOON))
         });

@@ -1,7 +1,8 @@
 //! Taiyin's next/previous lunar occultation search for stars and bodies.
-//! This is the smooth 1737.4 km limb branch, with no visibility clipping.
+//! Smooth 1737.4 km limb by default, with no visibility clipping.
 
 mod ground_track;
+mod limb;
 mod visibility;
 pub use ground_track::{
     LunarOccultationGroundTrack, LunarOccultationLimitPair, LunarOccultationPolygon,
@@ -15,9 +16,9 @@ pub use visibility::{
 
 use std::f64::consts::{PI, TAU};
 
-use crate::frames::dot;
+use crate::frames::{dot, Vector};
 use crate::{
-    ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate, StarAstrometry,
+    ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate, LunarLimbModel, StarAstrometry,
     MOON_MEAN_RADIUS_KM,
 };
 
@@ -111,7 +112,7 @@ pub enum OccultationCentrality {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LunarStarOccultation {
-    /// Minimum center separation, not midway between the contacts.
+    /// Minimum separation, or maximum overlap margin when using TLL1.
     pub maximum_ut1: JulianDate,
     pub ingress_ut1: JulianDate,
     pub egress_ut1: JulianDate,
@@ -143,6 +144,7 @@ pub enum LunarBodyOccultationKind {
 pub struct LunarBodyOccultation {
     pub body_id: i32,
     pub kind: LunarBodyOccultationKind,
+    /// Minimum separation, or maximum overlap margin when using TLL1.
     pub maximum_ut1: JulianDate,
     pub contacts: LunarBodyOccultationContacts,
     pub separation_rad: f64,
@@ -316,6 +318,8 @@ struct Sample {
     radius: f64,
     target_radius: f64,
     separation_acceleration: f64,
+    directions: [Vector; 2],
+    ranges_km: [f64; 2],
 }
 
 impl Sample {
@@ -495,6 +499,7 @@ fn contact(
     maximum: Sample,
     direction: f64,
     boundary: Boundary,
+    with_limb: bool,
     sample: &mut impl FnMut(JulianDate) -> Result<Sample, Error>,
     iterations: &mut u32,
 ) -> Result<JulianDate, Error> {
@@ -517,7 +522,7 @@ fn contact(
                 }
                 let t = shift(maximum.t, direction * trial)?;
                 if sample(t)?.contact_margin(boundary) <= 0.0 {
-                    return solve_contact(inside_t, t, boundary, sample, iterations);
+                    return solve_contact(inside_t, t, boundary, with_limb, sample, iterations);
                 }
                 inside_t = t;
                 offset = trial + CONTACT_STEP;
@@ -528,7 +533,7 @@ fn contact(
     while offset <= SEED_WINDOW + 1.0e-12 {
         let t = shift(maximum.t, direction * offset)?;
         if sample(t)?.contact_margin(boundary) <= 0.0 {
-            return solve_contact(inside_t, t, boundary, sample, iterations);
+            return solve_contact(inside_t, t, boundary, with_limb, sample, iterations);
         }
         inside_t = t;
         offset += CONTACT_STEP;
@@ -540,6 +545,7 @@ fn solve_contact(
     inside_t: JulianDate,
     outside_t: JulianDate,
     boundary: Boundary,
+    with_limb: bool,
     sample: &mut impl FnMut(JulianDate) -> Result<Sample, Error>,
     iterations: &mut u32,
 ) -> Result<JulianDate, Error> {
@@ -549,7 +555,7 @@ fn solve_contact(
     if margin(inside) < 0.0 || margin(outside) > 0.0 {
         return Err(Error::LunarOccultationDidNotConverge);
     }
-    for _ in 0..64 {
+    for i in 0..64 {
         let width = days_between(inside.t, outside.t);
         if width.abs() <= CONTACT_TOLERANCE {
             break;
@@ -572,10 +578,22 @@ fn solve_contact(
             None => shift(lo, 0.5 * days_between(lo, hi))?,
         };
         let s = sample(t)?;
-        if margin(s) >= 0.0 {
+        let sample_margin = margin(s);
+        if sample_margin >= 0.0 {
             inside = s;
         } else {
             outside = s;
+        }
+        if with_limb && i < 4 {
+            if let Some(newton) =
+                limb::contact_newton(s, lo, hi, inside.t, outside.t, boundary, sample)?
+            {
+                if margin(newton) >= 0.0 {
+                    inside = newton;
+                } else {
+                    outside = newton;
+                }
+            }
         }
         *iterations += 1;
     }
@@ -610,6 +628,8 @@ impl Ephemeris {
             radius: (MOON_MEAN_RADIUS_KM / m.range_km).asin(),
             target_radius: (radius_km / s.range_km).asin(),
             separation_acceleration: f64::NAN,
+            directions: [m.direction, s.direction],
+            ranges_km: [m.range_km, s.range_km],
         })
     }
 
@@ -633,8 +653,8 @@ impl Ephemeris {
 
     /// Same search at the specified observer. The result is geometric even
     /// below the horizon; darkness and visibility filtering belong to a
-    /// separate calculation. Like Taiyin's UT1 site path, it does not use a
-    /// lunar topography model or accept explicit Earth orientation offsets.
+    /// separate calculation. This entry point uses the circular lunar limb
+    /// and does not accept explicit Earth orientation offsets.
     pub fn search_local_lunar_star_occultation_ut1(
         &mut self,
         star: StarAstrometry,
@@ -704,7 +724,7 @@ impl Ephemeris {
         options: StarOccultationOptions,
         filter: LunarOccultationFilter,
     ) -> Result<OccultationSearch, Error> {
-        self.search_occultation(Target::Star(star), start, observer, options, filter)
+        self.search_occultation(Target::Star(star), start, observer, options, filter, None)
             .map(|s| s.map_event(star_event))
     }
 
@@ -724,6 +744,54 @@ impl Ephemeris {
             observer,
             options,
             filter,
+            None,
+        )
+    }
+
+    /// Filtered star occultation with explicit TLL1 topography. With `None`
+    /// for the observer, the view is geocentric. TLL1 is used only for the
+    /// overlap maximum and the contacts, not for the conjunction seed or
+    /// visibility. Model errors are returned without a circular-limb retry.
+    pub fn search_lunar_star_occultation_ut1_with_limb(
+        &mut self,
+        star: StarAstrometry,
+        start: JulianDate,
+        observer: Option<GeodeticObserver>,
+        options: StarOccultationOptions,
+        filter: LunarOccultationFilter,
+        limb: &LunarLimbModel,
+    ) -> Result<OccultationSearch, Error> {
+        self.search_occultation(
+            Target::Star(star),
+            start,
+            observer,
+            options,
+            filter,
+            Some(limb),
+        )
+        .map(|s| s.map_event(star_event))
+    }
+
+    /// As [`Self::search_lunar_star_occultation_ut1_with_limb`] for a body
+    /// with an explicitly supplied spherical target radius, in km.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_lunar_body_occultation_ut1_with_limb(
+        &mut self,
+        body_id: i32,
+        target_radius_km: f64,
+        start: JulianDate,
+        observer: Option<GeodeticObserver>,
+        options: BodyOccultationOptions,
+        filter: LunarOccultationFilter,
+        limb: &LunarLimbModel,
+    ) -> Result<BodyOccultationSearch, Error> {
+        self.search_occultation(
+            Target::body(body_id, target_radius_km)?,
+            start,
+            observer,
+            options,
+            filter,
+            Some(limb),
         )
     }
 
@@ -734,6 +802,7 @@ impl Ephemeris {
         observer: Option<GeodeticObserver>,
         options: StarOccultationOptions,
         filter: LunarOccultationFilter,
+        lunar_limb: Option<&LunarLimbModel>,
     ) -> Result<BodyOccultationSearch, Error> {
         if let Some(site) = observer {
             site.validate()?;
@@ -820,6 +889,19 @@ impl Ephemeris {
                 } else {
                     minimize_body(a, b, &mut |t| evaluate(self, t), &mut out.iteration_count)?
                 };
+                let mut evaluate = |eph: &mut Self, t| {
+                    let smooth = evaluate(eph, t)?;
+                    match lunar_limb {
+                        Some(model) => eph.occultation_limb_sample(smooth, model),
+                        None => Ok(smooth),
+                    }
+                };
+                let max = if let Some(model) = lunar_limb {
+                    let corrected = self.occultation_limb_sample(max, model)?;
+                    limb::maximize_margin(corrected, max, a, b, model, &mut |t| evaluate(self, t))?
+                } else {
+                    max
+                };
                 if direction * days_between(start, max.t) > 0.0 && max.margin() >= 0.0 {
                     let (kind, grazing) =
                         max.kind_and_grazing().ok_or(Error::UndefinedDirection)?;
@@ -837,6 +919,7 @@ impl Ephemeris {
                         max,
                         -1.0,
                         Boundary::Outer,
+                        lunar_limb.is_some(),
                         &mut evaluate,
                         &mut out.iteration_count,
                     )?;
@@ -844,6 +927,7 @@ impl Ephemeris {
                         max,
                         1.0,
                         Boundary::Outer,
+                        lunar_limb.is_some(),
                         &mut evaluate,
                         &mut out.iteration_count,
                     )?;
@@ -854,6 +938,7 @@ impl Ephemeris {
                                 max,
                                 -1.0,
                                 Boundary::Inner,
+                                lunar_limb.is_some(),
                                 &mut evaluate,
                                 &mut out.iteration_count,
                             )?),
@@ -861,6 +946,7 @@ impl Ephemeris {
                                 max,
                                 1.0,
                                 Boundary::Inner,
+                                lunar_limb.is_some(),
                                 &mut evaluate,
                                 &mut out.iteration_count,
                             )?),
@@ -951,6 +1037,8 @@ mod tests {
                 radius: 0.0026,
                 target_radius: 0.0,
                 separation_acceleration: f64::NAN,
+                directions: [[0.0; 3]; 2],
+                ranges_km: [0.0; 2],
             })
         };
         let mut iterations = 0;
@@ -967,6 +1055,7 @@ mod tests {
                 max,
                 direction,
                 Boundary::Outer,
+                false,
                 &mut sample,
                 &mut iterations,
             )
@@ -986,6 +1075,8 @@ mod tests {
                 radius: 0.003,
                 target_radius: 0.0004,
                 separation_acceleration: f64::NAN,
+                directions: [[0.0; 3]; 2],
+                ranges_km: [0.0; 2],
             })
         };
         let mut iterations = 0;
@@ -1003,8 +1094,15 @@ mod tests {
             (Boundary::Inner, 0.04),
         ] {
             for direction in [-1.0, 1.0] {
-                let crossing =
-                    contact(max, direction, boundary, &mut sample, &mut iterations).unwrap();
+                let crossing = contact(
+                    max,
+                    direction,
+                    boundary,
+                    false,
+                    &mut sample,
+                    &mut iterations,
+                )
+                .unwrap();
                 assert!((days_between(t, crossing) - direction * root).abs() < 1.0e-9);
             }
         }

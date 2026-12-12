@@ -651,6 +651,14 @@ chronological order. `solve_lunar_eclipse_at_tt(near)` or its `_ut1` variant
 checks just the Meeus lunation selected by a date close to the expected event;
 it returns `None` when that lunation has no eclipse.
 
+For a subset of types, pass `&[LunarEclipseKind::Total]` (or another slice) to
+`search_lunar_eclipse_tt_with_filter(start, end, direction, kinds)` or
+`search_lunar_eclipses_tt_with_filter(start, end, kinds)`. Both have UT1
+variants; an empty slice accepts all types. `EclipseSearchDirection::Previous`
+scans from `end` toward `start`, using `[start, end)` so a returned maximum
+can be reused as the next upper bound. `Next` uses `(start, end]`, and the
+batch query includes both endpoints and returns results in time order.
+
 This follows Taiyin's global circular-limb solver. Meeus screens and seeds
 candidate lunations; apparent Sun/Moon positions refine greatest eclipse.
 Five samples in the true ecliptic of date fit cubic shadow elements used
@@ -660,6 +668,27 @@ NASA Danjon shadow enlargement and 1737.4 km mean lunar radius are unchanged.
 Contacts can fall outside the search interval. If a required sample is
 outside the loaded ephemeris's coverage, the search returns an error.
 For observer-dependent visibility, use the local APIs below.
+
+For topographic contacts of a specific lunation, explicitly load a TLL1 grid
+and pass it to the solver (no implicit lookup):
+
+```rust
+use rust_eph::{JulianDate, LunarLimbModel};
+
+let limb = LunarLimbModel::load_tll1("kaguya_lalt_16ppd.tll1")?;
+let near = JulianDate::from_parts(2_460_926, 0.25)?;
+let eclipse = eph.solve_lunar_eclipse_at_tt_with_limb(near, &limb)?;
+```
+
+`solve_lunar_eclipse_at_ut1_with_limb` is the UT1 equivalent. TLL1 changes the
+contact radii and can change the kind of a grazing eclipse. Greatest eclipse
+and the reported magnitudes retain their usual definitions. A libration
+outside the loaded grid is an error, not a switch back to the circular limb.
+The same applies if the fitted contact cannot be refined within Taiyin's
+30-second correction limit. Existing search methods still use the circular
+limb; to get local visibility for a corrected event, pass its result to
+`local_lunar_eclipse_visibility_tt` or `local_lunar_eclipse_visibility_ut1`.
+The TLL1 data file is supplied by the caller and is not bundled with RustEph.
 
 ### Lunar eclipses at a site
 
@@ -720,6 +749,26 @@ For only the Meeus lunation at a date near an expected eclipse, use
 `solve_solar_eclipse_at_tt(near)` or `solve_solar_eclipse_at_ut1(near)`.
 Neither entry point clips contacts to the requested interval.
 
+Use `search_solar_eclipse_tt_with_filter` for the next or previous match,
+or `search_solar_eclipses_tt_with_filter` for a filtered chronological list.
+Both also have UT1 variants. For example, to find the last central annular
+or hybrid eclipse in a TT window:
+
+```rust,ignore
+let event = eph.search_solar_eclipse_tt_with_filter(
+    start, end, EclipseSearchDirection::Previous,
+    SolarEclipseFilter {
+        kinds: &[SolarEclipseKind::Annular, SolarEclipseKind::Hybrid],
+        centrality: Some(SolarEclipseCentrality::Central),
+    },
+)?;
+```
+
+Supply `start < end` in either direction. The endpoint rules are the same
+as for lunar eclipses. Centrality is independent of type: a noncentral
+annular or total eclipse is still classified as annular or total, and has
+no shadow-axis contacts. `centrality()` reports this distinction.
+
 The search uses Taiyin's Meeus lunation and eclipse-season filter, then
 seeds the direct solver at the approximate conjunction. The seed does not
 replace the loaded ephemeris. The direct solver follows Taiyin's
@@ -735,6 +784,13 @@ Global solar eclipses use the 1737.4 km mean lunar radius, matching
 Taiyin's default solar model. The total/annular test uses the signed core
 radius at greatest eclipse and at the center-line tangencies, so it can
 detect a short annular phase at the beginning or end of a hybrid eclipse.
+
+To refine the global penumbral contacts P1/P4 with an explicitly loaded
+TLL1 model, use `solve_solar_eclipse_at_tt_with_limb(near, &limb)` or
+`solve_solar_eclipse_at_ut1_with_limb`. The solver finds the tangent on the
+WGS84 ellipsoid using the directional lunar radius. C1/C4 (shadow-axis
+contacts) do not change. Range searches, geographic limits and maps still
+use the circular limb.
 
 ## Solar eclipse paths
 
@@ -856,6 +912,14 @@ not clip rings into separate antimeridian-safe polygons. It keeps the
 circular lunar limb and the ephemeris already loaded by the caller.
 
 ## Solar eclipse at a site
+
+For an explicitly selected eclipse, `solve_local_solar_eclipse_tt_with_limb`
+and `solve_local_solar_eclipse_ut1_with_limb` accept a `&LunarLimbModel` after
+the observer. They refine the local maximum time and contacts. Annular
+inner contacts use the limb opposite the Sun; the outer contacts and total
+inner contacts use the limb facing the Sun. The reported magnitude,
+obscuration and kind still use smooth discs at the refined maximum, as in
+Taiyin. Local range searches remain circular-limb calculations.
 
 Pass a nearby global maximum to `solve_local_solar_eclipse_ut1` (or use the
 `_tt` variant with a TT seed). The result includes the site's own maximum,
@@ -1057,7 +1121,7 @@ or `search_local_lunar_star_occultation_ut1`. The geocentric search tests
 the apparent disks from Earth's center, not from a point anywhere on Earth.
 The local search takes a WGS84 site; it returns the geometric event even if
 part or all of it is below the horizon. It does not use polar motion,
-refraction, terrain, or a lunar limb-topography file.
+refraction, or terrain. These entry points use a circular lunar limb.
 
 ```rust,ignore
 use rust_eph::{GeodeticObserver, JulianDate, StarOccultationOptions};
@@ -1112,6 +1176,15 @@ are **ORed**: selecting `total` and `central` accepts any event in either catego
 An empty filter accepts all events. The observer argument is `None` for the
 geocentric view or `Some(site)` for a local event. `one_candidate` still stops
 after the first conjunction, even if a filter rejects the event there.
+
+To account for lunar topography, load a TLL1 file once and pass it to
+`search_lunar_star_occultation_ut1_with_limb` or
+`search_lunar_body_occultation_ut1_with_limb` after the filter. These use the
+same conjunction seed, then maximize the topographic overlap margin and
+refine the contacts using the direction-dependent lunar radius. A missing
+grid sample is an error; there is no fallback to the circular limb. The
+corrected contact times can be supplied to the existing visibility APIs;
+ground tracks and maps still use the circular limb.
 
 Both event types expose `event.phenomena()` without another ephemeris lookup.
 For the fraction of the target actually covered, use `occulted_fraction` (0–1).

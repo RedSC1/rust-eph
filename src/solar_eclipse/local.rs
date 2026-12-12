@@ -1,4 +1,4 @@
-//! Taiyin's local geometric eclipse solver (circular Sun and Moon limbs).
+//! Taiyin's local geometric eclipse solver (circular lunar limb by default).
 pub(super) mod besselian;
 mod horizon;
 mod search;
@@ -13,9 +13,13 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use super::{CorrectionSample, CorrectionSeries, SolarEclipseKind, DAY, FAILURE};
 use crate::apparent::{AU_KM, ECLIPSE_TARGETS};
 use crate::frames::{dot, Vector};
+use crate::lunar_limb::{limb_direction_toward, view_in_rotated_frame};
 use crate::observer::{WGS84_A_M, WGS84_E2, WGS84_F};
 use crate::rise_set::{MOON_MEAN_RADIUS_KM as MOON_KM, SUN_MEAN_RADIUS_KM as SUN_KM};
-use crate::{EarthRotationCorrections, Ephemeris, Error, GeodeticObserver, JulianDate};
+use crate::{
+    ApparentFrame, EarthRotationCorrections, Ephemeris, Error, GeodeticObserver, JulianDate,
+    LunarLimbModel,
+};
 use besselian::{BesselianSite, Polynomial};
 
 const EARTH_KM: f64 = WGS84_A_M / 1000.0;
@@ -342,6 +346,29 @@ fn geometry(eph: &mut Ephemeris, site: &Site, tt: JulianDate) -> Result<LocalGeo
     station_geometry_at(eph, site, tt, ut1)
 }
 
+fn contact_geometry(
+    eph: &mut Ephemeris,
+    site: &Site,
+    tt: JulianDate,
+    inner: bool,
+    limb: Option<&LunarLimbModel>,
+) -> Result<LocalGeometry, Error> {
+    let mut geo = geometry(eph, site, tt)?;
+    if let Some(model) = limb {
+        // C++ selects the opposite limb only for annular inner contacts,
+        // using the smooth radius ratio to choose the direction.
+        let toward = limb_direction_toward(geo.moon, geo.sun, inner && geo.mr < geo.sr)?;
+        let to_body = eph.lunar_limb_to_body_at(tt, ApparentFrame::TrueEquatorOfDate)?;
+        let view = view_in_rotated_frame(to_body, geo.moon.map(|x| -x), toward)?;
+        let radius_km = model.radius_m(view)? / 1000.0;
+        if !radius_km.is_finite() || radius_km <= 0.0 {
+            return Err(Error::InvalidLunarLimbView);
+        }
+        geo.mr = degrees(radius_km.atan2(norm(geo.moon)));
+    }
+    Ok(geo)
+}
+
 fn refine_maximum(
     mut t: JulianDate,
     mut magnitude: impl FnMut(JulianDate) -> Result<f64, Error>,
@@ -375,8 +402,13 @@ fn refine_peak(
     eph: &mut Ephemeris,
     site: &Site,
     seed: JulianDate,
+    limb: Option<&LunarLimbModel>,
 ) -> Result<Option<LocalPeak>, Error> {
-    let maximum = refine_maximum(seed, |tt| Ok(geometry(eph, site, tt)?.overlap_magnitude()))?;
+    let maximum = refine_maximum(seed, |tt| {
+        Ok(contact_geometry(eph, site, tt, false, limb)?.overlap_magnitude())
+    })?;
+    // Taiyin uses the topographic margin for the maximum time but reports
+    // magnitude, obscuration and kind from smooth discs at that time.
     let peak = geometry(eph, site, maximum)?;
     let magnitude = peak.magnitude();
     if magnitude <= 0.0 {
@@ -495,10 +527,11 @@ fn complete_contacts(
     site: &Site,
     peak: &LocalPeak,
     polynomial: &Polynomial,
+    limb: Option<&LunarLimbModel>,
 ) -> Result<LocalSolarEclipse, Error> {
     let mut solve_pair = |inner| {
         let (before, after) = polynomial.contact_seeds(site.besselian(), peak.maximum, inner)?;
-        let mut scalar = |tt| Ok(geometry(eph, site, tt)?.contact(inner));
+        let mut scalar = |tt| Ok(contact_geometry(eph, site, tt, inner, limb)?.contact(inner));
         let before = refine_contact(before, inner, &mut scalar)?;
         let after = refine_contact(after, inner, &mut scalar)?;
         Ok::<_, Error>((before, after))
@@ -570,12 +603,21 @@ impl Ephemeris {
         seed: JulianDate,
         observer: GeodeticObserver,
     ) -> Result<Option<LocalSolarEclipse>, Error> {
+        self.solve_local_solar_eclipse(seed, observer, None)
+    }
+
+    fn solve_local_solar_eclipse(
+        &mut self,
+        seed: JulianDate,
+        observer: GeodeticObserver,
+        limb: Option<&LunarLimbModel>,
+    ) -> Result<Option<LocalSolarEclipse>, Error> {
         let site = Site::new(observer)?;
         let besselian_site = site.besselian();
         let polynomial =
             Polynomial::fit(seed, |tt| Ok((exact_pair(self, tt)?, gast_at(self, tt)?)))?;
         let local_seed = polynomial.maximum_seed(besselian_site)?;
-        let Some(peak) = refine_peak(self, &site, local_seed)? else {
+        let Some(peak) = refine_peak(self, &site, local_seed, limb)? else {
             return Ok(None);
         };
 
@@ -587,7 +629,7 @@ impl Ephemeris {
                 Ok((series.at(tt)?, gast_at(series.eph, tt)?))
             })?
         };
-        complete_contacts(self, &site, &peak, &contacts).map(Some)
+        complete_contacts(self, &site, &peak, &contacts, limb).map(Some)
     }
 
     /// Same geometric solve as [`Self::solve_local_solar_eclipse_tt`], with
@@ -597,8 +639,17 @@ impl Ephemeris {
         seed: JulianDate,
         observer: GeodeticObserver,
     ) -> Result<Option<LocalSolarEclipse>, Error> {
+        self.solve_local_solar_eclipse_in_ut1(seed, observer, None)
+    }
+
+    fn solve_local_solar_eclipse_in_ut1(
+        &mut self,
+        seed: JulianDate,
+        observer: GeodeticObserver,
+        limb: Option<&LunarLimbModel>,
+    ) -> Result<Option<LocalSolarEclipse>, Error> {
         let tt = self.ut1_to_tt(seed)?;
-        let Some(mut e) = self.solve_local_solar_eclipse_tt(tt, observer)? else {
+        let Some(mut e) = self.solve_local_solar_eclipse(tt, observer, limb)? else {
             return Ok(None);
         };
         e.maximum = self.tt_to_ut1(e.maximum)?;
@@ -607,6 +658,29 @@ impl Ephemeris {
         e.contacts.c3 = e.contacts.c3.map(|t| self.tt_to_ut1(t)).transpose()?;
         e.contacts.c4 = self.tt_to_ut1(e.contacts.c4)?;
         Ok(Some(e))
+    }
+
+    /// As [`Self::solve_local_solar_eclipse_tt`], using an explicit TLL1
+    /// model to refine the maximum time and contacts. The reported kind,
+    /// magnitude and obscuration still use smooth discs at the new maximum.
+    /// Model coverage errors are not retried with a circular limb.
+    pub fn solve_local_solar_eclipse_tt_with_limb(
+        &mut self,
+        seed: JulianDate,
+        observer: GeodeticObserver,
+        limb: &LunarLimbModel,
+    ) -> Result<Option<LocalSolarEclipse>, Error> {
+        self.solve_local_solar_eclipse(seed, observer, Some(limb))
+    }
+
+    /// As [`Self::solve_local_solar_eclipse_tt_with_limb`], with UT1 times.
+    pub fn solve_local_solar_eclipse_ut1_with_limb(
+        &mut self,
+        seed: JulianDate,
+        observer: GeodeticObserver,
+        limb: &LunarLimbModel,
+    ) -> Result<Option<LocalSolarEclipse>, Error> {
+        self.solve_local_solar_eclipse_in_ut1(seed, observer, Some(limb))
     }
 }
 
