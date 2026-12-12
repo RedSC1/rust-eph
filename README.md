@@ -813,13 +813,14 @@ println!("{:.6}°, {:.8}°/day", mercury.longitude_rad.to_degrees(), rate.to_deg
 
 The sidereal longitude is the true tropical longitude minus the true
 ayanamsha; latitude, distance and light time are unchanged. The rate uses
-the centered apparent-position stencil with the ayanamsha recomputed at
-each sample. A negative rate denotes retrograde motion, and both the TT and
-UT1 entry points return radians per TT day. Use the corresponding `_tt`
-methods when the instant is already in TT.
+native apparent velocity at reception, with a centered difference only for
+the sidereal frame (TT ±0.001 day). A negative rate denotes retrograde motion.
+Both the TT and UT1 entry points return radians per TT day. Use the
+corresponding `_tt` methods when the instant is already in TT.
 
 These methods return `Result<T, Error>`, not numeric status flags. A failed
-position, unavailable sample, or invalid reference offset returns an error.
+position, unavailable stellar anchor sample, or invalid reference offset
+returns an error.
 No fixed reference plane or automatic fallback is provided by these APIs.
 
 ## Fixed stars
@@ -1492,8 +1493,8 @@ before and after a station and the Sun crossing 0°:
 
 | Reference | Max longitude difference | Max latitude difference | Max range difference | Max longitude-rate difference |
 | --- | ---: | ---: | ---: | ---: |
-| Taiyin, same DE441 SPK | 1.82 × 10⁻⁸″ | 1.60 × 10⁻⁸″ | 2.87 mm | 1.04 × 10⁻⁸ deg/day |
-| Swiss 3.00.00, native files and star catalog | 0.0439″ | 0.000532″ | 15.8 km | 5.31 × 10⁻⁷ deg/day |
+| Taiyin, same DE441 SPK | 1.82 × 10⁻⁸″ | 1.60 × 10⁻⁸″ | 2.87 mm | 2.91 × 10⁻¹¹ deg/day |
+| Swiss 3.00.01, native files and star catalog | 0.0439″ | 0.000532″ | 15.8 km | 5.31 × 10⁻⁷ deg/day |
 
 The largest Swiss range difference occurred for Neptune at a range of
 4.64 billion km. Differentiating Swiss's longitudes independently also gave

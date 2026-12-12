@@ -403,7 +403,7 @@ impl Ephemeris {
         })
     }
 
-    pub(crate) fn sample_longitude_rate(
+    fn sample_longitude_rate(
         &mut self,
         tt: JulianDate,
         mut direction_at: impl FnMut(&mut Self, JulianDate) -> Result<[f64; 2], Error>,

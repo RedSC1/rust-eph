@@ -3,9 +3,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use rust_eph::{
-    ApparentFrame, Ayanamsha, Ephemeris, Error, HouseSystem, JplRelease, JulianDate,
-};
+use rust_eph::{ApparentFrame, Ayanamsha, Ephemeris, Error, HouseSystem, JplRelease, JulianDate};
 
 const ECLIPTIC: ApparentFrame = ApparentFrame::TrueEclipticOfDate;
 
@@ -302,8 +300,14 @@ fn sidereal_position_and_speed_against_taiyin_and_swiss() {
     );
     let just_covered = edge.add_seconds(5.0).unwrap();
     assert!(eph.sidereal_position_tt(10, just_covered, Lahiri).is_ok());
+    // The rate needs the apparent Sun once, not neighboring apparent Sun
+    // positions that would query an emission time outside the SPK.
+    assert!(eph
+        .sidereal_longitude_rate_tt(10, just_covered, Lahiri)
+        .unwrap()
+        .is_finite());
     assert!(matches!(
-        eph.sidereal_longitude_rate_tt(10, just_covered, Lahiri),
+        eph.sidereal_longitude_rate_tt(10, edge.add_seconds(-5.0).unwrap(), Lahiri),
         Err(Error::OutOfCoverage(10))
     ));
 }

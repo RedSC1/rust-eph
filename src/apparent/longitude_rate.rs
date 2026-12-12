@@ -60,26 +60,25 @@ impl Ephemeris {
             ..
         } = self.apparent_first_derivative(target, tt)?;
         let (rotation, rotation_rate, _) = self.true_ecliptic_rotation_with_derivatives(tt)?;
-        let direction = rotation.map(|row| dot(row, u));
-        // du is per second, while the frame rate is per day. The radial
-        // part of velocity cancels from the longitude derivative.
-        let du_per_day = scale(du, 86_400.0);
-        let rate_per_day = add(
-            rotation.map(|row| dot(row, du_per_day)),
-            rotation_rate.map(|row| dot(row, u)),
-        );
-        let [x, y, _] = direction;
-        let [dx, dy, _] = rate_per_day;
-        let rate = (x * dy - y * dx) / (x * x + y * y);
-        if !rate.is_finite() {
-            return Err(Error::UndefinedDirection);
-        }
+        let (direction, rate) = rotate_longitude(u, du, rotation, rotation_rate)?;
         let place = ApparentCartesian {
             direction,
             distance_km: distance,
             light_time_seconds: delay,
         };
         Ok((place.framed(ApparentFrame::TrueEclipticOfDate), rate))
+    }
+
+    pub(crate) fn apparent_longitude_rate_in_frame_tt(
+        &mut self,
+        target: i32,
+        tt: JulianDate,
+        matrix: crate::frames::Matrix,
+        matrix_rate_per_day: crate::frames::Matrix,
+    ) -> Result<f64, Error> {
+        let state = self.apparent_first_derivative(target, tt)?;
+        rotate_longitude(state.unit, state.unit_rate, matrix, matrix_rate_per_day)
+            .map(|(_, rate)| rate)
     }
 
     /// Native geocentric apparent longitude rate in the true ecliptic of
@@ -92,4 +91,27 @@ impl Ephemeris {
         self.apparent_ecliptic_tt_with_longitude_rate(target, tt)
             .map(|(_, rate)| rate)
     }
+}
+
+fn rotate_longitude(
+    u: Vector,
+    du: Vector,
+    rotation: crate::frames::Matrix,
+    rotation_rate: crate::frames::Matrix,
+) -> Result<(Vector, f64), Error> {
+    let direction = rotation.map(|row| dot(row, u));
+    // du is per second, while the frame rate is per day. The radial
+    // part of velocity cancels from the longitude derivative.
+    let du_per_day = scale(du, 86_400.0);
+    let rate_per_day = add(
+        rotation.map(|row| dot(row, du_per_day)),
+        rotation_rate.map(|row| dot(row, u)),
+    );
+    let [x, y, _] = direction;
+    let [dx, dy, _] = rate_per_day;
+    let rate = (x * dy - y * dx) / (x * x + y * y);
+    if !rate.is_finite() {
+        return Err(Error::UndefinedDirection);
+    }
+    Ok((direction, rate))
 }

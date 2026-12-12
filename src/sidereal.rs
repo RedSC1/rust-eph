@@ -3,7 +3,7 @@
 use std::f64::consts::FRAC_PI_6;
 
 use crate::apparent::{correct_apparent_direction, direction, longitude_direction, AU_KM};
-use crate::frames::{dot, mean_ecliptic};
+use crate::frames::{dot, mean_ecliptic, multiply, rz, Matrix};
 use crate::houses::unsigned;
 use crate::time::tdb_from_tt;
 use crate::{
@@ -255,12 +255,21 @@ impl SiderealHouseChart {
 
 impl Ephemeris {
     /// Computes the mean and true offset in the selected of-date frame.
-    /// Stellar anchors require the loaded SPK's Earth and Sun states.
+    /// Stellar anchors require Earth and Sun states from the loaded ephemeris.
     pub fn ayanamsha_tt(
         &mut self,
         tt: JulianDate,
         model: Ayanamsha,
     ) -> Result<AyanamshaOffset, Error> {
+        let mean = self.mean_ayanamsha(tt, model)?;
+        let dpsi = self.of_date_rotations(tt).longitude_nutation_rad;
+        Ok(AyanamshaOffset {
+            mean_rad: unsigned(mean),
+            true_rad: unsigned(mean + dpsi),
+        })
+    }
+
+    fn mean_ayanamsha(&mut self, tt: JulianDate, model: Ayanamsha) -> Result<f64, Error> {
         let precession = self.precession_model();
         let mean = match model.anchor() {
             Anchor::Epoch(anchor) => anchor.mean_offset(tt, precession),
@@ -269,11 +278,7 @@ impl Ephemeris {
         if !mean.is_finite() {
             return Err(Error::InvalidAyanamsha);
         }
-        let dpsi = self.of_date_rotations(tt).longitude_nutation_rad;
-        Ok(AyanamshaOffset {
-            mean_rad: unsigned(mean),
-            true_rad: unsigned(mean + dpsi),
-        })
+        Ok(mean)
     }
 
     /// Computes the same ayanamsha at an instant supplied in UT1.
@@ -315,21 +320,35 @@ impl Ephemeris {
         self.sidereal_position_tt(target, self.ut1_to_tt(ut1)?, model)
     }
 
-    /// Longitude rate in radians per TT day, including the change in ayanamsha.
-    /// Uses the same fixed centered stencil and error policy as tropical
-    /// apparent longitude rate. No angle-wrap jumps or one-sided fallback.
+    /// Native longitude rate in radians per TT day, including the change in
+    /// ayanamsha. As in Taiyin, the apparent velocity is evaluated at TT;
+    /// only the sidereal frame matrix uses a centered derivative at TT ±0.001
+    /// day. A stellar anchor also needs Earth/Sun coverage at those samples.
     pub fn sidereal_longitude_rate_tt(
         &mut self,
         target: i32,
         tt: JulianDate,
         model: Ayanamsha,
     ) -> Result<f64, Error> {
-        self.sample_longitude_rate(tt, |eph, epoch| {
-            let (tropical, ayanamsha) = eph.sidereal_place(target, epoch, model)?;
-            let [x, y] = longitude_direction(tropical.position_km)?;
-            let (s, c) = ayanamsha.true_rad.sin_cos();
-            Ok([c * x + s * y, c * y - s * x])
-        })
+        const STEP_DAYS: f64 = 0.001;
+        let step = STEP_DAYS * 86_400.0;
+        let matrix = self.sidereal_frame(tt, model)?;
+        let before = self.sidereal_frame(tt.add_seconds(-step)?, model)?;
+        let after = self.sidereal_frame(tt.add_seconds(step)?, model)?;
+        let rate = std::array::from_fn(|i| {
+            std::array::from_fn(|j| (after[i][j] - before[i][j]) / (2.0 * STEP_DAYS))
+        });
+        self.apparent_longitude_rate_in_frame_tt(target, tt, matrix, rate)
+    }
+
+    fn sidereal_frame(&mut self, tt: JulianDate, model: Ayanamsha) -> Result<Matrix, Error> {
+        // Same passive frame as Taiyin's eval_sidereal_output_frame: use the
+        // mean ecliptic and mean offset together; no second nutation rotation.
+        let mean = self.mean_ayanamsha(tt, model)?;
+        Ok(multiply(
+            rz(unsigned(mean)),
+            mean_ecliptic(tt, self.precession_model()),
+        ))
     }
 
     /// Same rate, at the instant specified in UT1. The unit remains radians
