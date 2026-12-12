@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{Ephemeris, Error, JplRelease};
+use rust_eph::{Ephemeris, Error, JplRelease};
 
 #[test]
 #[ignore = "needs the full DE441 BSP and a locally built Taiyin oracle"]

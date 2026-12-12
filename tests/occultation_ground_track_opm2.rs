@@ -3,7 +3,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{
+use rust_eph::{
     BodyOccultationOptions, Ephemeris, Error, JplRelease, JulianDate, LunarBodyOccultationKind,
     LunarOccultationTrackPoint, OccultationCentrality, OccultationPlace, Refraction, StarCatalog,
     StarOccultationOptions,

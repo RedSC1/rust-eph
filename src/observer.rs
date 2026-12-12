@@ -94,7 +94,7 @@ pub struct HorizontalPosition {
 
 pub(crate) struct HorizonGeometry {
     pub(crate) position: HorizontalPosition,
-    target_equator: Vector,
+    pub(crate) target_equator: Vector,
     up_equator: Vector,
 }
 

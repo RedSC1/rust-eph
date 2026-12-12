@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{ApparentFrame, Ephemeris, Error, JplRelease, JulianDate};
+use rust_eph::{ApparentFrame, Ephemeris, Error, JplRelease, JulianDate};
 
 const ECLIPTIC: ApparentFrame = ApparentFrame::TrueEclipticOfDate;
 
@@ -89,7 +89,7 @@ fn apparent_longitude_rate_against_taiyin() {
         }
     }
 
-    // Bracket both Mercury stations in April 2024. Refine in Luna and check
+    // Bracket both Mercury stations in April 2024. Refine in RustEph and check
     // Taiyin's rate independently on both sides and at the resulting root.
     for (lo, hi, positive_before) in [
         (2_460_399.5, 2_460_406.5, true),

@@ -3,12 +3,12 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{
+use rust_eph::{
     BodyPhenomena, Ephemeris, Error, JplRelease, JulianDate, MOON_MEAN_RADIUS_KM,
 };
 
 // Use the published Taiyin/Swiss apparent-disc radii for the built-in
-// comparison. Luna itself never looks up a radius from this list.
+// comparison. RustEph itself never looks up a radius from this list.
 const BODIES: [(i32, f64); 10] = [
     (10, 696_000.0),
     (301, 1_737.5),

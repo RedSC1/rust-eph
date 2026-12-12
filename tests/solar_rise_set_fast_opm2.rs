@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use luna_ephemeris::{
+use rust_eph::{
     Disc, Ephemeris, GeodeticObserver, HorizonOptions, JplRelease, JulianDate, Refraction, RiseSet,
     RiseSetOutcome, SUN_MEAN_RADIUS_KM,
 };

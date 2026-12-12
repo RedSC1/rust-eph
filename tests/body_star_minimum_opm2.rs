@@ -3,7 +3,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{ApparentFrame, Ephemeris, Error, JplRelease, JulianDate, StarCatalog};
+use rust_eph::{ApparentFrame, Ephemeris, Error, JplRelease, JulianDate, StarCatalog};
 
 fn required(name: &str) -> PathBuf {
     std::env::var_os(name)

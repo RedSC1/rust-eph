@@ -7,12 +7,15 @@ mod earth_orientation;
 mod event_root;
 mod frame_data;
 mod frames;
+mod heliacal;
+mod heliacal_search;
 mod houses;
 mod iers;
 mod iers_data;
 mod lunar_eclipse;
 mod lunar_events;
 mod lunar_points;
+mod magnitude;
 mod observer;
 mod occultation;
 mod opm2;
@@ -33,6 +36,11 @@ mod time;
 pub use angular_events::{AngularSeparationMinimum, ElongationDirection, GreatestElongation, InnerPlanet};
 pub use apparent::{ApparentPosition, FramedApparentPosition};
 pub use frames::{ApparentFrame, NutationModel, PrecessionModel};
+pub use heliacal::{
+    HeliacalExtinction, HeliacalModel, HeliacalOptions, HeliacalTarget, HeliacalVisibility,
+    HeliacalWeather,
+};
+pub use heliacal_search::{HeliacalEvent, HeliacalEventKind, HeliacalSearchResult};
 pub use houses::{HouseChart, HouseGeometry, HousePosition, HouseSystem};
 pub use lunar_eclipse::{
     LocalLunarEclipse, LocalLunarEclipseContact, LocalLunarEclipseContacts, LunarEclipse,
@@ -167,6 +175,11 @@ pub enum Error {
     InvalidAyanamsha,
     InvalidHouseInput,
     InvalidObserver,
+    InvalidHeliacalOptions,
+    UnsupportedHeliacalMoonlight,
+    MissingVisualMagnitude,
+    UnsupportedMagnitudeTarget(i32),
+    MagnitudeOutsideModel,
     InvalidBodyRadius,
     InvalidOccultationTarget,
     InvalidOccultationRadius,
@@ -223,6 +236,21 @@ impl fmt::Display for Error {
             Self::InvalidHouseInput => f.write_str("invalid house geometry input"),
             Self::InvalidObserver => {
                 f.write_str("invalid WGS84 observer or Earth rotation corrections")
+            }
+            Self::InvalidHeliacalOptions => {
+                f.write_str("invalid heliacal visibility conditions or extinction model")
+            }
+            Self::UnsupportedHeliacalMoonlight => {
+                f.write_str("the selected heliacal model does not calculate moonlight")
+            }
+            Self::MissingVisualMagnitude => {
+                f.write_str("provide a finite visual magnitude for this heliacal target")
+            }
+            Self::UnsupportedMagnitudeTarget(id) => {
+                write!(f, "no built-in apparent magnitude model for target {id}")
+            }
+            Self::MagnitudeOutsideModel => {
+                f.write_str("the phase geometry is outside the apparent magnitude model")
             }
             Self::InvalidBodyRadius => f.write_str("body radius must be finite and positive"),
             Self::InvalidOccultationTarget => {

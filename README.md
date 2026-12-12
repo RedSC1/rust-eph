@@ -1,12 +1,12 @@
-# Luna Ephemeris
+# RustEph
 
-A standalone Rust ephemeris library. Reads explicitly selected DE441 or DE442
-SPK and OPM2 files and evaluates geometric states and geocentric or
-topocentric apparent positions. It has no runtime dependencies or bundled
-ephemeris data.
+A standalone Rust library for JPL DE441/DE442 ephemerides and astronomical
+events. It reads explicit SPK or OPM2 files and calculates apparent positions,
+rise and set, eclipses, lunar occultations, and planetary transits. It has no
+runtime dependencies and does not bundle ephemeris data.
 
 ```rust
-use luna_ephemeris::{Ephemeris, JplRelease};
+use rust_eph::{Ephemeris, JplRelease};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut eph = Ephemeris::load_spk("de441.bsp", JplRelease::De441)?;
@@ -43,7 +43,7 @@ cargo run --release --example state -- /path/to/de441.bsp 4 399 0
 ## Loading OPM2 instead of SPK
 
 ```rust
-use luna_ephemeris::{Ephemeris, JplRelease, JulianDate};
+use rust_eph::{Ephemeris, JplRelease, JulianDate};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut eph = Ephemeris::load_opm2_parts(
@@ -76,7 +76,7 @@ when a direct Earth entry is absent, as in the Taiyin major-body OPM2 products.
 ## TT, UT1 and geocentric apparent position
 
 ```rust
-use luna_ephemeris::{ApparentFrame, Ephemeris, JplRelease, JulianDate};
+use rust_eph::{ApparentFrame, Ephemeris, JplRelease, JulianDate};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut eph = Ephemeris::load_spk("de441.bsp", JplRelease::De441)?;
@@ -156,7 +156,7 @@ coverage is an error.
 ## Topocentric positions and horizontal coordinates
 
 ```rust
-use luna_ephemeris::{ApparentFrame, GeodeticObserver};
+use rust_eph::{ApparentFrame, GeodeticObserver};
 
 let site = GeodeticObserver::wgs84(118.5_f64.to_radians(), 37.5_f64.to_radians(), 20.0);
 let moon = eph.topocentric_ut1(301, ut1, site, ApparentFrame::TrueEclipticOfDate)?;
@@ -177,7 +177,7 @@ and TT are available, pass them directly to `topocentric_at` or
 `horizontal_at`. Optional corrections can be supplied on the same site:
 
 ```rust
-use luna_ephemeris::EarthRotationCorrections;
+use rust_eph::EarthRotationCorrections;
 
 let corrected = GeodeticObserver {
     earth_rotation: EarthRotationCorrections {
@@ -199,7 +199,7 @@ failed light-time iteration returns an error, with no geocentric fallback.
 ## Rise, set and meridian transit
 
 ```rust
-use luna_ephemeris::{Disc, HorizonOptions, Refraction, RiseSet, RiseSetOutcome, TransitKind, SUN_MEAN_RADIUS_KM};
+use rust_eph::{Disc, HorizonOptions, Refraction, RiseSet, RiseSetOutcome, TransitKind, SUN_MEAN_RADIUS_KM};
 
 let end = ut1.add_seconds(86_400.0)?;
 let horizon = HorizonOptions {
@@ -245,7 +245,7 @@ SPK coverage).
   All require local pressure (0 < pressure ≤ 1500 hPa) and temperature
   (−100 ≤ temperature ≤ 100 °C). `Sofa` also takes
   `relative_humidity_percent` (0–100) and `wavelength_micrometer` (optical
-  through 100 µm; radio above). Luna neither infers the weather nor switches
+  through 100 µm; radio above). RustEph neither infers the weather nor switches
   refraction models.
 - The corrections have Taiyin's −1° true-altitude cutoff. Apparent thresholds
   below the value mapped from −1° return `RefractionOutsideModel`, rather than
@@ -267,13 +267,63 @@ SPK coverage).
   such transit in the interval; an undefined meridian or missing SPK is
   an error, not a switch to a different model.
 
+## Twilight visibility
+
+`heliacal_visibility_ut1` estimates whether a target is visible to the naked
+eye at a WGS84 site and one UT1 epoch. It returns the limiting magnitude,
+visibility margin, and the unrefracted target and solar altitudes. The
+Belokrylov 2011 profile is the default; Schaefer 1993 takes an explicit
+extinction measurement or weather and can model moonlight. A measured sky
+background replaces the modeled background, including moonlight.
+
+```rust,ignore
+use rust_eph::{GeodeticObserver, HeliacalOptions, HeliacalTarget, JulianDate};
+
+let ut1 = JulianDate::from_jd(2_460_409.0)?;
+let site = GeodeticObserver::wgs84(0.0, 51.5_f64.to_radians(), 30.0);
+let venus = HeliacalTarget::Body { id: 2, magnitude: None };
+let result = eph.heliacal_visibility_ut1(venus, ut1, site, HeliacalOptions::default())?;
+println!("visible: {}, limiting magnitude: {:.2}", result.visible, result.limiting_magnitude);
+```
+
+The built-in body photometry covers Mercury through Neptune (excluding Earth)
+and Pluto. To evaluate another body, pass its extra-atmospheric visual
+magnitude explicitly. For a
+fixed star, pass ICRF astrometry and magnitude or use
+`HeliacalTarget::catalog_star` with a catalog record that has a magnitude.
+There is no terrain, horizon refraction, or ephemeris fallback. Results are
+model estimates, not guarantees of a sighting.
+
+For dates of first or last visibility, use
+`search_next_heliacal_visibility_ut1` with `HeliacalEventKind::MorningFirst`,
+`MorningLast`, `EveningFirst`, or `EveningLast` and an explicit limit in days:
+
+```rust,ignore
+use rust_eph::HeliacalEventKind;
+
+let result = eph.search_next_heliacal_visibility_ut1(
+    venus, ut1, HeliacalEventKind::MorningFirst, 90.0, site, HeliacalOptions::default(),
+)?;
+if let Some(event) = result.event {
+    println!("Best visibility: {:?}", event.best_ut1);
+}
+```
+
+The search groups windows by UT1 day, between Sun-center altitudes −18° and
+−0.85°. Days without a complete window do not count as invisible and break
+the transition sequence. A last-visibility event reports the last visible
+window, not the following invisible one. `best_ut1` is an optimum within that
+window, not the instant an observer first sees the target. Data must cover the
+preceding day and complete twilight windows even when the reported event is
+inside a shorter requested range.
+
 ## Solar and lunar crossings
 
 Find the first event in an explicit TT or UT1 window. For example, to find
 the March 2024 crossing of solar longitude 0° and the next new Moon:
 
 ```rust
-use luna_ephemeris::{JulianDate, LunarPhase};
+use rust_eph::{JulianDate, LunarPhase};
 
 let start = JulianDate::from_jd(2_460_388.5)?;
 let end = start.add_seconds(35.0 * 86_400.0)?;
@@ -299,7 +349,7 @@ still requires coverage at the corresponding emission epochs.
 ## Planetary longitude events
 
 ```rust
-use luna_ephemeris::{Ephemeris, JplRelease, JulianDate};
+use rust_eph::{Ephemeris, JplRelease, JulianDate};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut eph = Ephemeris::load_opm2_parts(
@@ -337,7 +387,7 @@ evaluation returns an error without changing sources.
 ### Greatest elongation and closest approach
 
 ```rust,ignore
-use luna_ephemeris::InnerPlanet;
+use rust_eph::InnerPlanet;
 
 let elongation = eph.search_greatest_elongation_ut1(InnerPlanet::Mercury, start_ut1, end_ut1)?;
 let closest = eph.search_minimum_angular_separation_tt(4, 5, start_tt, end_tt, 0.5)?;
@@ -372,7 +422,7 @@ for a UT1 search. The loaded ephemeris is not changed.
 ### Osculating orbits, reference points, apsides, and nodes
 
 ```rust,ignore
-use luna_ephemeris::{ApsisKind, ApsisSearchDirection, OrbitFrame};
+use rust_eph::{ApsisKind, ApsisSearchDirection, OrbitFrame};
 
 let mars = eph.osculating_orbit_tt(4, tt, OrbitFrame::J2000Ecliptic)?;
 let points = eph.orbit_reference_points_tt(4, tt, OrbitFrame::J2000Ecliptic)?;
@@ -399,7 +449,7 @@ These operations also have `_ut1` variants. Missing coverage remains an error;
 an apsis search with no bracketed event in its local scan returns `None`.
 
 ```rust,ignore
-use luna_ephemeris::{OrbitFrame, OrbitNodeKind, OrbitalSearchDirection};
+use rust_eph::{OrbitFrame, OrbitNodeKind, OrbitalSearchDirection};
 
 let crossing = eph.search_body_plane_node_tt(
     301, OrbitNodeKind::Ascending, tt,
@@ -416,7 +466,7 @@ a bracket returns an error. Neither case switches ephemeris source.
 ## Mercury and Venus transits
 
 ```rust,ignore
-use luna_ephemeris::{InnerPlanet, SolarTransitOptions};
+use rust_eph::{InnerPlanet, SolarTransitOptions};
 
 let event = eph.search_solar_transit_ut1(
     InnerPlanet::Mercury, start, SolarTransitOptions::default(),
@@ -444,7 +494,7 @@ Search for the first eclipse whose greatest phase falls in `(start, end]`.
 For example, to find the September 2025 total lunar eclipse:
 
 ```rust
-use luna_ephemeris::JulianDate;
+use rust_eph::JulianDate;
 
 let start = JulianDate::from_jd(2_460_924.5)?;
 let end = JulianDate::from_jd(2_460_928.5)?;
@@ -478,7 +528,7 @@ have a global result, pass it to `local_lunar_eclipse_visibility_ut1` (or
 `_tt`) to get visibility without searching again.
 
 ```rust
-use luna_ephemeris::{GeodeticObserver, JulianDate, Refraction};
+use rust_eph::{GeodeticObserver, JulianDate, Refraction};
 
 let london = GeodeticObserver::wgs84((-0.1276_f64).to_radians(), 51.5072_f64.to_radians(), 15.0);
 let start = JulianDate::from_jd(2_460_924.5)?;
@@ -633,7 +683,7 @@ Pass a nearby global maximum to `solve_local_solar_eclipse_ut1` (or use the
 C1/C4 for the outer contacts and C2/C3 for the inner contacts when present.
 
 ```rust
-use luna_ephemeris::{Ephemeris, GeodeticObserver, JplRelease, JulianDate};
+use rust_eph::{Ephemeris, GeodeticObserver, JplRelease, JulianDate};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut eph = Ephemeris::load_opm2_parts(
@@ -682,7 +732,7 @@ LOD, or irregular lunar limb corrections.
 ## Tropical houses
 
 ```rust
-use luna_ephemeris::{ApparentFrame, Ephemeris, HouseSystem, JplRelease, JulianDate};
+use rust_eph::{ApparentFrame, Ephemeris, HouseSystem, JplRelease, JulianDate};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut eph = Ephemeris::load_spk("de441.bsp", JplRelease::De441)?;
@@ -710,7 +760,7 @@ house numbers start at 1. The chart includes ASC, MC, Vertex and East Point.
 
 All 14 return cusp longitudes when defined; cusp-arc interpolation is also
 available for any ordered chart. The two position methods are intentionally
-separate. For Sripati, Luna measures the actual cusp arcs rather than using
+separate. For Sripati, RustEph measures the actual cusp arcs rather than using
 the different shortcut in Swiss's `swe_house_pos()`.
 
 No fallback: Placidus and Koch cusp requests at or beyond the polar circle
@@ -722,7 +772,7 @@ approximation from Taiyin was not ported.
 ## Sidereal positions, houses and ayanamsha
 
 ```rust
-use luna_ephemeris::{Ayanamsha, HouseSystem, JulianDate};
+use rust_eph::{Ayanamsha, HouseSystem, JulianDate};
 
 let chart = eph.sidereal_houses_ut1(ut1, longitude, latitude, HouseSystem::WholeSign, Ayanamsha::Lahiri)?;
 println!("First cusp: {}°", chart.cusps_rad[0].to_degrees());
@@ -754,7 +804,7 @@ zodiac or change the behavior of `houses_ut1` or `houses_tt`.
 Use the same `Ayanamsha` for a geocentric apparent position and longitude rate:
 
 ```rust
-use luna_ephemeris::Ayanamsha;
+use rust_eph::Ayanamsha;
 
 let mercury = eph.sidereal_position_ut1(199, ut1, Ayanamsha::Lahiri)?;
 let rate = eph.sidereal_longitude_rate_ut1(199, ut1, Ayanamsha::Lahiri)?;
@@ -775,11 +825,11 @@ No fixed reference plane or automatic fallback is provided by these APIs.
 ## Fixed stars
 
 Load a TSC1 v1 catalog, such as Taiyin's `stars-bright-v5.tsc1` lite catalog,
-then look up a canonical ID or alias. Luna neither bundles a catalog nor
+then look up a canonical ID or alias. RustEph neither bundles a catalog nor
 searches for one.
 
 ```rust
-use luna_ephemeris::{ApparentFrame, Ephemeris, JplRelease, JulianDate, StarCatalog};
+use rust_eph::{ApparentFrame, Ephemeris, JplRelease, JulianDate, StarCatalog};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut eph = Ephemeris::load_opm2_parts(
@@ -821,7 +871,7 @@ part or all of it is below the horizon. It does not use polar motion,
 refraction, terrain, or a lunar limb-topography file.
 
 ```rust,ignore
-use luna_ephemeris::{GeodeticObserver, JulianDate, StarOccultationOptions};
+use rust_eph::{GeodeticObserver, JulianDate, StarOccultationOptions};
 
 let star = stars.find("Spica")?.astrometry;
 let start = JulianDate::from_jd(2_460_310.5)?;
@@ -849,7 +899,7 @@ and explicitly load the corresponding center-of-body product. The search
 does not substitute a barycenter or switch to another ephemeris.
 
 ```rust,ignore
-use luna_ephemeris::{BodyOccultationOptions, GeodeticObserver, JulianDate};
+use rust_eph::{BodyOccultationOptions, GeodeticObserver, JulianDate};
 
 let start = JulianDate::from_jd(2_460_310.5)?;
 let site = GeodeticObserver::wgs84(101.0409276906_f64.to_radians(), -61.7913652289_f64.to_radians(), 0.0);
@@ -887,7 +937,7 @@ The result keeps the original contact times and reports Moon, target and Sun
 altitude/azimuth there, along with visible subintervals of C1–C4.
 
 ```rust,ignore
-use luna_ephemeris::Refraction;
+use rust_eph::Refraction;
 
 if let Some(event) = search.event {
     let visibility = eph.lunar_body_occultation_visibility_ut1(&event, site, Refraction::None)?;
@@ -916,7 +966,7 @@ The path endpoints are the ellipsoid tangencies themselves, not the last
 points at which the axis still intersects the Earth.
 
 ```rust,ignore
-use luna_ephemeris::OccultationPlace;
+use rust_eph::OccultationPlace;
 
 if let Some(track) = eph.lunar_body_occultation_ground_track_ut1(
     1, 2_439.7, event.maximum_ut1, OccultationPlace::default(),
@@ -949,7 +999,7 @@ model only affects that horizon sample; it never moves the path.
 ## Lunar nodes and mean Black Moon
 
 ```rust
-use luna_ephemeris::{Ayanamsha, LunarPoint, LunarPointFrame};
+use rust_eph::{Ayanamsha, LunarPoint, LunarPointFrame};
 
 let north_node = eph.lunar_point_ut1(
     LunarPoint::TrueAscendingNode,
@@ -987,6 +1037,16 @@ one-sided derivative, or substitution of the mean node.
 
 ## Planetary phase, elongation and apparent diameter
 
+Use `apparent_magnitude_tt` or `apparent_magnitude_ut1` for Taiyin's empirical
+visual magnitude of the Sun, Moon, major planets and Pluto before atmospheric
+extinction. The model includes the Moon's distinct waxing and waning curves,
+Mars's rotational and seasonal corrections, Saturn's rings, and Uranus's
+latitude-dependent brightness. Lunar photometry samples the phase an hour
+on either side, so coverage is required at those epochs too. The caller may
+explicitly supply a planet barycenter as a positional proxy for the same
+photometric model; the evaluator never substitutes that ID for a missing
+physical center.
+
 ```rust
 let venus = eph.phenomena_ut1(299, ut1, 6_051.8)?; // NAIF target, UT1, radius in km
 println!("Phase angle: {:.6}°, illuminated: {:.3}%",
@@ -1016,7 +1076,7 @@ Set either model on the existing `Ephemeris` instance before computing houses
 or true-of-date apparent positions. Each setter leaves the other model alone:
 
 ```rust
-use luna_ephemeris::{NutationModel, PrecessionModel};
+use rust_eph::{NutationModel, PrecessionModel};
 
 eph.set_precession_model(PrecessionModel::Iau2006);
 eph.set_nutation_model(NutationModel::Iau2000A);
@@ -1046,7 +1106,7 @@ reuses the mean-pole integration for nearby dates. The pole itself is not
 approximated by a different nutation model.
 
 The Vondrák paper's ±200,000-year range is for **precession**, not for
-nutation, UT1 or apparent positions; it does not extend Luna's
+nutation, UT1 or apparent positions; it does not extend RustEph's
 `JulianDate` or SPK coverage. For the default pair, the fast locator
 differed from direct integration of the same pole by about **0.015 mas**
 at ±24.27 years and at most **0.631 mas** at the sampled ±2,000.27 years.
@@ -1056,11 +1116,43 @@ the ΔT policy, or apply observed EOP corrections.
 
 ## Verification
 
+GitHub Actions runs the self-contained `cargo test --locked` suite on Linux,
+macOS and Windows. The external data and C++ oracles are opt-in and are not
+downloaded by that workflow.
+
+To verify the visual magnitude models on the same DE442 and physical-center
+kernels, compile the Taiyin oracle below. The satellite directory must
+contain `mar099.bsp`, `jup365.bsp`, `sat441.bsp`, `ura111xl-799.bsp`,
+`nep097.bsp`, and `plu060.bsp`. Neither implementation substitutes
+barycenters for these test targets.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/magnitude_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rust-eph-magnitude
+DE442_BSP=/path/to/de442.bsp MAGNITUDE_SATELLITE_BSP_DIR=/path/to/satellites \
+    RUST_EPH_MAGNITUDE_ORACLE=/tmp/rust-eph-magnitude \
+    cargo test --release --locked --test magnitude_de442 -- --ignored --nocapture
+```
+
+For instantaneous twilight visibility, use the same DE441 OPM2 shard and
+TSC1 lite catalog for both libraries. The oracle compares Venus and Sirius
+with both profiles, measured extinction, derived extinction, moonlight,
+and measured sky background.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/heliacal_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rust-eph-heliacal
+DE441_OPM2_SHARD=/path/to/600y TAIYIN_LITE_TSC1=/path/to/stars-bright-v5.tsc1 \
+    RUST_EPH_HELIACAL_ORACLE=/tmp/rust-eph-heliacal \
+    cargo test --release --locked --test heliacal_opm2 --test heliacal_search_opm2 \
+    -- --ignored --nocapture
+```
+
 The fixed-star comparison is opt-in. It exercises Spica and Barnard's Star,
-two observing sites, and eight epochs from 1850 to 2350. Taiyin and Luna
+two observing sites, and eight epochs from 1850 to 2350. Taiyin and RustEph
 use the same DE441 OPM2 files and both the TSC1 and direct-astrometry paths.
 Swiss 3 uses its own DE441 compressed ephemeris and `sefstars.txt`; the
-test also feeds its two ICRS records directly to Luna to separate catalog
+test also feeds its two ICRS records directly to RustEph to separate catalog
 differences from calculation differences.
 
 ```sh
@@ -1235,7 +1327,7 @@ DE441_BSP=/absolute/path/to/de441.bsp LUNA_EVENT_ORACLE=/tmp/luna-event-oracle \
 
 The C++ oracle calls Taiyin's longitude and lunar-phase search functions.
 For apparent lunar nodes it separately brackets zero latitude using Taiyin's
-apparent positions. The test oracle explicitly applies Luna's DE441 tidal
+apparent positions. The test oracle explicitly applies RustEph's DE441 tidal
 ΔT correction for UT1 comparisons; neither library's default is changed.
 Coverage errors at the two ends of the BSP are compared against raw Taiyin
 positions, since Taiyin's bounded event API can report those as no event.
@@ -1243,7 +1335,7 @@ Across 145 interior TT/UT1 queries, the largest event-time difference among
 the 144 matches was **0.051 ms**, and one query correctly found no event.
 
 Global lunar eclipse verification uses the same DE441 OPM2 files (or the
-same original BSP) in Luna and C++, with the same shadow/radius and ΔT:
+same original BSP) in RustEph and C++, with the same shadow/radius and ΔT:
 
 ```sh
 c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
@@ -1340,7 +1432,7 @@ differences are comparisons between implementations, not accuracy bounds.
 The IAU 1976 and Newcomb models were checked on those same 70 charts,
 each with both nutation choices. Swiss's IERS sidereal routine retains its
 IAU 2006 sidereal polynomial even when an older precession is selected.
-Luna instead derives the equation of the origins from the selected matrix.
+RustEph instead derives the equation of the origins from the selected matrix.
 The first two error columns therefore measure different things.
 
 | Precession | Max difference rotating a basis vector | Max cusp difference, direct UT1/TT | Max cusp/angle difference, shared ARMC and obliquity |
@@ -1359,7 +1451,7 @@ sidereal presets and two custom TT anchors: **770 charts** against Swiss
 angles were 0.0134″ for historical presets, 0.0429″ for stellar presets
 (True Revati), and 0.00653″ for the custom anchors. Whole Sign cusps selected
 the same signs in all cases. This comparison uses Swiss's native ephemeris
-and star catalog for its stellar anchors; Luna uses the loaded DE441 and
+and star catalog for its stellar anchors; RustEph uses the loaded DE441 and
 Taiyin's astrometry. The test needs the Swiss `.se3` data and `sefstars.txt`
 in `SWISS_EPHE_PATH`.
 
@@ -1387,7 +1479,7 @@ The largest Swiss range difference occurred for Neptune at a range of
 agreement within 3.65 × 10⁻⁷ deg/day. These are observed differences for the
 sample, not accuracy bounds.
 
-The lunar-point comparison uses the same DE441 BSP for Luna and Taiyin,
+The lunar-point comparison uses the same DE441 BSP for RustEph and Taiyin,
 and Swiss's native `.se3` data for the Swiss true nodes. Both references
 are evaluated at the same TT; the true nodes are geometric (`TRUEPOS`).
 
@@ -1487,10 +1579,10 @@ DE441_OPM2_SHARD=/absolute/path/to/de441-opm2 \
 In the older BSP comparison, the near-equal maxima against Taiyin share a
 sidereal-time offset: its event
 path uses an equinox-based equation of the equinoxes, while the selected
-Luna IAU 2006/2000A mode uses ERA minus the equation of the origins. In a
+RustEph IAU 2006/2000A mode uses ERA minus the equation of the origins. In a
 diagnostic run, converting the measured sidereal-angle difference at the
 same epochs to time explained the result to within 8 µs. Tightening the
-Luna root tolerance from 50 µs to 0.1 µs did not remove the offset.
+RustEph root tolerance from 50 µs to 0.1 µs did not remove the offset.
 
 For phase and elongation, the oracle uses the same DE441 BSP and identical
 explicit target IDs in Taiyin. It also checks Taiyin's public phenomena API
@@ -1516,7 +1608,7 @@ and custom Sun, Moon, Venus and Neptune radii:
 | Swiss 3.00.00, matched triangle and radius | 0.00110″ | 2.43 × 10⁻⁹ | 0.00110″ | 3.69 × 10⁻⁶″ |
 
 Native Swiss evaluates its heliocentric leg at the retarded planetary epoch,
-unlike the two apparent vectors used by Taiyin and Luna. The native Swiss
+unlike the two apparent vectors used by Taiyin and RustEph. The native Swiss
 fraction comparison excludes the Sun (its unfilled phase fraction is 0),
 and the native diameter comparison uses only Swiss's built-in radii.
 

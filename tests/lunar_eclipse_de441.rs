@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use luna_ephemeris::{Ephemeris, Error, JplRelease, JulianDate, LunarEclipse, LunarEclipseKind};
+use rust_eph::{Ephemeris, Error, JplRelease, JulianDate, LunarEclipse, LunarEclipseKind};
 
 fn jd(x: f64) -> JulianDate {
     JulianDate::from_jd(x).unwrap()

@@ -3,7 +3,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{
+use rust_eph::{
     Ephemeris, Error, InnerPlanet, JplRelease, JulianDate, SolarTransitDirection, SolarTransitKind,
     SolarTransitOptions, SolarTransitRadiusTarget,
 };

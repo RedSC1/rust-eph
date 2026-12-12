@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{Ephemeris, Error, JplRelease, JulianDate, SolarEclipse, SolarEclipseKind};
+use rust_eph::{Ephemeris, Error, JplRelease, JulianDate, SolarEclipse, SolarEclipseKind};
 
 fn jd(x: f64) -> JulianDate {
     JulianDate::from_jd(x).unwrap()

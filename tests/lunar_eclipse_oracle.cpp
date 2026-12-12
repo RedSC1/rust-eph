@@ -1,4 +1,4 @@
-// Test-only reference using the same strict DE441 SPK or OPM2 as Luna.
+// Test-only reference using the same strict DE441 SPK or OPM2 as RustEph.
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"
 #include "taiyin/runtime/eclipse_search.h"
@@ -170,7 +170,7 @@ int main(int argc, char** argv) {
         || native_context_set_delta_t_model(&ctx, dispatch::DELTA_T_ESTIMATED_DEFAULT,
             dispatch::EPHEMERIS_FAMILY_DE441) != TAIYIN_STATUS_OK) return 3;
     constexpr int tide_id = 1701;
-    // Match Luna's historical ΔT only in this reference process.
+    // Match RustEph's historical ΔT only in this reference process.
     dispatch::register_delta_t_ephemeris_correction(tide_id, luna_de441_tidal_correction);
     if (!dispatch::bind_delta_t_ephemeris_correction(dispatch::DELTA_T_ESTIMATED_DEFAULT,
             dispatch::EPHEMERIS_FAMILY_DE441, tide_id)) return 3;

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use luna_ephemeris::{Ephemeris, Error, JplRelease, JulianDate};
+use rust_eph::{Ephemeris, Error, JplRelease, JulianDate};
 
 fn path(name: &str) -> PathBuf {
     std::env::var_os(name)

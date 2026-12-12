@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{
+use rust_eph::{
     ApparentFrame, Ayanamsha, Ephemeris, Error, HouseSystem, JplRelease, JulianDate,
 };
 

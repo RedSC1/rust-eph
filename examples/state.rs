@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use luna_ephemeris::{Ephemeris, JplRelease};
+use rust_eph::{Ephemeris, JplRelease};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();

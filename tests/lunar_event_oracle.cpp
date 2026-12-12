@@ -1,4 +1,4 @@
-// Test-only comparison, forced to the same original DE441 SPK as Luna.
+// Test-only comparison, forced to the same original DE441 SPK as RustEph.
 #include "taiyin/angle.h"
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"

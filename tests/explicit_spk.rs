@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use luna_ephemeris::{Ephemeris, Error, JplRelease, State};
+use rust_eph::{Ephemeris, Error, JplRelease, State};
 
 struct FixtureDir(PathBuf);
 

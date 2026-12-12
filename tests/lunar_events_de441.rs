@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{
+use rust_eph::{
     ApparentFrame, Ephemeris, Error, JplRelease, JulianDate, LunarNode, LunarPhase, NutationModel,
     PrecessionModel,
 };
@@ -267,7 +267,7 @@ fn same_de441_matches_taiyin_for_crossings_phases_and_nodes() {
         }
     }
     let [s, m, p, n] = worst;
-    println!("{} queries, max time difference in seconds: solar={s:.9}, lunar={m:.9}, phase={p:.9}, node={n:.9}; max residual Luna={rust_residual:.9} and C++={cpp_residual:.9} arcsec", queries.len());
+    println!("{} queries, max time difference in seconds: solar={s:.9}, lunar={m:.9}, phase={p:.9}, node={n:.9}; max residual RustEph={rust_residual:.9} and C++={cpp_residual:.9} arcsec", queries.len());
 }
 
 #[test]

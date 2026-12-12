@@ -3,7 +3,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{ApparentFrame, Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate};
+use rust_eph::{ApparentFrame, Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate};
 
 fn shard() -> Vec<PathBuf> {
     let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").expect("set DE441_OPM2_SHARD"));

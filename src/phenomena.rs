@@ -21,7 +21,7 @@ pub struct BodyPhenomena {
     pub apparent_diameter_rad: f64,
 }
 
-fn angle_between(a: [f64; 3], b: [f64; 3]) -> Result<f64, Error> {
+pub(crate) fn angle_between(a: [f64; 3], b: [f64; 3]) -> Result<f64, Error> {
     let (a, _) = direction(a)?;
     let (b, _) = direction(b)?;
     let normal = cross(a, b);

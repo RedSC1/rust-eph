@@ -3,7 +3,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{
+use rust_eph::{
     Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate, LocalEclipseVisibility,
     LocalSolarEclipseSearchMatch, LocalSolarVisibleMaximum, SolarEclipseKind,
 };
@@ -115,7 +115,7 @@ fn explicit_solar_visibility_matches_cpp() {
 #[test]
 #[ignore = "requires the J2000 DE441 OPM2 shard"]
 fn precise_solar_visibility_keeps_geometric_contacts_and_sunrise_event() {
-    use luna_ephemeris::{LocalEclipseVisibilityOptions, VisibilitySearchMode};
+    use rust_eph::{LocalEclipseVisibilityOptions, VisibilitySearchMode};
     let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
     let paths = ["sun", "emb", "moon"].map(|name| root.join(format!("{name}.opm2")));
     let mut eph = Ephemeris::load_opm2_parts(paths, JplRelease::De441).unwrap();

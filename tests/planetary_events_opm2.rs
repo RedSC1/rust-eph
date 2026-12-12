@@ -4,7 +4,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{
+use rust_eph::{
     ApparentFrame, ElongationDirection, Ephemeris, Error, InnerPlanet, JplRelease, JulianDate,
     NutationModel, PrecessionModel,
 };

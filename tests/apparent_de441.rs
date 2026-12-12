@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{ApparentFrame, Ephemeris, Error, JplRelease, JulianDate};
+use rust_eph::{ApparentFrame, Ephemeris, Error, JplRelease, JulianDate};
 
 fn norm(v: [f64; 3]) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt()

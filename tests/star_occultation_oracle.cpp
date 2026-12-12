@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
         const double jd0 = day + frac, maximum = jd0 + (event.jd_ut - start);
         const double c1 = jd0 + (event.first_contact_jd_ut - start);
         const double c4 = jd0 + (event.fourth_contact_jd_ut - start);
-        // Hold delta T to Luna's value close to this one event, so the
+        // Hold delta T to RustEph's value close to this one event, so the
         // comparison is not primarily a difference between ΔT tables.
         swe_set_delta_t_userdef(delta_t_s / 86400.0);
         double geo[3] = {lon, lat, height};

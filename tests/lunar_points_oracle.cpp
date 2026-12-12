@@ -1,4 +1,4 @@
-// Test-only comparison with Taiyin and Swiss; neither is linked by Luna.
+// Test-only comparison with Taiyin and Swiss; neither is linked by RustEph.
 #include "swephexp.h"
 #include "taiyin/angle.h"
 #include "taiyin/astrology/lunar_points.h"

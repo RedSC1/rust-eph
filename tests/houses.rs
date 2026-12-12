@@ -1,4 +1,4 @@
-use luna_ephemeris::{Error, HouseGeometry, HouseSystem::*};
+use rust_eph::{Error, HouseGeometry, HouseSystem::*};
 
 fn d(x: f64) -> f64 {
     x.to_radians()

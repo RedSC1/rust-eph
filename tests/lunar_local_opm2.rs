@@ -1,4 +1,4 @@
-use luna_ephemeris::{
+use rust_eph::{
     Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate, LocalEclipseVisibility,
     LocalLunarEclipse, LocalLunarEclipseContact, LunarEclipse, LunarEclipseKind, Refraction,
 };
@@ -148,14 +148,14 @@ fn local_lunar_visibility_matches_taiyin_on_same_opm2() {
                 &global,
                 site,
                 refraction,
-                luna_ephemeris::VisibilitySearchMode::Precise,
+                rust_eph::VisibilitySearchMode::Precise,
             )
         } else {
             eph.local_lunar_eclipse_visibility_tt_with_mode(
                 &global,
                 site,
                 refraction,
-                luna_ephemeris::VisibilitySearchMode::Precise,
+                rust_eph::VisibilitySearchMode::Precise,
             )
         };
         assert_eq!(
@@ -170,9 +170,9 @@ fn local_lunar_visibility_matches_taiyin_on_same_opm2() {
         }
         .unwrap();
         assert_eq!(selected, local.visible.then_some(local), "{name}");
-        let options = luna_ephemeris::LocalEclipseVisibilityOptions {
+        let options = rust_eph::LocalEclipseVisibilityOptions {
             visibility: LocalEclipseVisibility::IncludeInvisible,
-            search_mode: luna_ephemeris::VisibilitySearchMode::Precise,
+            search_mode: rust_eph::VisibilitySearchMode::Precise,
         };
         let selected_precise = if ut {
             eph.search_next_local_lunar_eclipse_ut1_with_options(

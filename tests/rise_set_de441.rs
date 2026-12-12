@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{
+use rust_eph::{
     Disc, Ephemeris, Error, GeodeticObserver, HorizonOptions, JplRelease, JulianDate,
     NutationModel, PrecessionModel, Refraction, RiseSet, RiseSetOutcome, TransitKind,
     MOON_MEAN_RADIUS_KM, SUN_MEAN_RADIUS_KM,

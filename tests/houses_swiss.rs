@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{
+use rust_eph::{
     ApparentFrame, Ayanamsha, Ephemeris, HouseChart, HouseGeometry, HouseSystem, HouseSystem::*,
     JplRelease, JulianDate, NutationModel, PrecessionModel,
 };
@@ -316,7 +316,7 @@ fn iers_house_parity_at_the_same_modern_sites() {
         for system in [Placidus, Koch] {
             assert!(matches!(
                 polar.houses(system),
-                Err(luna_ephemeris::Error::UndefinedHouse(s)) if s == system
+                Err(rust_eph::Error::UndefinedHouse(s)) if s == system
             ));
         }
         eph.set_precession_model(PrecessionModel::default());
@@ -417,7 +417,7 @@ fn older_precession_and_independent_nutation_against_swiss() {
                     .unwrap();
                 for system in [Placidus, Koch] {
                     assert!(
-                        matches!(polar.houses(system), Err(luna_ephemeris::Error::UndefinedHouse(s)) if s == system)
+                        matches!(polar.houses(system), Err(rust_eph::Error::UndefinedHouse(s)) if s == system)
                     );
                 }
                 assert_eq!(eph.precession_model(), precession);

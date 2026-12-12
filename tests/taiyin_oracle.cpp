@@ -1,4 +1,4 @@
-// Test-only oracle. Link against Taiyin, not against Luna.
+// Test-only oracle. Link against Taiyin, not against RustEph.
 #include "taiyin/internal/spk.h"
 #include "taiyin/apparent_position.h"
 #include "taiyin/corrections.h"

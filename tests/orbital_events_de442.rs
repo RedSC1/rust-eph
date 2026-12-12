@@ -4,7 +4,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{
+use rust_eph::{
     ApsisKind, ApsisSearchDirection, Ephemeris, Error, JplRelease, JulianDate, OrbitFrame,
     OrbitNodeKind, OrbitalSearchDirection, OsculatingOrbit,
 };

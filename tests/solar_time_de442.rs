@@ -4,7 +4,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{Ephemeris, Error, JplRelease, JulianDate, NutationModel, PrecessionModel};
+use rust_eph::{Ephemeris, Error, JplRelease, JulianDate, NutationModel, PrecessionModel};
 
 #[derive(Clone, Copy, Debug)]
 enum Task {

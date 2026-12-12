@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "luna-ephemeris"
+name = "rust-eph"
 version = "0.1.0"

@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use luna_ephemeris::{
+use rust_eph::{
     ApparentFrame, EarthRotationCorrections, Ephemeris, Error, GeodeticObserver, JplRelease,
     JulianDate, NutationModel, PrecessionModel,
 };

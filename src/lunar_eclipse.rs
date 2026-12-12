@@ -221,7 +221,7 @@ impl Ephemeris {
         require_interval(start, end)?;
         let start_tt = scale.to_tt(self, start)?;
         let end_tt = scale.to_tt(self, end)?;
-        // Taiyin's bounded-range candidate window. Keep Luna's existing
+        // Taiyin's bounded-range candidate window. Keep RustEph's existing
         // first-result API and its (start, end] convention.
         let lower = global::shift_days(start_tt, -1.0)?;
         let upper = global::shift_days(end_tt, 1.0)?;
