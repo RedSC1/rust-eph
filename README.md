@@ -728,6 +728,28 @@ barycentric position at reception for light time. The site's rotational
 velocity enters the one aberration correction. Besselian seeds and map
 geometry keep their geocentric-ray approximation.
 
+### Low-level Besselian elements
+
+`solar_besselian_elements_tt(tt)` evaluates the elements at one instant,
+without searching for an eclipse or fitting a path. To supply measured or
+predicted Earth rotation explicitly, use `solar_besselian_elements_at(ut1, tt)`.
+Distances are in WGS84 equatorial Earth radii; angles are in degrees.
+
+```rust,ignore
+let fit = eph.solar_besselian_polynomial_tt(tt, SolarBesselianFitOptions::default())?;
+let at_90_minutes = fit.evaluate(1.5)?;
+println!("x={}, y={}, μ={}°", at_90_minutes.x, at_90_minutes.y, at_90_minutes.mu_deg);
+```
+
+The default fit is fourth degree, covering ±6 hours at one-hour spacing.
+The span, spacing and degree (1–7) can be supplied explicitly. Coefficients
+are ordered by increasing powers of hours from the supplied TT. `mu_deg`
+is unwrapped in the fit and normalized on output. `max_residual()` measures
+the fit only at its sample times, not between them. Polynomial evaluation
+does not read ephemeris data; outside the fitted interval it extrapolates
+the polynomial, not the ephemeris. Prefer `solar_eclipse_where_*` for
+instantaneous geographic limits.
+
 ### Closed map polygons
 
 Use `solar_eclipse_map_tt` or `solar_eclipse_map_ut1` for a filled map. The
@@ -1341,6 +1363,17 @@ differences, not physical accuracy. The tests include the annular eclipse
 in Albuquerque and a partial eclipse in Sisimiut whose fourth contact
 remains visible after sunrise even though sunset was the first crossing
 in the search window.
+
+The Besselian oracle compares exact elements, fitted coefficients and
+residuals, and off-grid evaluation on the same DE441 OPM2. It includes
+total, annular, hybrid, and partial eclipses and a `mu_deg` wrap at 360°.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/solar_besselian_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rust-eph-besselian
+DE441_OPM2_SHARD=/path/to/de441-opm2 RUST_EPH_BESSELIAN_ORACLE=/tmp/rust-eph-besselian \
+    cargo test --release --locked --test solar_besselian_opm2 -- --ignored --nocapture
+```
 
 For geographic paths the public APIs were compared on the same DE441 OPM2
 files for the 2024 total, 2023 annular, and 2023 and 2013 hybrid eclipses.

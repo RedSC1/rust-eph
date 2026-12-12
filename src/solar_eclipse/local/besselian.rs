@@ -7,6 +7,12 @@ use crate::frames::{cross, dot, Vector};
 use crate::{Error, JulianDate, State};
 use std::f64::consts::PI;
 
+mod output;
+pub use output::{
+    SolarBesselianCoefficients, SolarBesselianElements, SolarBesselianFitOptions,
+    SolarBesselianPolynomial, SolarBesselianResiduals,
+};
+
 const HALF_SPAN_HOURS: f64 = 6.0;
 const SAMPLES: usize = 13;
 const DEGREE: usize = 4;
@@ -100,16 +106,21 @@ fn project_elements(moon: Vector, gast: f64, basis: &PlaneBasis) -> ([f64; FIELD
     )
 }
 
-fn fit(xs: &[f64], y: impl Fn(usize) -> f64, degree: usize) -> Result<[f64; COEFFICIENTS], Error> {
+fn fit<const N: usize>(
+    xs: &[f64],
+    y: impl Fn(usize) -> f64,
+    degree: usize,
+) -> Result<[f64; N], Error> {
     let n = degree + 1;
-    let mut powers = [0.0; 2 * DEGREE + 1];
+    debug_assert!(n <= N && N <= output::MAX_DEGREE + 1);
+    let mut powers = [0.0; 2 * output::MAX_DEGREE + 1];
     for (power, sum) in powers.iter_mut().take(2 * degree + 1).enumerate() {
         for &x in xs {
             *sum += x.powf(power as f64);
         }
     }
-    let mut matrix = [[0.0; COEFFICIENTS]; COEFFICIENTS];
-    let mut rhs = [0.0; COEFFICIENTS];
+    let mut matrix = [[0.0; N]; N];
+    let mut rhs = [0.0; N];
     for (row, a) in matrix.iter_mut().take(n).enumerate() {
         a[..n].copy_from_slice(&powers[row..row + n]);
         for (i, &x) in xs.iter().enumerate() {

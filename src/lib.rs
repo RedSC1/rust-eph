@@ -73,6 +73,8 @@ pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosit
 pub use solar_eclipse::{
     LocalSolarEclipse, LocalSolarEclipseCircumstances, LocalSolarEclipseContacts,
     LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum,
+    SolarBesselianCoefficients, SolarBesselianElements, SolarBesselianFitOptions,
+    SolarBesselianPolynomial, SolarBesselianResiduals,
     SolarEclipse, SolarEclipseContacts, SolarEclipseHorizonCurves, SolarEclipseKind,
     SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapVertex,
     SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseWhere,
@@ -207,6 +209,7 @@ pub enum Error {
     LunarOccultationDidNotConverge,
     SolarEclipseDidNotConverge,
     InvalidSolarRouteSampleCount,
+    InvalidSolarBesselianFit,
     InvalidHorizonOptions,
     RefractionOutsideModel,
     UndefinedMeridian,
@@ -303,6 +306,7 @@ impl fmt::Display for Error {
             Self::InvalidSolarRouteSampleCount => {
                 f.write_str("solar eclipse route sample count must be in 32..=4096")
             }
+            Self::InvalidSolarBesselianFit => f.write_str("invalid solar Besselian fit span, step, degree or sample count"),
             Self::InvalidHorizonOptions => {
                 f.write_str("invalid horizon, refraction inputs or disc radius")
             }

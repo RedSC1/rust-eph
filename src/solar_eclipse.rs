@@ -3,6 +3,10 @@ mod geometry;
 mod local;
 mod route;
 
+pub use local::besselian::{
+    SolarBesselianCoefficients, SolarBesselianElements, SolarBesselianFitOptions,
+    SolarBesselianPolynomial, SolarBesselianResiduals,
+};
 pub use local::{
     LocalSolarEclipse, LocalSolarEclipseCircumstances, LocalSolarEclipseContacts,
     LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum,
