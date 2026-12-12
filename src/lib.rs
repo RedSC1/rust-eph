@@ -71,8 +71,9 @@ pub use rise_set::{
 };
 pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition};
 pub use solar_eclipse::{
-    LocalSolarEclipse, LocalSolarEclipseCircumstances, LocalSolarEclipseContacts,
-    LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum,
+    LocalSolarEclipse, LocalSolarEclipseBoundary, LocalSolarEclipseCircumstances,
+    LocalSolarEclipseContacts, LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult,
+    LocalSolarVisibleMaximum,
     SolarBesselianCoefficients, SolarBesselianElements, SolarBesselianFitOptions,
     SolarBesselianPolynomial, SolarBesselianResiduals,
     SolarEclipse, SolarEclipseContacts, SolarEclipseHorizonCurves, SolarEclipseKind,

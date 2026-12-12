@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 
 use rust_eph::{
     Ephemeris, Error, JplRelease, JulianDate, SolarBesselianElements, SolarBesselianFitOptions,
+    SolarEclipseKind,
 };
 
 fn env(key: &str) -> PathBuf {
@@ -20,6 +21,21 @@ fn expected_values(e: SolarBesselianElements) -> [f64; 13] {
 
 fn angle_diff(a: f64, b: f64) -> f64 {
     (a - b + 180.0).rem_euclid(360.0) - 180.0
+}
+
+fn run_oracle(shard: PathBuf, input: String) -> String {
+    let mut proc = Command::new(env("RUST_EPH_BESSELIAN_ORACLE"))
+        .arg(shard)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = proc.stdin.take().unwrap();
+    let send = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = proc.wait_with_output().unwrap();
+    send.join().unwrap().unwrap();
+    assert!(output.status.success(), "C++ oracle: {}", output.status);
+    String::from_utf8(output.stdout).unwrap()
 }
 
 fn elements(
@@ -67,18 +83,7 @@ fn solar_besselian_elements_and_fits_match_taiyin() {
             writeln!(input, "P {d} {f:.17} {span} {step} {degree}").unwrap();
         }
     }
-    let mut proc = Command::new(env("RUST_EPH_BESSELIAN_ORACLE"))
-        .arg(shard)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = proc.stdin.take().unwrap();
-    let send = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let output = proc.wait_with_output().unwrap();
-    send.join().unwrap().unwrap();
-    assert!(output.status.success(), "C++ oracle: {}", output.status);
-    let out = String::from_utf8(output.stdout).unwrap();
+    let out = run_oracle(shard, input);
     let mut rows = out
         .lines()
         .map(|row| row.split_whitespace().map(|f| f.parse::<f64>().unwrap()));
@@ -159,4 +164,150 @@ fn solar_besselian_elements_and_fits_match_taiyin() {
         Err(Error::OutOfCoverage(_))
     ));
     eprintln!("21 instantaneous samples, 21 fits, 63 evaluations; max element differences {max_elements:?}; coefficients/residuals {max_coeff:e}/{max_fit_residual:e}");
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2 and the Taiyin Besselian oracle"]
+fn solar_boundaries_match_taiyin_including_antimeridian_width() {
+    let shard = env("DE441_OPM2_SHARD");
+    let paths = ["sun", "emb", "moon"].map(|key| shard.join(format!("{key}.opm2")));
+    let mut eph = Ephemeris::load_opm2_parts(paths, JplRelease::De441).unwrap();
+    let date_line = JulianDate::from_parts(2_456_068, 0.50125).unwrap();
+    let cases = [
+        (
+            "total",
+            JulianDate::from_jd(2_460_409.28).unwrap(),
+            -96.8,
+            32.8,
+        ),
+        (
+            "annular",
+            JulianDate::from_jd(2_460_232.19).unwrap(),
+            -106.7,
+            35.1,
+        ),
+        (
+            "hybrid",
+            JulianDate::from_jd(2_456_600.03).unwrap(),
+            11.5,
+            0.4,
+        ),
+        (
+            "partial",
+            JulianDate::from_jd(2_460_763.95).unwrap(),
+            -21.9,
+            64.1,
+        ),
+        (
+            "no eclipse",
+            JulianDate::from_jd(2_460_439.0).unwrap(),
+            0.0,
+            0.0,
+        ),
+        (
+            "date line -60s",
+            date_line.add_seconds(-60.0).unwrap(),
+            178.0,
+            43.0,
+        ),
+        ("date line", date_line, 178.0, 43.0),
+        (
+            "date line +60s",
+            date_line.add_seconds(60.0).unwrap(),
+            178.0,
+            43.0,
+        ),
+    ];
+    let mut input = String::new();
+    for (_, tt, lon, lat) in cases {
+        let (d, f) = tt.parts();
+        writeln!(input, "B {d} {f:.17} {lon} {lat}").unwrap();
+        let (d, f) = eph.tt_to_ut1(tt).unwrap().parts();
+        writeln!(input, "U {d} {f:.17} {lon} {lat}").unwrap();
+    }
+    let output = run_oracle(shard, input);
+    let mut rows = output.lines();
+    let (mut coordinates, mut width) = (0.0_f64, 0.0_f64);
+    for (name, tt, lon, lat) in cases {
+        let ut1 = eph.tt_to_ut1(tt).unwrap();
+        for use_ut1 in [false, true] {
+            let b = if use_ut1 {
+                eph.local_solar_eclipse_boundary_ut1(ut1, lon, lat)
+            } else {
+                eph.local_solar_eclipse_boundary_tt(tt, lon, lat)
+            }
+            .unwrap();
+            let row: Vec<f64> = rows
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .map(|s| s.parse().unwrap())
+                .collect();
+            assert_eq!(row.len(), 12);
+            assert_eq!(
+                b.center_kind,
+                match row[0] as i32 {
+                    0 => None,
+                    4 => Some(SolarEclipseKind::Total),
+                    8 => Some(SolarEclipseKind::Annular),
+                    unexpected => panic!("unexpected center kind {unexpected}"),
+                },
+                "{name}"
+            );
+            for (point, i) in [
+                (b.center_line, 1),
+                (b.umbral_north_limit, 3),
+                (b.umbral_south_limit, 5),
+                (b.penumbral_north_limit, 8),
+                (b.penumbral_south_limit, 10),
+            ] {
+                if let Some(p) = point {
+                    assert_eq!(p.jd_ut1, ut1);
+                    if !use_ut1 {
+                        assert_eq!(p.jd_tt, tt);
+                    }
+                    let delta = angle_diff(p.longitude_deg, row[i])
+                        .abs()
+                        .max((p.latitude_deg - row[i + 1]).abs());
+                    assert!(
+                        row[i].is_finite() && row[i + 1].is_finite() && delta < 1e-7,
+                        "{name} UT1={use_ut1} column {i}: {p:?} vs {:?}, diff={delta:e}",
+                        &row[i..i + 2]
+                    );
+                    coordinates = coordinates.max(delta);
+                } else {
+                    assert!(row[i].is_nan() && row[i + 1].is_nan(), "{name} column {i}");
+                }
+            }
+            if let Some(w) = b.umbral_width_km {
+                let delta = (w - row[7]).abs();
+                assert!(
+                    delta < 1e-5,
+                    "{name} UT1={use_ut1} width: {w} vs {}, diff={delta:e}",
+                    row[7]
+                );
+                width = width.max(delta);
+            } else {
+                assert!(row[7].is_nan(), "{name} missing width");
+            }
+            if name.starts_with("date line") {
+                assert!((237.0..237.2).contains(&b.umbral_width_km.unwrap()));
+            }
+            if name == "date line" {
+                let n = b.umbral_north_limit.unwrap();
+                let s = b.umbral_south_limit.unwrap();
+                assert!((n.longitude_deg - s.longitude_deg).abs() > 180.0);
+            }
+        }
+    }
+    assert!(rows.next().is_none());
+    assert!(matches!(
+        eph.local_solar_eclipse_boundary_tt(date_line, 0.0, 91.0),
+        Err(Error::InvalidObserver)
+    ));
+    assert!(matches!(
+        eph.local_solar_eclipse_boundary_tt(JulianDate::from_jd(4_000_000.0).unwrap(), 0.0, 0.0),
+        Err(Error::OutOfCoverage(_))
+    ));
+    eprintln!("16 TT/UT1 boundaries; max position difference {coordinates:e} deg; max width difference {width:e} km");
 }

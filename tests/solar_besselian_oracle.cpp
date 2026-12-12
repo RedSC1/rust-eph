@@ -1,4 +1,4 @@
-// Test only: public Taiyin elements and fit on the same explicit DE441 OPM2.
+// Test only: Taiyin elements, fit and instantaneous boundary on explicit DE441 OPM2.
 #include "taiyin/body_id.h"
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"
@@ -73,17 +73,21 @@ int main(int argc, char** argv) {
                 if (evaluate_solar_besselian_polynomial(&p, t, &e) != TAIYIN_STATUS_OK) return 5;
                 print_elements(e);
             }
-        } else if (mode == 'B') {
+        } else if (mode == 'B' || mode == 'U') {
             double lon, lat;
             LocalSolarEclipseBoundary b;
             if (!(std::cin >> lon >> lat)) return 6;
-            auto status = compute_local_solar_eclipse_boundary_tt(&ctx, tt, lon, lat, &b, nullptr);
+            auto status = mode == 'B'
+                ? compute_local_solar_eclipse_boundary_tt(&ctx, tt, lon, lat, &b, nullptr)
+                : compute_local_solar_eclipse_boundary_ut(&ctx, tt, lon, lat, &b, nullptr);
             if (status != TAIYIN_STATUS_OK) { std::cerr << "boundary: " << status << '\n'; return 6; }
-            // Diagnostic only for the legacy routine; not an oracle for `where`.
+            // This is not the route snapshot (`where`).
             std::cout << b.center_kind << ' ' << b.center_longitude_deg << ' ' << b.center_latitude_deg
                       << ' ' << b.umbra_north_longitude_deg << ' ' << b.umbra_north_latitude_deg
                       << ' ' << b.umbra_south_longitude_deg << ' ' << b.umbra_south_latitude_deg
-                      << ' ' << b.umbra_width_km;
+                      << ' ' << b.umbra_width_km
+                      << ' ' << b.penumbra_north_longitude_deg << ' ' << b.penumbra_north_latitude_deg
+                      << ' ' << b.penumbra_south_longitude_deg << ' ' << b.penumbra_south_latitude_deg;
         } else {
             return 7;
         }

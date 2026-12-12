@@ -148,11 +148,12 @@ int main(int argc, char** argv) {
     if (argc != 2 && argc != 3) return 1;
     const std::string mode = argc == 3 ? argv[2] : "";
     const bool solar_direct = argc == 3 && std::string(argv[2]) == "--solar";
-    const bool solar = solar_direct || (argc == 3 && std::string(argv[2]) == "--solar-public");
+    const bool solar = solar_direct || mode == "--solar-public" || mode == "--solar-opm2";
     const bool benchmark = mode == "--lunar-opm2-bench";
-    const bool opm2 = benchmark || mode == "--lunar-opm2";
+    const bool opm2 = benchmark || mode == "--lunar-opm2" || mode == "--solar-opm2"
+        || mode == "--lunar-opm2-public";
     const bool lunar_direct = mode == "--lunar-direct" || mode == "--lunar-opm2";
-    if (argc == 3 && !solar && !lunar_direct && !benchmark) return 1;
+    if (argc == 3 && !solar && !lunar_direct && !opm2) return 1;
     EphemerisRuntimeConfig config;
     const std::string root = argv[1];
     const std::string sun = root + "/sun.opm2", emb = root + "/emb.opm2", moon = root + "/moon.opm2";
@@ -217,6 +218,37 @@ int main(int argc, char** argv) {
         constexpr uint64_t flags = TAIYIN_ECLIPSE_INCLUDE_CONTACTS;
         size_t count = 0;
         EphemerisEvalDiagnostic diagnostic;
+        // S/V solve only the Meeus lunation of `start`, in TT/UT1 respectively.
+        if (scale == 'S' || scale == 'V') {
+            const bool ut1 = scale == 'V';
+            Status status;
+            if (solar && !ut1) {
+                auto& r = solar_tt[0];
+                status = solve_solar_eclipse_at(&ctx, start, flags, &r, &diagnostic);
+                count = status == TAIYIN_STATUS_OK && r.kind != TAIYIN_ECLIPSE_NONE;
+                std::cout << status << ' ' << count << '\n';
+                if (count) print_solar_row(ctx, r.kind, start, r.contact_jd_tt, false, false);
+            } else if (solar) {
+                auto& r = solar_ut[0];
+                status = solve_solar_eclipse_at_ut(&ctx, start, flags, &r, &diagnostic);
+                count = status == TAIYIN_STATUS_OK && r.kind != TAIYIN_ECLIPSE_NONE;
+                std::cout << status << ' ' << count << '\n';
+                if (count) print_solar_row(ctx, r.kind, start, r.contact_jd_ut, true, false);
+            } else if (!ut1) {
+                auto& r = tt_results[0];
+                status = solve_lunar_eclipse_at(&ctx, start, flags, &r, &diagnostic);
+                count = status == TAIYIN_STATUS_OK && r.kind != TAIYIN_ECLIPSE_NONE;
+                std::cout << status << ' ' << count << '\n';
+                if (count) print_row(ctx, r, start, r.maximum_jd_tt, r.contact_jd_tt, false, false);
+            } else {
+                auto& r = ut_results[0];
+                status = solve_lunar_eclipse_at_ut(&ctx, start, flags, &r, &diagnostic);
+                count = status == TAIYIN_STATUS_OK && r.kind != TAIYIN_ECLIPSE_NONE;
+                std::cout << status << ' ' << count << '\n';
+                if (count) print_row(ctx, r, start, r.maximum_jd_ut, r.contact_jd_ut, false, true);
+            }
+            continue;
+        }
         if (solar && scale == 'T') {
             const auto status = search_solar_eclipses_tt(&ctx, start, end, 0, flags,
                 solar_tt, cap, &count, &diagnostic);

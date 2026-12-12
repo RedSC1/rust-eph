@@ -546,7 +546,7 @@ impl Ephemeris {
         self.local_solar_eclipse_circumstances(self.ut1_to_tt(ut1)?, ut1, observer)
     }
 
-    fn local_solar_eclipse_circumstances(
+    pub(super) fn local_solar_eclipse_circumstances(
         &mut self,
         tt: JulianDate,
         ut1: JulianDate,

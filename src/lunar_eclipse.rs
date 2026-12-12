@@ -6,6 +6,8 @@ mod global;
 mod local;
 pub use local::{LocalLunarEclipse, LocalLunarEclipseContact, LocalLunarEclipseContacts};
 
+use std::ops::ControlFlow;
+
 use crate::apparent::AU_KM;
 use crate::event_root::require_interval;
 #[cfg(test)]
@@ -190,6 +192,13 @@ enum Scale {
     Ut1,
 }
 
+#[derive(Clone, Copy)]
+struct SearchWindow {
+    start: JulianDate,
+    end: JulianDate,
+    include_start: bool,
+}
+
 impl Scale {
     fn to_tt(self, eph: &Ephemeris, date: JulianDate) -> Result<JulianDate, Error> {
         match self {
@@ -212,17 +221,60 @@ impl Ephemeris {
         Shadow::from_apparent_au(moon, sun)
     }
 
-    fn search_global_lunar_eclipse(
+    fn solve_lunar_seed(
+        &mut self,
+        seed: JulianDate,
+        scale: Scale,
+        window: Option<SearchWindow>,
+    ) -> Result<Option<LunarEclipse>, Error> {
+        let (peak_tt, shadow) =
+            global::refine_lunar_greatest(seed, &mut |tt| self.lunar_shadow_at(tt))?;
+        let Some(kind) = shadow.kind() else {
+            return Ok(None);
+        };
+        let contacts = global::solve_contacts(peak_tt, kind, &mut |tt| self.lunar_shadow_at(tt))?;
+        let output = |tt| scale.output_date(self, tt);
+        let maximum = output(peak_tt)?;
+        // Compare in the caller's scale, not against the approximate seed or
+        // the TT round trip of a previously returned UT1 maximum.
+        if window.is_some_and(|w| {
+            maximum < w.start || (!w.include_start && maximum == w.start) || maximum > w.end
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(LunarEclipse {
+            kind,
+            maximum,
+            penumbral_magnitude: shadow.magnitude(Boundary::Penumbra),
+            umbral_magnitude: shadow.magnitude(Boundary::Umbra),
+            contacts: LunarEclipseContacts {
+                p1: output(contacts.p1)?,
+                u1: contacts.u1.map(output).transpose()?,
+                u2: contacts.u2.map(output).transpose()?,
+                u3: contacts.u3.map(output).transpose()?,
+                u4: contacts.u4.map(output).transpose()?,
+                p4: output(contacts.p4)?,
+            },
+        }))
+    }
+
+    fn visit_global_lunar_eclipses<T>(
         &mut self,
         start: JulianDate,
         end: JulianDate,
         scale: Scale,
-    ) -> Result<Option<LunarEclipse>, Error> {
+        include_start: bool,
+        mut visit: impl FnMut(LunarEclipse) -> ControlFlow<T>,
+    ) -> Result<Option<T>, Error> {
         require_interval(start, end)?;
+        let window = SearchWindow {
+            start,
+            end,
+            include_start,
+        };
         let start_tt = scale.to_tt(self, start)?;
         let end_tt = scale.to_tt(self, end)?;
-        // Taiyin's bounded-range candidate window. Keep RustEph's existing
-        // first-result API and its (start, end] convention.
+        // Taiyin's bounded-range candidate window.
         let lower = global::shift_days(start_tt, -1.0)?;
         let upper = global::shift_days(end_tt, 1.0)?;
         for k in global::meeus_k_for_jd(start_tt)..=global::meeus_k_for_jd(end_tt) + 1 {
@@ -236,34 +288,36 @@ impl Ephemeris {
             if seed > upper {
                 break;
             }
-            let (peak_tt, shadow) =
-                global::refine_lunar_greatest(seed, &mut |tt| self.lunar_shadow_at(tt))?;
-            let Some(kind) = shadow.kind() else { continue };
-            let contacts =
-                global::solve_contacts(peak_tt, kind, &mut |tt| self.lunar_shadow_at(tt))?;
-            let maximum = scale.output_date(self, peak_tt)?;
-            // Check the caller's scale directly, even for a window whose
-            // start is a previously returned UT1 maximum.
-            if maximum <= start || maximum > end {
-                continue;
+            if let Some(event) = self.solve_lunar_seed(seed, scale, Some(window))? {
+                if let ControlFlow::Break(value) = visit(event) {
+                    return Ok(Some(value));
+                }
             }
-            let output = |tt| scale.output_date(self, tt);
-            return Ok(Some(LunarEclipse {
-                kind,
-                maximum,
-                penumbral_magnitude: shadow.magnitude(Boundary::Penumbra),
-                umbral_magnitude: shadow.magnitude(Boundary::Umbra),
-                contacts: LunarEclipseContacts {
-                    p1: output(contacts.p1)?,
-                    u1: contacts.u1.map(output).transpose()?,
-                    u2: contacts.u2.map(output).transpose()?,
-                    u3: contacts.u3.map(output).transpose()?,
-                    u4: contacts.u4.map(output).transpose()?,
-                    p4: output(contacts.p4)?,
-                },
-            }));
         }
         Ok(None)
+    }
+
+    fn search_global_lunar_eclipse(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        scale: Scale,
+    ) -> Result<Option<LunarEclipse>, Error> {
+        self.visit_global_lunar_eclipses(start, end, scale, false, ControlFlow::Break)
+    }
+
+    fn collect_global_lunar_eclipses(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        scale: Scale,
+    ) -> Result<Vec<LunarEclipse>, Error> {
+        let mut events = Vec::new();
+        self.visit_global_lunar_eclipses(start, end, scale, true, |event| {
+            events.push(event);
+            ControlFlow::<()>::Continue(())
+        })?;
+        Ok(events)
     }
 
     /// First global lunar eclipse with maximum in `(start, end]` (TT).
@@ -290,6 +344,55 @@ impl Ephemeris {
         end: JulianDate,
     ) -> Result<Option<LunarEclipse>, Error> {
         self.search_global_lunar_eclipse(start, end, Scale::Ut1)
+    }
+
+    /// All global lunar eclipses with maximum in `[start, end]` (TT),
+    /// earliest first. This includes the start and does not clip contacts.
+    pub fn search_lunar_eclipses_tt(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+    ) -> Result<Vec<LunarEclipse>, Error> {
+        self.collect_global_lunar_eclipses(start, end, Scale::Tt)
+    }
+
+    /// As [`Self::search_lunar_eclipses_tt`], with input and output in UT1.
+    pub fn search_lunar_eclipses_ut1(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+    ) -> Result<Vec<LunarEclipse>, Error> {
+        self.collect_global_lunar_eclipses(start, end, Scale::Ut1)
+    }
+
+    fn solve_lunar_eclipse_near(
+        &mut self,
+        near: JulianDate,
+        scale: Scale,
+    ) -> Result<Option<LunarEclipse>, Error> {
+        let k = global::meeus_k_for_jd(scale.to_tt(self, near)?);
+        if !global::meeus_filter_passes(k) {
+            return Ok(None);
+        }
+        self.solve_lunar_seed(global::meeus_max_jd(k)?, scale, None)
+    }
+
+    /// Solve the global lunar eclipse for the Meeus lunation selected by
+    /// `near`, a TT instant close to the expected eclipse. This neither
+    /// searches subsequent lunations nor clips contacts to a search window.
+    pub fn solve_lunar_eclipse_at_tt(
+        &mut self,
+        near: JulianDate,
+    ) -> Result<Option<LunarEclipse>, Error> {
+        self.solve_lunar_eclipse_near(near, Scale::Tt)
+    }
+
+    /// As [`Self::solve_lunar_eclipse_at_tt`], with input and output in UT1.
+    pub fn solve_lunar_eclipse_at_ut1(
+        &mut self,
+        near: JulianDate,
+    ) -> Result<Option<LunarEclipse>, Error> {
+        self.solve_lunar_eclipse_near(near, Scale::Ut1)
     }
 }
 

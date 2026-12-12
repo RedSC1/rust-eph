@@ -13,13 +13,14 @@ pub use local::{
     VisibleLocalSolarContacts,
 };
 pub use route::{
-    SolarEclipseHorizonCurves, SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge,
-    SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon,
-    SolarEclipseWhere,
+    LocalSolarEclipseBoundary, SolarEclipseHorizonCurves, SolarEclipseMap, SolarEclipseMapBounds,
+    SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint,
+    SolarEclipsePolygon, SolarEclipseWhere,
 };
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
+use std::ops::ControlFlow;
 
 use crate::apparent::{ApparentDeltas, ECLIPSE_TARGETS};
 use crate::event_root::require_interval;
@@ -69,6 +70,7 @@ struct SearchWindow {
     start: JulianDate,
     end: JulianDate,
     ut1: bool,
+    include_start: bool,
 }
 
 struct CorrectionSample<const N: usize> {
@@ -354,6 +356,7 @@ impl Ephemeris {
         &mut self,
         seed: JulianDate,
         window: Option<SearchWindow>,
+        use_ut1: bool,
     ) -> Result<Option<SolarEclipse>, Error> {
         let mut series = CorrectionSeries::new(self, seed)?;
         let maximum = greatest(seed, |t| axis_distance2(series.at(t)?))?;
@@ -364,10 +367,13 @@ impl Ephemeris {
         }
         // Check the refined maximum in the caller's time scale, not the
         // approximate seed. Contacts may lie outside the search window.
-        let use_ut1 = window.is_some_and(|w| w.ut1);
         let output = |eph: &Self, t| if use_ut1 { eph.tt_to_ut1(t) } else { Ok(t) };
         let output_maximum = output(series.eph, maximum)?;
-        if window.is_some_and(|w| output_maximum <= w.start || output_maximum > w.end) {
+        if window.is_some_and(|w| {
+            output_maximum < w.start
+                || (!w.include_start && output_maximum == w.start)
+                || output_maximum > w.end
+        }) {
             return Ok(None);
         }
         let axis = at_peak.central()?;
@@ -420,12 +426,14 @@ impl Ephemeris {
         }))
     }
 
-    fn search_global_solar_eclipse(
+    fn visit_global_solar_eclipses<T>(
         &mut self,
-        start: JulianDate,
-        end: JulianDate,
-        ut1: bool,
-    ) -> Result<Option<SolarEclipse>, Error> {
+        window: SearchWindow,
+        mut visit: impl FnMut(SolarEclipse) -> ControlFlow<T>,
+    ) -> Result<Option<T>, Error> {
+        let SearchWindow {
+            start, end, ut1, ..
+        } = window;
         require_interval(start, end)?;
         let start_tt = if ut1 { self.ut1_to_tt(start)? } else { start };
         let end_tt = if ut1 { self.ut1_to_tt(end)? } else { end };
@@ -449,12 +457,53 @@ impl Ephemeris {
             if seed.seconds_since(end_tt) > MEEUS_SEARCH_PADDING_DAYS * DAY {
                 break;
             }
-            if let Some(e) = self.solve_solar_seed(seed, Some(SearchWindow { start, end, ut1 }))? {
-                return Ok(Some(e));
+            if let Some(event) = self.solve_solar_seed(seed, Some(window), ut1)? {
+                if let ControlFlow::Break(value) = visit(event) {
+                    return Ok(Some(value));
+                }
             }
         }
         self.eclipse_geometric(coverage_end, ECLIPSE_TARGETS)?;
         Ok(None)
+    }
+
+    fn search_global_solar_eclipse(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        ut1: bool,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.visit_global_solar_eclipses(
+            SearchWindow {
+                start,
+                end,
+                ut1,
+                include_start: false,
+            },
+            ControlFlow::Break,
+        )
+    }
+
+    fn collect_global_solar_eclipses(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        ut1: bool,
+    ) -> Result<Vec<SolarEclipse>, Error> {
+        let mut events = Vec::new();
+        self.visit_global_solar_eclipses(
+            SearchWindow {
+                start,
+                end,
+                ut1,
+                include_start: true,
+            },
+            |event| {
+                events.push(event);
+                ControlFlow::<()>::Continue(())
+            },
+        )?;
+        Ok(events)
     }
 
     /// First global solar eclipse with greatest eclipse in `(start, end]` (TT).
@@ -480,6 +529,56 @@ impl Ephemeris {
         end: JulianDate,
     ) -> Result<Option<SolarEclipse>, Error> {
         self.search_global_solar_eclipse(start, end, true)
+    }
+
+    /// All global solar eclipses with greatest eclipse in `[start, end]` (TT),
+    /// earliest first. Contacts can lie outside the window. Unlike the
+    /// first-event search, this includes the start and scans the entire window.
+    pub fn search_solar_eclipses_tt(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+    ) -> Result<Vec<SolarEclipse>, Error> {
+        self.collect_global_solar_eclipses(start, end, false)
+    }
+
+    /// As [`Self::search_solar_eclipses_tt`], with input and output in UT1.
+    pub fn search_solar_eclipses_ut1(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+    ) -> Result<Vec<SolarEclipse>, Error> {
+        self.collect_global_solar_eclipses(start, end, true)
+    }
+
+    fn solve_solar_eclipse_near(
+        &mut self,
+        near: JulianDate,
+        use_ut1: bool,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        let k = meeus_index(near);
+        if !meeus_filter(k) {
+            return Ok(None);
+        }
+        self.solve_solar_seed(meeus_solar_seed(k)?, None, use_ut1)
+    }
+
+    /// Solve the global solar eclipse for the Meeus lunation selected by
+    /// `near`, a TT instant close to the expected eclipse. This neither
+    /// searches subsequent lunations nor clips contacts to a search window.
+    pub fn solve_solar_eclipse_at_tt(
+        &mut self,
+        near: JulianDate,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.solve_solar_eclipse_near(near, false)
+    }
+
+    /// As [`Self::solve_solar_eclipse_at_tt`], with input and output in UT1.
+    pub fn solve_solar_eclipse_at_ut1(
+        &mut self,
+        near: JulianDate,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.solve_solar_eclipse_near(self.ut1_to_tt(near)?, true)
     }
 }
 

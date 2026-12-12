@@ -611,6 +611,12 @@ contact, and U2/U3 for totality. Absent contacts are `None`. To find later
 eclipses, use the returned `maximum` as the start of the next search.
 `search_lunar_eclipse_ut1` accepts UT1 limits and returns all times in UT1.
 
+Use `search_lunar_eclipses_tt(start, end)` or `search_lunar_eclipses_ut1`
+for every global lunar eclipse in the closed interval `[start, end]`, in
+chronological order. `solve_lunar_eclipse_at_tt(near)` or its `_ut1` variant
+checks just the Meeus lunation selected by a date close to the expected event;
+it returns `None` when that lunation has no eclipse.
+
 This follows Taiyin's global circular-limb solver. Meeus screens and seeds
 candidate lunations; apparent Sun/Moon positions refine greatest eclipse.
 Five samples in the true ecliptic of date fit cubic shadow elements used
@@ -673,6 +679,12 @@ partial, total, annular or hybrid eclipse with greatest eclipse in
 are crossings of the shadow axis with Earth, not local totality contacts.
 There are no C contacts if the eclipse is noncentral. The global search takes
 no observer and does not compute a path or select an ephemeris fallback.
+
+Use `search_solar_eclipses_tt(start, end)` or `search_solar_eclipses_ut1`
+to collect the events in the closed interval `[start, end]` in a single scan.
+For only the Meeus lunation at a date near an expected eclipse, use
+`solve_solar_eclipse_at_tt(near)` or `solve_solar_eclipse_at_ut1(near)`.
+Neither entry point clips contacts to the requested interval.
 
 The search uses Taiyin's Meeus lunation and eclipse-season filter, then
 seeds the direct solver at the approximate conjunction. The seed does not
@@ -771,6 +783,16 @@ the fit only at its sample times, not between them. Polynomial evaluation
 does not read ephemeris data; outside the fitted interval it extrapolates
 the polynomial, not the ephemeris. Prefer `solar_eclipse_where_*` for
 instantaneous geographic limits.
+
+For compatibility with Taiyin's standalone circular-cone boundary, use
+`local_solar_eclipse_boundary_tt(tt, longitude_deg, latitude_deg)` or
+`local_solar_eclipse_boundary_ut1(ut1, longitude_deg, latitude_deg)`.
+These return the shadow axis, core and penumbral limits, and the approximate
+core width in kilometres when both core limits intersect Earth. The width
+uses the short longitude difference across the date line. The supplied
+sea-level site affects only the reported total/annular disc-size comparison,
+not the geographic limits. This is distinct from the `solar_eclipse_where_*`
+route snapshot; neither searches for eclipse contacts.
 
 ### Closed map polygons
 
@@ -1387,8 +1409,9 @@ remains visible after sunrise even though sunset was the first crossing
 in the search window.
 
 The Besselian oracle compares exact elements, fitted coefficients and
-residuals, and off-grid evaluation on the same DE441 OPM2. It includes
-total, annular, hybrid, and partial eclipses and a `mu_deg` wrap at 360°.
+residuals, off-grid evaluation, and the standalone TT/UT1 boundaries on
+the same DE441 OPM2. It includes total, annular, hybrid, and partial eclipses,
+a `mu_deg` wrap at 360°, and an annular core straddling the date line.
 
 ```sh
 c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/solar_besselian_oracle.cpp \
@@ -1490,8 +1513,8 @@ positions, since Taiyin's bounded event API can report those as no event.
 Across 145 interior TT/UT1 queries, the largest event-time difference among
 the 144 matches was **0.051 ms**, and one query correctly found no event.
 
-Global lunar eclipse verification uses the same DE441 OPM2 files (or the
-same original BSP) in RustEph and C++, with the same shadow/radius and ΔT:
+Global eclipse verification uses the same DE441 OPM2 files (or the same
+original BSP for the lunar comparison), with the same shadow/radius and ΔT:
 
 ```sh
 c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
@@ -1499,6 +1522,7 @@ c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
     -o /tmp/luna-eclipse-oracle
 export LUNA_ECLIPSE_ORACLE=/tmp/luna-eclipse-oracle
 export DE441_OPM2_SHARD=/absolute/path/to/600y  # sun.opm2, emb.opm2, moon.opm2
+cargo test --release --test global_eclipse_queries_opm2 -- --ignored --nocapture
 cargo test --release --test lunar_eclipse_de441 same_opm2_matches -- --ignored --nocapture
 cargo test --release --test lunar_eclipse_de441 benchmark_same_opm2 -- --ignored --nocapture
 # Optional comparison on the raw BSP:

@@ -1,9 +1,11 @@
 //! Geographic curves of Taiyin's solar eclipse routes.
 
+mod boundary;
 mod core_horizon;
 mod horizon;
 mod map;
 
+pub use boundary::LocalSolarEclipseBoundary;
 pub use horizon::SolarEclipseHorizonCurves;
 use horizon::{HorizonProjections, HorizonSweep};
 use map::MapLayers;
@@ -19,9 +21,9 @@ use super::local::besselian::{instantaneous_route, Polynomial, RouteElements};
 use super::local::{
     circumstances_from_pair, days_from, exact_pair, shift_days, LocalSolarEclipseCircumstances,
 };
-use super::{
-    degrees_normalized, meeus_filter, meeus_index, meeus_solar_seed, SolarEclipse, SolarEclipseKind,
-};
+use super::{degrees_normalized, SolarEclipse, SolarEclipseKind};
+#[cfg(test)]
+use super::{meeus_filter, meeus_index, meeus_solar_seed};
 use crate::frames::{dot, Vector};
 use crate::{Ephemeris, Error, GeodeticObserver, JulianDate};
 
@@ -229,11 +231,23 @@ impl Frame {
 
     fn shadow_limit(
         self,
+        axis: PlanePoint,
+        velocity: PlanePoint,
+        zeta: f64,
+        radius: f64,
+        side: f64,
+    ) -> (PlanePoint, Option<Geo>) {
+        self.shadow_limit_with_moon_radius(axis, velocity, zeta, radius, side, MOON_RATIO)
+    }
+
+    fn shadow_limit_with_moon_radius(
+        self,
         [x, y]: PlanePoint,
         velocity: PlanePoint,
         zeta: f64,
         radius: f64,
         side: f64,
+        moon_radius: f64,
     ) -> (PlanePoint, Option<Geo>) {
         let [vx, vy] = velocity;
         if !radius.is_finite() || vx.hypot(vy) <= 0.0 {
@@ -250,7 +264,7 @@ impl Frame {
         }
         let (nx, ny) = (theta.cos(), theta.sin());
         let p = [x + radius * nx, y + radius * ny];
-        let origin = [x + MOON_RATIO * nx, y + MOON_RATIO * ny, zeta];
+        let origin = [x + moon_radius * nx, y + moon_radius * ny, zeta];
         let direction = [p[0] - origin[0], p[1] - origin[1], -origin[2]];
         (p, self.generator(origin, direction).map(|(geo, _)| geo))
     }
@@ -546,11 +560,7 @@ impl Ephemeris {
         if !(32..=4096).contains(&samples) {
             return Err(Error::InvalidSolarRouteSampleCount);
         }
-        let k = meeus_index(near_tt);
-        if !meeus_filter(k) {
-            return Ok(None);
-        }
-        self.solve_solar_seed(meeus_solar_seed(k)?, None)
+        self.solve_solar_eclipse_at_tt(near_tt)
     }
 
     fn solar_route_curves(
