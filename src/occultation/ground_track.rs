@@ -39,7 +39,7 @@ pub struct LunarOccultationLimitPair {
 pub struct LunarOccultationGroundTrack {
     /// Intersection at the supplied reference epoch, usually the event maximum.
     pub reference: LunarOccultationTrackPoint,
-    /// Last valid intersections when searching outward from the reference epoch.
+    /// Earth-limb tangencies when searching outward from the reference epoch.
     pub center_line_begin_ut1: Option<JulianDate>,
     pub center_line_end_ut1: Option<JulianDate>,
     /// Up to 16 regularly spaced samples between the center-line edges.
@@ -191,22 +191,72 @@ fn normalize_lon(lon: f64) -> f64 {
     lon.sin().atan2(lon.cos())
 }
 
+struct AxisSphereApproach {
+    foot: [f64; 3],
+    unit_direction: [f64; 3],
+    origin_projection: f64,
+}
+
+impl AxisSphereApproach {
+    fn new(mut moon: [f64; 3], target: [f64; 3]) -> Option<Self> {
+        let mut d: [f64; 3] = std::array::from_fn(|i| target[i] - moon[i]);
+        // Scale the ellipsoid to a sphere. Measured from the perpendicular
+        // foot, the quadratic is s² + |foot|² = R², avoiding b² - 4ac.
+        moon[2] /= AXIS_RATIO;
+        d[2] /= AXIS_RATIO;
+        let length = axis_dot(d, d).sqrt();
+        if !length.is_finite() || length <= 0.0 {
+            return None;
+        }
+        let inverse_length = 1.0 / length;
+        let unit_direction = d.map(|x| x * inverse_length);
+        let origin_projection = axis_dot(moon, unit_direction);
+        let foot =
+            std::array::from_fn(|i| (-origin_projection).mul_add(unit_direction[i], moon[i]));
+        foot.iter().all(|x| x.is_finite()).then_some(Self {
+            foot,
+            unit_direction,
+            origin_projection,
+        })
+    }
+
+    fn clearance_km2(&self) -> f64 {
+        EARTH_RADIUS_KM * EARTH_RADIUS_KM - axis_dot(self.foot, self.foot)
+    }
+
+    fn tangent_point(&self, gast: f64) -> Option<Geo> {
+        // Use at the solved limb epoch. The two roots coincide at the foot;
+        // geodetic angles do not depend on its small residual radial error.
+        geodetic_from_scaled_sphere(self.foot, gast)
+    }
+}
+
+fn axis_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 fn intersect_axis(moon: [f64; 3], target: [f64; 3], gast: f64) -> Option<Geo> {
-    let d: [f64; 3] = std::array::from_fn(|i| target[i] - moon[i]);
-    let inv_ratio2 = 1.0 / (AXIS_RATIO * AXIS_RATIO);
-    let a = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] * inv_ratio2;
-    let b = 2.0 * (moon[0] * d[0] + moon[1] * d[1] + moon[2] * d[2] * inv_ratio2);
-    let c = moon[0] * moon[0] + moon[1] * moon[1] + moon[2] * moon[2] * inv_ratio2
-        - EARTH_RADIUS_KM * EARTH_RADIUS_KM;
-    let disc = b * b - 4.0 * a * c;
-    if !a.is_finite() || a <= 0.0 || !disc.is_finite() || disc < 0.0 || !gast.is_finite() {
+    let approach = AxisSphereApproach::new(moon, target)?;
+    let clearance = approach.clearance_km2();
+    if clearance < 0.0 {
         return None;
     }
-    let root = disc.sqrt();
-    let t0 = (-b - root) / (2.0 * a);
-    let t1 = (-b + root) / (2.0 * a);
-    let t = if t0.abs() <= t1.abs() { t0 } else { t1 };
-    geodetic_point(std::array::from_fn(|i| moon[i] + d[i] * t), gast)
+    // The root on the same side of the foot as the Moon is the nearer one.
+    let sign = if approach.origin_projection > 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let s = sign * clearance.sqrt();
+    geodetic_from_scaled_sphere(
+        std::array::from_fn(|i| approach.foot[i] + s * approach.unit_direction[i]),
+        gast,
+    )
+}
+
+fn geodetic_from_scaled_sphere(mut p: [f64; 3], gast: f64) -> Option<Geo> {
+    p[2] *= AXIS_RATIO;
+    geodetic_point(p, gast)
 }
 
 fn geodetic_point([x, y, z]: [f64; 3], gast: f64) -> Option<Geo> {
@@ -214,12 +264,16 @@ fn geodetic_point([x, y, z]: [f64; 3], gast: f64) -> Option<Geo> {
     let fixed_x = x * c + y * s;
     let fixed_y = -x * s + y * c;
     let p = fixed_x.hypot(fixed_y);
-    if !p.is_finite() || p <= 0.0 || !z.is_finite() {
+    if !p.is_finite() || !z.is_finite() || (p == 0.0 && z == 0.0) {
         return None;
     }
     Some(Geo {
-        lon: fixed_y.atan2(fixed_x),
-        lat: (z / (AXIS_RATIO * AXIS_RATIO) / p).atan(),
+        lon: if p == 0.0 {
+            0.0
+        } else {
+            fixed_y.atan2(fixed_x)
+        },
+        lat: (z / (AXIS_RATIO * AXIS_RATIO)).atan2(p),
     })
 }
 
@@ -283,36 +337,46 @@ fn nearest_observer(moon: [f64; 3], target: [f64; 3], gast: f64) -> Option<Geo> 
 fn find_edge(
     maximum: JulianDate,
     direction: f64,
-    axis: &mut impl FnMut(JulianDate) -> Result<Option<Geo>, Error>,
+    clearance: &mut impl FnMut(JulianDate) -> Result<f64, Error>,
 ) -> Result<Option<JulianDate>, Error> {
     let mut inside = maximum;
+    let mut inside_margin = clearance(inside)?;
+    if inside_margin < 0.0 {
+        return Ok(None);
+    }
     let mut outside = None;
     let mut offset = EDGE_SCAN_STEP_DAYS;
     while offset <= SEED_WINDOW + 1e-12 {
         let candidate = shift(maximum, direction * offset)?;
-        if axis(candidate)?.is_none() {
-            outside = Some(candidate);
+        let margin = clearance(candidate)?;
+        if margin < 0.0 {
+            outside = Some((candidate, margin));
             break;
         }
         inside = candidate;
+        inside_margin = margin;
         offset += EDGE_SCAN_STEP_DAYS;
     }
-    let Some(mut outside) = outside else {
+    let Some((mut outside, mut outside_margin)) = outside else {
         return Ok(None);
     };
     for _ in 0..48 {
         let span = days_between(inside, outside);
-        if span.abs() <= EDGE_TOLERANCE_DAYS {
+        if inside_margin == 0.0 || span.abs() <= EDGE_TOLERANCE_DAYS {
             break;
         }
         let mid = shift(inside, 0.5 * span)?;
-        if axis(mid)?.is_some() {
+        let margin = clearance(mid)?;
+        if margin >= 0.0 {
             inside = mid;
+            inside_margin = margin;
         } else {
             outside = mid;
+            outside_margin = margin;
         }
     }
-    Ok(Some(inside))
+    let fraction = inside_margin / (inside_margin - outside_margin);
+    shift(inside, fraction * days_between(inside, outside)).map(Some)
 }
 
 fn outer_limit(
@@ -483,6 +547,18 @@ impl Ephemeris {
         t: JulianDate,
         place: OccultationPlace,
     ) -> Result<([[f64; 3]; 2], f64), Error> {
+        let axis = self.occultation_axis_vectors(target, t, place)?;
+        let tt = self.ut1_to_tt(t)?;
+        let gast = self.greenwich_apparent_sidereal_time(t, tt);
+        Ok((axis, gast))
+    }
+
+    fn occultation_axis_vectors(
+        &mut self,
+        target: Target,
+        t: JulianDate,
+        place: OccultationPlace,
+    ) -> Result<[[f64; 3]; 2], Error> {
         let [m, s] = self.occultation_places::<false, true>(
             target,
             t,
@@ -490,15 +566,36 @@ impl Ephemeris {
             ApparentFrame::TrueEquatorOfDate,
             place,
         )?;
-        let tt = self.ut1_to_tt(t)?;
-        let gast = self.greenwich_apparent_sidereal_time(t, tt);
-        Ok((
-            [
-                sphere(m.lon, m.lat, m.range_km),
-                sphere(s.lon, s.lat, s.range_km),
-            ],
-            gast,
-        ))
+        Ok([
+            sphere(m.lon, m.lat, m.range_km),
+            sphere(s.lon, s.lat, s.range_km),
+        ])
+    }
+
+    fn occultation_center_line_edge(
+        &mut self,
+        target: Target,
+        reference: JulianDate,
+        direction: f64,
+        place: OccultationPlace,
+    ) -> Result<Option<(JulianDate, Geo)>, Error> {
+        // Clearance is invariant under rotation about Earth's axis, so no
+        // GAST or geographic intersection is needed while finding the time.
+        let mut clearance = |t| {
+            let [moon, body] = self.occultation_axis_vectors(target, t, place)?;
+            AxisSphereApproach::new(moon, body)
+                .map(|a| a.clearance_km2())
+                .filter(|m| m.is_finite())
+                .ok_or(Error::UndefinedDirection)
+        };
+        let Some(t) = find_edge(reference, direction, &mut clearance)? else {
+            return Ok(None);
+        };
+        let ([moon, body], gast) = self.occultation_axis_state(target, t, place)?;
+        let point = AxisSphereApproach::new(moon, body)
+            .and_then(|a| a.tangent_point(gast))
+            .ok_or(Error::UndefinedDirection)?;
+        Ok(Some((t, point)))
     }
 
     fn occultation_ground_track(
@@ -507,31 +604,37 @@ impl Ephemeris {
         reference: JulianDate,
         place: OccultationPlace,
     ) -> Result<Option<LunarOccultationGroundTrack>, Error> {
-        let mut axis = |t| self.occultation_axis_point(target, t, place);
-        let Some(point) = axis(reference)? else {
+        let Some(point) = self.occultation_axis_point(target, reference, place)? else {
             return Ok(None);
         };
-        let begin = find_edge(reference, -1.0, &mut axis)?;
-        let end = find_edge(reference, 1.0, &mut axis)?;
+        let begin = self.occultation_center_line_edge(target, reference, -1.0, place)?;
+        let end = self.occultation_center_line_edge(target, reference, 1.0, place)?;
         let mut result = LunarOccultationGroundTrack {
             reference: point.point(reference),
-            center_line_begin_ut1: begin,
-            center_line_end_ut1: end,
+            center_line_begin_ut1: begin.map(|(t, _)| t),
+            center_line_end_ut1: end.map(|(t, _)| t),
             center_line: Vec::new(),
             center_line_distance_km: None,
             outer_limits: Vec::new(),
             outer_mean_width_km: None,
             outer_max_width_km: None,
         };
-        if let (Some(begin), Some(end)) = (begin, end) {
+        if let (Some((begin, first_point)), Some((end, last_point))) = (begin, end) {
             if begin < end {
                 let span = days_between(begin, end);
                 let mut previous: Option<Geo> = None;
                 let mut distance = 0.0;
                 for i in 0..PATH_POINTS {
-                    let frac = i as f64 / (PATH_POINTS - 1) as f64;
-                    let t = shift(begin, frac * span)?;
-                    if let Some(p) = axis(t)? {
+                    let (t, point) = if i == 0 {
+                        (begin, Some(first_point))
+                    } else if i == PATH_POINTS - 1 {
+                        (end, Some(last_point))
+                    } else {
+                        let frac = i as f64 / (PATH_POINTS - 1) as f64;
+                        let t = shift(begin, frac * span)?;
+                        (t, self.occultation_axis_point(target, t, place)?)
+                    };
+                    if let Some(p) = point {
                         if let Some(prev) = previous {
                             distance += prev.distance(p);
                         }
@@ -668,15 +771,33 @@ mod tests {
     }
 
     #[test]
-    fn center_line_edges_keep_the_last_valid_sample() {
+    fn stable_quadratic_distinguishes_near_tangent_hits_and_misses() {
+        for offset in [-1.0e-8, 1.0e-8] {
+            let y = EARTH_RADIUS_KM + offset;
+            let moon = [384_000.0, y, 0.0];
+            let target = [1e15, y, 0.0];
+            let axis = AxisSphereApproach::new(moon, target).unwrap();
+            let margin = (EARTH_RADIUS_KM - y) * (EARTH_RADIUS_KM + y);
+            assert!((axis.clearance_km2() - margin).abs() < 3e-8);
+            let p = intersect_axis(moon, target, 0.25);
+            assert_eq!(p.is_some(), offset < 0.0);
+            if let Some(p) = p {
+                assert!((p.lon - (y.atan2(margin.sqrt()) - 0.25)).abs() < 2e-8);
+            }
+            let tangent = axis.tangent_point(0.25).unwrap();
+            assert!((tangent.lon - (FRAC_PI_2 - 0.25)).abs() < 1e-12);
+            assert_eq!(tangent.lat, 0.0);
+        }
+        assert!(AxisSphereApproach::new([1.0; 3], [1.0; 3]).is_none());
+    }
+
+    #[test]
+    fn center_line_edges_solve_signed_clearance() {
         let epoch = JulianDate::from_jd(2_451_545.0).unwrap();
-        let mut axis = |t: JulianDate| {
-            Ok((t.seconds_since(epoch).abs() <= 173.0).then_some(Geo { lon: 0.0, lat: 0.0 }))
-        };
+        let mut clearance = |t: JulianDate| Ok(173.0 - t.seconds_since(epoch).abs());
         for sign in [-1.0, 1.0] {
-            let edge = find_edge(epoch, sign, &mut axis).unwrap().unwrap();
-            assert!(axis(edge).unwrap().is_some());
-            assert!((edge.seconds_since(epoch) - sign * 173.0).abs() < 1e-7);
+            let edge = find_edge(epoch, sign, &mut clearance).unwrap().unwrap();
+            assert!((edge.seconds_since(epoch) - sign * 173.0).abs() < 1e-10);
         }
     }
 }
