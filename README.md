@@ -25,20 +25,42 @@ cargo run --release --example state -- /path/to/de441.bsp 4 399 0
 
 - Inputs: NAIF target and reference-center IDs, and `f64` TDB seconds past
   J2000. Outputs: geometric Cartesian state, SPK J2000 frame, km and km/s.
-  Type 2 velocity is the analytical derivative of position. `state()` itself
-  remains geometric; use the apparent entry points below for corrections.
+  `state()` remains geometric; use the apparent entry points below for corrections.
 - `load_spk_parts([...], JplRelease::De441)` accepts parts of the same declared
   solution. Overlapping segments have deterministic SPK ordering: last file,
   then last matching segment. Missing coverage, missing target, and read
   failures are errors. There is no directory scan, automatic fallback, or
   substitution of a system barycenter for a physical center.
-- Supports IEEE DAF/SPK Type 2 in frame 1. File offsets are 64 bit; the loader
+- Supports IEEE DAF/SPK Types 2, 3, 20, and 21 in frame 1. Type 2 differentiates
+  its position series; Type 3 reads its own velocity series; Type 20 integrates
+  its scaled velocity from the position at each record's midpoint. Type 21
+  evaluates extended modified difference arrays and uses the first record
+  whose end epoch equals or exceeds the requested epoch.
+  File offsets are 64 bit; the loader
   reads segment metadata, then individual polynomial records as needed.
   Each opened file reuses up to 16 recently loaded coefficient records.
   Leave SPK files unchanged while they are open.
   Choose `JplRelease::De441` or `JplRelease::De442` explicitly; the solution is
   not inferred from a filename or verified by the generic SPK header. Do not
   mix different solutions as parts.
+
+The optional SPK conformance test compares against CSPICE (via Python
+SpiceyPy) using Type 3/20 files written by CSPICE and a Horizons Chiron
+Type 21 BSP. The reader itself has no SPICE dependency.
+
+```sh
+SPK_TYPE21_BSP=/path/to/chiron.bsp cargo test --release --test explicit_spk \
+    spk_types_3_20_21_match_cspice -- --ignored --nocapture
+```
+
+To include Taiyin's direct and compiled SPK readers in that same check,
+build this helper and set `SPK_TYPES_TAIYIN_ORACLE` before running the test:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/spk_types_taiyin_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/spk-types-taiyin
+export SPK_TYPES_TAIYIN_ORACLE=/tmp/spk-types-taiyin
+```
 
 ## Loading OPM2 instead of SPK
 

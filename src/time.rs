@@ -110,6 +110,10 @@ impl Epoch {
     pub(crate) fn seconds_from(self, boundary: f64) -> f64 {
         (self.base - boundary) + self.offset
     }
+
+    pub(crate) fn seconds_since(self, other: Self) -> f64 {
+        (self.base - other.base) + (self.offset - other.offset)
+    }
 }
 
 impl JplRelease {

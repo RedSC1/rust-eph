@@ -5,10 +5,13 @@ use std::path::Path;
 
 use crate::{Epoch, Error, State};
 
+mod extra;
+use extra::{eval_type20, eval_type21, eval_type3, Type20Grid, TYPE21_TERMS};
+
 const DAF_RECORD_BYTES: usize = 1024;
 const SUMMARY_BYTES: usize = 40; // ND=2, NI=6 (two i32s per DAF word)
 const MAX_TYPE2_RECORD_WORDS: u64 = 4096;
-const TYPE2_CACHE_RECORDS: usize = 16;
+const CACHE_RECORDS: usize = 16;
 
 #[derive(Clone, Copy)]
 enum Endian {
@@ -35,13 +38,20 @@ impl Endian {
 }
 
 #[derive(Clone, Copy)]
+enum Format {
+    Type2 { init: f64, interval: f64 },
+    Type3 { init: f64, interval: f64 },
+    Type20(Type20Grid),
+    Type21 { maxdim: usize, epochs: usize },
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Segment {
     pub center: i32,
     start: f64,
     end: f64,
     data_byte: u64,
-    init: f64,
-    interval: f64,
+    format: Format,
     words: u64,
     count: u64,
 }
@@ -50,6 +60,7 @@ pub(crate) struct Kernel {
     file: File,
     endian: Endian,
     targets: BTreeMap<i32, Vec<Segment>>,
+    epoch_tables: Vec<Box<[f64]>>,
     records: RecordCache,
 }
 
@@ -63,7 +74,7 @@ struct CachedRecord {
 // the SPK segment and record normally; only the file read is skipped on a hit.
 #[derive(Default)]
 struct RecordCache {
-    entries: [CachedRecord; TYPE2_CACHE_RECORDS],
+    entries: [CachedRecord; CACHE_RECORDS],
     next: usize,
 }
 
@@ -87,7 +98,7 @@ impl RecordCache {
         entry.bytes.resize(size, 0);
         read_at(file, offset, &mut entry.bytes)?;
         entry.offset = Some(offset);
-        self.next = (self.next + 1) % TYPE2_CACHE_RECORDS;
+        self.next = (self.next + 1) % CACHE_RECORDS;
         Ok(&entry.bytes)
     }
 }
@@ -100,6 +111,42 @@ fn read_at(file: &mut (impl Read + Seek), offset: u64, buffer: &mut [u8]) -> Res
 
 fn whole(value: f64, min: u64, max: u64) -> Option<u64> {
     (value >= min as f64 && value <= max as f64 && value.fract() == 0.0).then_some(value as u64)
+}
+
+fn record_count(value: f64) -> Result<u64, Error> {
+    whole(value, 1, i32::MAX as u64).ok_or(Error::InvalidSpk("invalid SPK record count"))
+}
+
+fn read_type21_epochs(
+    file: &mut File,
+    endian: Endian,
+    offset: u64,
+    count: u64,
+) -> Result<Box<[f64]>, Error> {
+    // The monotone epoch table is small relative to the coefficient records.
+    // Read it once for binary search; coefficient records remain on-demand.
+    let mut epochs = Vec::new();
+    epochs
+        .try_reserve_exact(count as usize)
+        .map_err(|_| Error::InvalidSpk("cannot allocate Type 21 epoch table"))?;
+    let mut last = f64::NEG_INFINITY;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut raw = [0u8; 1024];
+    let mut remaining = count as usize;
+    while remaining != 0 {
+        let n = remaining.min(raw.len() / 8);
+        file.read_exact(&mut raw[..n * 8])?;
+        for j in 0..n {
+            let epoch = endian.f64(&raw, j * 8);
+            if !epoch.is_finite() || epoch <= last {
+                return Err(Error::InvalidSpk("unordered or non-finite Type 21 epochs"));
+            }
+            epochs.push(epoch);
+            last = epoch;
+        }
+        remaining -= n;
+    }
+    Ok(epochs.into_boxed_slice())
 }
 
 impl Kernel {
@@ -133,7 +180,8 @@ impl Kernel {
         let mut current = first as u64;
         let mut previous = 0;
         let mut targets: BTreeMap<i32, Vec<Segment>> = BTreeMap::new();
-        let mut directory = [0; 32];
+        let mut directory = [0; 56];
+        let mut epoch_tables = Vec::new();
         loop {
             // Each summary record is followed by its corresponding name record.
             if current >= max_record || !visited.insert(current) {
@@ -170,41 +218,102 @@ impl Kernel {
                     || !end.is_finite()
                     || start > end
                     || first_word < 1
-                    || last_word - first_word + 1 < 9
+                    || last_word < first_word
                     || last_word >= free
                 {
                     return Err(Error::InvalidSpk("invalid segment coverage or data bounds"));
                 }
-                if kind != 2 || frame != 1 {
+                if !matches!(kind, 2 | 3 | 20 | 21) || frame != 1 {
                     return Err(Error::UnsupportedSegment {
                         target,
                         kind,
                         frame,
                     });
                 }
-                // Addresses in the descriptor are inclusive and one-based.
-                read_at(&mut file, (last_word - 4) as u64 * 8, &mut directory)?;
-                let init = endian.f64(&directory, 0);
-                let interval = endian.f64(&directory, 8);
-                let words = whole(endian.f64(&directory, 16), 5, MAX_TYPE2_RECORD_WORDS)
-                    .filter(|&words| (words - 2) % 3 == 0)
-                    .ok_or(Error::InvalidSpk("invalid Type 2 record size"))?;
-                let count = whole(endian.f64(&directory, 24), 1, i32::MAX as u64)
-                    .ok_or(Error::InvalidSpk("invalid Type 2 record count"))?;
-                if !init.is_finite()
-                    || !interval.is_finite()
-                    || interval <= 0.0
-                    || words * count != (last_word - first_word + 1 - 4) as u64
-                {
-                    return Err(Error::InvalidSpk("invalid Type 2 directory"));
+                let data_byte = (first_word - 1) as u64 * 8;
+                let size = (last_word - first_word + 1) as u64;
+                let footer = match kind {
+                    20 => 7,
+                    21 => 2,
+                    _ => 4,
+                };
+                if size <= footer {
+                    return Err(Error::InvalidSpk("incomplete segment directory"));
                 }
+                let payload = size - footer;
+                read_at(
+                    &mut file,
+                    data_byte + payload * 8,
+                    &mut directory[..footer as usize * 8],
+                )?;
+                let value = |i| endian.f64(&directory, i * 8);
+                let count = record_count(value(footer as usize - 1))?;
+                let (format, words) = match kind {
+                    2 | 3 => {
+                        let init = value(0);
+                        let interval = value(1);
+                        let components = if kind == 2 { 3 } else { 6 };
+                        let limit = if kind == 2 {
+                            MAX_TYPE2_RECORD_WORDS
+                        } else {
+                            2 + 6 * 128
+                        };
+                        let words = whole(value(2), 2 + components, limit)
+                            .filter(|words| (words - 2) % components == 0)
+                            .ok_or(Error::InvalidSpk("invalid SPK Chebyshev record size"))?;
+                        if !init.is_finite()
+                            || !interval.is_finite()
+                            || interval <= 0.0
+                            || words * count != payload
+                        {
+                            return Err(Error::InvalidSpk("invalid SPK Chebyshev directory"));
+                        }
+                        let format = if kind == 2 {
+                            Format::Type2 { init, interval }
+                        } else {
+                            Format::Type3 { init, interval }
+                        };
+                        (format, words)
+                    }
+                    20 => {
+                        let grid =
+                            Type20Grid::new(value(0), value(1), value(2), value(3), value(4))?;
+                        let words = whole(value(5), 6, 3 * (128 + 1))
+                            .filter(|words| words % 3 == 0 && words * count == payload)
+                            .ok_or(Error::InvalidSpk("invalid Type 20 record size"))?;
+                        (Format::Type20(grid), words)
+                    }
+                    21 => {
+                        let maxdim = whole(value(0), 1, TYPE21_TERMS as u64)
+                            .ok_or(Error::InvalidSpk("invalid Type 21 difference-line size"))?
+                            as usize;
+                        let words = (4 * maxdim + 11) as u64;
+                        if (words + 1) * count + count / 100 != payload {
+                            return Err(Error::InvalidSpk("invalid Type 21 directory"));
+                        }
+                        let epochs = epoch_tables.len();
+                        let table = read_type21_epochs(
+                            &mut file,
+                            endian,
+                            data_byte + words * count * 8,
+                            count,
+                        )?;
+                        if end > *table.last().unwrap() {
+                            return Err(Error::InvalidSpk(
+                                "Type 21 epochs do not cover segment end",
+                            ));
+                        }
+                        epoch_tables.push(table);
+                        (Format::Type21 { maxdim, epochs }, words)
+                    }
+                    _ => unreachable!(),
+                };
                 targets.entry(target).or_default().push(Segment {
                     center,
                     start,
                     end,
-                    data_byte: (first_word - 1) as u64 * 8,
-                    init,
-                    interval,
+                    data_byte,
+                    format,
                     words,
                     count,
                 });
@@ -222,6 +331,7 @@ impl Kernel {
             file,
             endian,
             targets,
+            epoch_tables,
             records: RecordCache::default(),
         })
     }
@@ -244,18 +354,44 @@ impl Kernel {
         s: Segment,
         et: Epoch,
     ) -> Result<(State, [f64; 3]), Error> {
-        let rec = record_index(s.init, s.interval, s.count, et);
+        let rec = match s.format {
+            Format::Type2 { init, interval } | Format::Type3 { init, interval } => {
+                record_index(init, interval, s.count, et)
+            }
+            Format::Type20(grid) => grid.record_index(s.count, et)?,
+            Format::Type21 { maxdim, epochs } => {
+                let state = self.evaluate_type21(s, maxdim, epochs, et)?;
+                let acceleration = if ACCEL {
+                    // Same 0.001-day velocity stencil as the C++ SPK reader.
+                    self.type21_acceleration(s, maxdim, epochs, et, state)?
+                } else {
+                    [0.0; 3]
+                };
+                return checked_state(state, acceleration);
+            }
+        };
         let bytes = (s.words * 8) as usize;
         let record = self
             .records
             .read(&mut self.file, s.data_byte + rec * bytes as u64, bytes)?;
+        let word = |i| self.endian.f64(record, i * 8);
+        if let Format::Type20(grid) = s.format {
+            let (state, acceleration) =
+                eval_type20::<ACCEL>(word, s.words as usize, grid, rec, et)?;
+            return checked_state(state, acceleration);
+        }
         let mid = self.endian.f64(record, 0);
         let radius = self.endian.f64(record, 8);
         let x = et.seconds_from(mid) / radius;
         if !radius.is_finite() || radius <= 0.0 || !x.is_finite() || x.abs() > 1.0 + 1e-12 {
             return Err(Error::InvalidSpk(
-                "epoch does not lie in the selected Type 2 record",
+                "epoch does not lie in the selected Chebyshev record",
             ));
+        }
+        if matches!(s.format, Format::Type3 { .. }) {
+            let (state, acceleration) =
+                eval_type3::<ACCEL>(word, (s.words as usize - 2) / 6, x, radius);
+            return checked_state(state, acceleration);
         }
         let n = (s.words as usize - 2) / 3;
         let mut out = State::default();
@@ -275,6 +411,84 @@ impl Kernel {
             out.velocity_km_s[axis] = velocity;
         }
         Ok((out, acceleration))
+    }
+
+    fn evaluate_type21(
+        &mut self,
+        s: Segment,
+        maxdim: usize,
+        epochs: usize,
+        et: Epoch,
+    ) -> Result<State, Error> {
+        // A tag is the final epoch of its record: use the first tag >= ET.
+        let index = self.epoch_tables[epochs].partition_point(|&end| et.seconds_from(end) > 0.0);
+        let bytes = (s.words * 8) as usize;
+        if index as u64 >= s.count {
+            return Err(Error::InvalidSpk("epoch after last Type 21 record"));
+        }
+        let record = self.records.read(
+            &mut self.file,
+            s.data_byte + index as u64 * bytes as u64,
+            bytes,
+        )?;
+        eval_type21(|i| self.endian.f64(record, i * 8), maxdim, et)
+    }
+
+    fn type21_acceleration(
+        &mut self,
+        s: Segment,
+        maxdim: usize,
+        epochs: usize,
+        et: Epoch,
+        current: State,
+    ) -> Result<[f64; 3], Error> {
+        const STEP: f64 = 86.4;
+        let before = et.seconds_from(s.start);
+        let after = -et.seconds_from(s.end);
+        let (left, right, span) = if before >= STEP && after >= STEP {
+            (
+                self.evaluate_type21(s, maxdim, epochs, et.shifted(-STEP))?,
+                self.evaluate_type21(s, maxdim, epochs, et.shifted(STEP))?,
+                2.0 * STEP,
+            )
+        } else if after > 0.0 && before <= after {
+            let h = STEP.min(after);
+            let next = if h == after {
+                Epoch::from_seconds(s.end)
+            } else {
+                et.shifted(h)
+            };
+            (current, self.evaluate_type21(s, maxdim, epochs, next)?, h)
+        } else if before > 0.0 {
+            let h = STEP.min(before);
+            let prev = if h == before {
+                Epoch::from_seconds(s.start)
+            } else {
+                et.shifted(-h)
+            };
+            (self.evaluate_type21(s, maxdim, epochs, prev)?, current, h)
+        } else {
+            return Err(Error::InvalidSpk(
+                "Type 21 acceleration requires a nonzero segment interval",
+            ));
+        };
+        Ok(std::array::from_fn(|i| {
+            (right.velocity_km_s[i] - left.velocity_km_s[i]) / span
+        }))
+    }
+}
+
+fn checked_state(state: State, acceleration: [f64; 3]) -> Result<(State, [f64; 3]), Error> {
+    if state
+        .position_km
+        .into_iter()
+        .chain(state.velocity_km_s)
+        .chain(acceleration)
+        .all(f64::is_finite)
+    {
+        Ok((state, acceleration))
+    } else {
+        Err(Error::InvalidSpk("non-finite SPK state"))
     }
 }
 
@@ -368,20 +582,20 @@ mod tests {
         assert_eq!(cache.read(&mut file, 1, 2).unwrap(), [1, 2]);
         assert_eq!(cache.read(&mut file, 0, 2).unwrap(), [0, 1]);
         assert_eq!(file.seeks, 3);
-        for offset in 2..TYPE2_CACHE_RECORDS as u64 - 1 {
+        for offset in 2..CACHE_RECORDS as u64 - 1 {
             assert_eq!(cache.read(&mut file, offset, 1).unwrap(), [offset as u8]);
         }
-        assert_eq!(file.seeks, TYPE2_CACHE_RECORDS);
+        assert_eq!(file.seeks, CACHE_RECORDS);
         cache.read(&mut file, 32, 3).unwrap();
         // The oldest range was evicted, but another range at that offset remains.
         assert_eq!(cache.read(&mut file, 0, 3).unwrap(), [0, 1, 2]);
         assert_eq!(cache.read(&mut file, 0, 2).unwrap(), [0, 1]);
-        assert_eq!(file.seeks, TYPE2_CACHE_RECORDS + 2);
+        assert_eq!(file.seeks, CACHE_RECORDS + 2);
     }
 
     #[test]
     fn record_cache_does_not_keep_partial_reads() {
-        let len = TYPE2_CACHE_RECORDS as u64 + 1;
+        let len = CACHE_RECORDS as u64 + 1;
         let mut file = CountedReader {
             data: Cursor::new((0..len as u8).collect()),
             seeks: 0,
@@ -397,7 +611,7 @@ mod tests {
             ));
         }
         assert_eq!(cache.read(&mut file, 0, 2).unwrap(), [0, 1]);
-        assert_eq!(file.seeks, TYPE2_CACHE_RECORDS + 3);
+        assert_eq!(file.seeks, CACHE_RECORDS + 3);
     }
 
     #[test]
