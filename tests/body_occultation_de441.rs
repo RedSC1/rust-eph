@@ -5,7 +5,8 @@ use std::process::{Command, Stdio};
 
 use luna_ephemeris::{
     BodyOccultationOptions, Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate,
-    LunarBodyOccultationKind, OccultationCentrality, OccultationDirection, OccultationPlace,
+    LunarBodyOccultationKind, LunarOccultationFilter, OccultationCentrality, OccultationDirection,
+    OccultationPlace,
 };
 
 fn required(var: &str) -> PathBuf {
@@ -25,6 +26,7 @@ struct Case {
     backward: bool,
     one: bool,
     mode: u8,
+    filter: u8,
 }
 
 fn site(lon: f64, lat: f64, height: f64) -> GeodeticObserver {
@@ -106,6 +108,7 @@ fn planetary_occultations_match_cpp_on_opm2_and_cross_check_swiss() {
             backward: false,
             one: false,
             mode: 0,
+            filter: 0,
         };
         cases.push(base);
         cases.push(Case {
@@ -181,6 +184,46 @@ fn planetary_occultations_match_cpp_on_opm2_and_cross_check_swiss() {
             ..saturn
         },
     ]);
+    let partial_saturn = Case {
+        local: true,
+        start: 2_460_406.68,
+        lat: -25.7,
+        one: true,
+        swiss_id: -1,
+        ..saturn
+    };
+    cases.extend([
+        Case {
+            filter: 1,
+            ..partial_saturn
+        }, // accept a real partial
+        Case {
+            filter: 2,
+            ..partial_saturn
+        }, // total alone rejects it
+        Case {
+            filter: 1 | 2,
+            ..partial_saturn
+        }, // OR, not AND
+        Case {
+            filter: 4,
+            ..partial_saturn
+        }, // not grazing
+        Case {
+            filter: 8,
+            ..partial_saturn
+        }, // not central at this epoch
+        Case {
+            filter: 16,
+            ..partial_saturn
+        }, // accept noncentral
+        Case {
+            local: true,
+            filter: 1,
+            swiss_id: -1,
+            ..saturn
+        }, // continue past rejected total events
+    ]);
 
     let mut input = String::new();
     let mut rows = Vec::new();
@@ -200,7 +243,22 @@ fn planetary_occultations_match_cpp_on_opm2_and_cross_check_swiss() {
                 _ => OccultationPlace::default(),
             },
         };
-        let result = if case.local {
+        let result = if case.filter != 0 {
+            eph.search_lunar_body_occultation_ut1(
+                case.id,
+                case.radius,
+                start,
+                case.local.then(|| site(case.lon, case.lat, case.height)),
+                options,
+                LunarOccultationFilter {
+                    partial: case.filter & 1 != 0,
+                    total: case.filter & 2 != 0,
+                    grazing: case.filter & 4 != 0,
+                    central: case.filter & 8 != 0,
+                    noncentral: case.filter & 16 != 0,
+                },
+            )
+        } else if case.local {
             eph.search_local_lunar_body_occultation_ut1(
                 case.id,
                 case.radius,
@@ -216,7 +274,7 @@ fn planetary_occultations_match_cpp_on_opm2_and_cross_check_swiss() {
         let (peak_day, peak_frac) = result.event.map_or((0, 0.0), |e| e.maximum_ut1.parts());
         writeln!(
             &mut input,
-            "{} {} {} {} {} {} {day} {frac:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {delta:.17e} {peak_day} {peak_frac:.17e}",
+            "{} {} {} {} {} {} {day} {frac:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {delta:.17e} {peak_day} {peak_frac:.17e} {}",
             case.id,
             case.swiss_id,
             u8::from(case.local),
@@ -226,7 +284,8 @@ fn planetary_occultations_match_cpp_on_opm2_and_cross_check_swiss() {
             case.lon,
             case.lat,
             case.height,
-            case.radius
+            case.radius,
+            case.filter,
         )
         .unwrap();
         rows.push((case, start, result));
@@ -258,6 +317,7 @@ fn planetary_occultations_match_cpp_on_opm2_and_cross_check_swiss() {
     let mut residual_native_radius = 0.0_f64;
     let mut partial = 0;
     let mut misses = 0;
+    let mut max_fraction_delta = 0.0_f64;
     for (case, start, result) in rows {
         let row: Vec<f64> = lines
             .next()
@@ -265,9 +325,24 @@ fn planetary_occultations_match_cpp_on_opm2_and_cross_check_swiss() {
             .split_whitespace()
             .map(|s| s.parse().unwrap())
             .collect();
-        assert_eq!(row.len(), 23);
+        assert_eq!(row.len(), 30);
         assert_eq!(result.event.is_some(), row[0] == 1.0, "{case:?}");
         assert_eq!(result.candidate_count, row[2] as u32, "{case:?}");
+        if case.filter != 0 {
+            if case.one {
+                assert_eq!(result.candidate_count, 1);
+                assert_eq!(
+                    result.event.is_some(),
+                    matches!(case.filter, 1 | 3 | 16),
+                    "{case:?}"
+                );
+            } else {
+                assert!(
+                    result.candidate_count > 1,
+                    "{case:?}: should continue after the first rejection"
+                );
+            }
+        }
         let cand = result.last_candidate.unwrap();
         assert!(
             (cand.conjunction_ut1.seconds_since(start) - row[3]).abs() < 1e-3,
@@ -294,6 +369,36 @@ fn planetary_occultations_match_cpp_on_opm2_and_cross_check_swiss() {
             OccultationCentrality::Unavailable => 64,
         };
         assert_eq!(row[1] as u32 & (16 | 32 | 64), central, "{case:?}");
+        let ph = event.phenomena();
+        // Separate the formula comparison from the known rounding of the
+        // two independent closest-approach epochs.
+        let mut aligned = event;
+        aligned.separation_rad = row[27];
+        aligned.moon_radius_rad = row[28];
+        aligned.target_radius_rad = row[29];
+        let align = aligned.phenomena();
+        for (i, (rust, cpp)) in [
+            align.diameter_ratio,
+            align.magnitude,
+            align.obscuration,
+            align.occulted_fraction,
+        ]
+        .into_iter()
+        .zip(&row[23..27])
+        .enumerate()
+        {
+            let delta = (rust - cpp).abs();
+            assert!(
+                delta < 2e-13_f64.max(cpp.abs() * 2e-13),
+                "{case:?} phenomena {i}: {rust} vs {cpp}"
+            );
+        }
+        let fraction_delta = (ph.occulted_fraction - row[26]).abs();
+        assert!(
+            fraction_delta < 5e-6,
+            "{case:?}: independent fraction {fraction_delta}"
+        );
+        max_fraction_delta = max_fraction_delta.max(fraction_delta);
         let c = event.contacts;
         assert!(c.c1.seconds_since(event.maximum_ut1) <= 0.0);
         assert!(c.c4.seconds_since(event.maximum_ut1) >= 0.0);
@@ -363,6 +468,7 @@ fn planetary_occultations_match_cpp_on_opm2_and_cross_check_swiss() {
     );
     eprintln!("max absolute C++ objective cosine differences at the two closest-approach epochs: {peak_cosine_delta:?}");
     eprintln!("Independent Swiss native-radius solve vs. Swiss native local search: {residual_native_radius:.6} s");
+    eprintln!("max occulted fraction difference vs C++: {max_fraction_delta:.3e}");
     assert!(residual_native_radius < 0.02);
 
     let epoch = JulianDate::from_jd(saturn.start).unwrap();

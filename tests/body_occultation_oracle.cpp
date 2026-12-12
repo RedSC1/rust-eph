@@ -109,11 +109,11 @@ int main(int argc, char** argv) {
     char version[256] = {};
     std::cout << swe_version(version) << '\n' << std::setprecision(17);
 
-    int body, swiss_body, local, backward, first_only, mode;
+    int body, swiss_body, local, backward, first_only, mode, filter;
     int64_t day, peak_day;
     double frac, lon, lat, height, radius, delta_t_s, peak_frac;
     while (std::cin >> body >> swiss_body >> local >> backward >> first_only >> mode
-            >> day >> frac >> lon >> lat >> height >> radius >> delta_t_s >> peak_day >> peak_frac) {
+            >> day >> frac >> lon >> lat >> height >> radius >> delta_t_s >> peak_day >> peak_frac >> filter) {
         if (local && native_context_set_observer_location(&ctx,
                 native_observer_location_degrees(lon, lat, height)) != TAIYIN_STATUS_OK) return 4;
         const SplitJulianDate start(day, frac);
@@ -122,6 +122,7 @@ int main(int argc, char** argv) {
         if (first_only) flags |= TAIYIN_OCCULTATION_SEARCH_ONE_CANDIDATE;
         if (mode == 1) flags |= TAIYIN_NATIVE_POSITION_TRUEPOS;
         if (mode == 2) flags |= TAIYIN_NATIVE_POSITION_ASTROMETRIC;
+        flags |= static_cast<uint64_t>(filter) << 40;
         LunarBodyOccultationSearchResult event;
         EphemerisEvalDiagnostic diagnostic;
         const auto status = local
@@ -187,6 +188,10 @@ int main(int argc, char** argv) {
                 || !separation_cosine(ctx, SplitJulianDate(peak_day, peak_frac), body, observed, b)) return 9;
             std::cout << ' ' << a - b;
         } else std::cout << " nan";
+        const auto& ph = event.phenomena;
+        std::cout << ' ' << ph.diameter_ratio << ' ' << ph.magnitude << ' '
+                  << ph.obscuration << ' ' << ph.occulted_fraction << ' ' << event.separation_rad
+                  << ' ' << event.moon_radius_rad << ' ' << event.target_radius_rad;
         std::cout << '\n';
     }
     return std::cin.eof() ? 0 : 8;

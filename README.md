@@ -696,6 +696,18 @@ radius and the Taiyin minimum and contact solvers. The local API returns
 geometric contacts even below the horizon; no terrain, refraction or lunar
 limb profile is applied.
 
+For type selection, call `search_lunar_star_occultation_ut1` or
+`search_lunar_body_occultation_ut1` with `LunarOccultationFilter`. The filters
+are **ORed**: selecting `total` and `central` accepts any event in either category.
+An empty filter accepts all events. The observer argument is `None` for the
+geocentric view or `Some(site)` for a local event. `one_candidate` still stops
+after the first conjunction, even if a filter rejects the event there.
+
+Both event types expose `event.phenomena()` without another ephemeris lookup.
+For the fraction of the target actually covered, use `occulted_fraction` (0–1).
+Taiyin's uncapped `obscuration` uses the disk area ratio when one disk is
+wholly inside the other; it can exceed 1 during a total occultation.
+
 ### Local occultation visibility
 
 Pass an event from the **local** search and the same observing site to
@@ -752,6 +764,14 @@ closes implicitly, without repeating the first vertex, as in Taiyin. Its
 longitudes continue across the antimeridian and may exceed ±180°; its bounds
 use those same unwrapped longitudes. This is the smooth-limb footprint, not
 a local horizon or twilight visibility test. It requires no new ephemeris lookup.
+
+If you also want the surface location and local conditions, use
+`lunar_star_occultation_where_ut1` or `lunar_body_occultation_where_ut1`.
+These report the axis intersection for a central event, or the point on the
+reference ellipsoid nearest the Moon–target axis for a noncentral one. The
+result includes the local disk geometry and horizon sample. Noncentral
+events have a point, but no center line or polygon. The supplied refraction
+model only affects that horizon sample; it never moves the path.
 
 ## Lunar nodes and mean Black Moon
 

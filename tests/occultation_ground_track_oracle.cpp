@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
     ctx.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
     ctx.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
 
+    if (native_context_set_atmosphere_pressure_temperature(&ctx, 1010.0, 10.0) != TAIYIN_STATUS_OK) return 7;
     std::cout << std::setprecision(17);
     std::string key;
     int id, mode;
@@ -63,7 +64,7 @@ int main(int argc, char** argv) {
         uint64_t flags = 0;
         if (mode == 1) flags = TAIYIN_NATIVE_POSITION_TRUEPOS;
         if (mode == 2) flags = TAIYIN_NATIVE_POSITION_ASTROMETRIC;
-        if (mode == 3) flags = TAIYIN_NATIVE_POSITION_NO_ABERR;
+        if (mode == 3) flags = TAIYIN_NATIVE_POSITION_NO_ABERR | TAIYIN_OCCULTATION_VISIBILITY_REFRACTION;
         LunarOccultationWhereResult result;
         EphemerisEvalDiagnostic diagnostic;
         const auto status = id == 0
@@ -75,6 +76,15 @@ int main(int argc, char** argv) {
             std::cerr << key << '/' << id << ": " << status << ' ' << error << '\n';
             return 4;
         }
+        const auto& ph = result.phenomena;
+        const auto& vis = result.local_sample;
+        std::cout << result.type_flags << ' ' << result.longitude_deg << ' ' << result.latitude_deg
+                  << ' ' << result.moon_radius_rad << ' ' << result.target_radius_rad << ' ' << result.margin_rad
+                  << ' ' << ph.angular_distance_rad << ' ' << ph.diameter_ratio << ' ' << ph.magnitude
+                  << ' ' << ph.obscuration << ' ' << ph.occulted_fraction << ' ' << vis.visibility_flags
+                  << ' ' << vis.moon_altitude_rad << ' ' << vis.moon_azimuth_rad
+                  << ' ' << vis.target_altitude_rad << ' ' << vis.target_azimuth_rad
+                  << ' ' << vis.sun_altitude_rad << ' ' << vis.sun_azimuth_rad << '\n';
         std::cout << result.center_line_hits_earth;
         if (!result.center_line_hits_earth) {
             if (result.center_line_path_count != 0 || result.outer_limit_path_count != 0

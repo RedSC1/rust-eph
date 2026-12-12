@@ -6,6 +6,7 @@ mod visibility;
 pub use ground_track::{
     LunarOccultationGroundTrack, LunarOccultationLimitPair, LunarOccultationPolygon,
     LunarOccultationPolygonBounds, LunarOccultationPolygonVertex, LunarOccultationTrackPoint,
+    LunarOccultationWhere,
 };
 pub use visibility::{
     LunarOccultationVisibility, OccultationHorizonDirection, OccultationVisibilityInterval,
@@ -72,6 +73,33 @@ pub struct StarOccultationOptions {
 /// The same candidate and apparent-place options apply to body targets.
 pub type BodyOccultationOptions = StarOccultationOptions;
 
+/// Accept any selected category, like Taiyin. With no categories enabled,
+/// accept all events (the behavior of the original four search methods).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LunarOccultationFilter {
+    pub partial: bool,
+    pub total: bool,
+    pub grazing: bool,
+    pub central: bool,
+    pub noncentral: bool,
+}
+
+impl LunarOccultationFilter {
+    fn matches(
+        self,
+        kind: LunarBodyOccultationKind,
+        grazing: bool,
+        centrality: OccultationCentrality,
+    ) -> bool {
+        self == Self::default()
+            || (self.partial && kind == LunarBodyOccultationKind::Partial)
+            || (self.total && kind == LunarBodyOccultationKind::Total)
+            || (self.grazing && grazing)
+            || (self.central && centrality == OccultationCentrality::Central)
+            || (self.noncentral && centrality == OccultationCentrality::Noncentral)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OccultationCentrality {
     /// The geocentric Moon–target axis intersects the reference ellipsoid.
@@ -123,6 +151,80 @@ pub struct LunarBodyOccultation {
     pub margin_rad: f64,
     pub grazing: bool,
     pub centrality: OccultationCentrality,
+}
+
+/// Apparent disk geometry at the reported epoch, in Taiyin's conventions.
+/// `obscuration` is not capped at one when one disk is wholly inside the
+/// other. Use `occulted_fraction` for the fraction of target area covered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LunarOccultationPhenomena {
+    pub angular_distance_rad: f64,
+    pub diameter_ratio: f64,
+    pub magnitude: f64,
+    pub obscuration: f64,
+    pub occulted_fraction: f64,
+}
+
+impl LunarStarOccultation {
+    pub fn phenomena(&self) -> LunarOccultationPhenomena {
+        occultation_phenomena(self.separation_rad, self.moon_radius_rad, 0.0)
+    }
+}
+
+impl LunarBodyOccultation {
+    pub fn phenomena(&self) -> LunarOccultationPhenomena {
+        occultation_phenomena(
+            self.separation_rad,
+            self.moon_radius_rad,
+            self.target_radius_rad,
+        )
+    }
+}
+
+fn occultation_phenomena(d: f64, moon: f64, target: f64) -> LunarOccultationPhenomena {
+    let margin = moon + target - d;
+    let (diameter_ratio, magnitude, obscuration, occulted_fraction) = if target > 0.0 {
+        let inside = d <= (moon - target).abs();
+        let overlap = if d >= moon + target {
+            0.0
+        } else if inside {
+            let r = moon.min(target);
+            PI * r * r
+        } else {
+            let c1 = (d * d + moon * moon - target * target) / (2.0 * d * moon);
+            let c2 = (d * d + target * target - moon * moon) / (2.0 * d * target);
+            moon * moon * c1.clamp(-1.0, 1.0).acos() + target * target * c2.clamp(-1.0, 1.0).acos()
+                - 0.5
+                    * ((-d + moon + target)
+                        * (d + moon - target)
+                        * (d - moon + target)
+                        * (d + moon + target))
+                        .max(0.0)
+                        .sqrt()
+        };
+        let fraction = overlap / (PI * target * target);
+        let obscuration = if inside {
+            (moon * moon) / (target * target)
+        } else {
+            fraction
+        };
+        (
+            moon / target,
+            margin / (2.0 * target),
+            obscuration,
+            fraction.clamp(0.0, 1.0),
+        )
+    } else {
+        let covered = if margin >= 0.0 { 1.0 } else { 0.0 };
+        (0.0, covered, covered, covered)
+    };
+    LunarOccultationPhenomena {
+        angular_distance_rad: d,
+        diameter_ratio,
+        magnitude,
+        obscuration,
+        occulted_fraction,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -228,6 +330,22 @@ impl Sample {
         };
         radius - self.separation
     }
+
+    fn kind_and_grazing(self) -> Option<(LunarBodyOccultationKind, bool)> {
+        let margin = self.margin();
+        if !margin.is_finite() || margin < 0.0 {
+            return None;
+        }
+        let inside = self.contact_margin(Boundary::Inner);
+        let kind = if inside >= 0.0 && self.radius >= self.target_radius {
+            LunarBodyOccultationKind::Total
+        } else {
+            LunarBodyOccultationKind::Partial
+        };
+        let grazing = margin.abs().min(inside.abs())
+            <= 1.0e-12 * 1.0_f64.max(self.radius).max(self.target_radius);
+        Some((kind, grazing))
+    }
 }
 
 fn days_between(a: JulianDate, b: JulianDate) -> f64 {
@@ -286,7 +404,7 @@ fn longitude_seed(
     shift(t, dt)
 }
 
-fn sphere(lon: f64, lat: f64, r: f64) -> [f64; 3] {
+pub(crate) fn sphere(lon: f64, lat: f64, r: f64) -> [f64; 3] {
     let (slat, clat) = lat.sin_cos();
     let (slon, clon) = lon.sin_cos();
     [r * clat * clon, r * clat * slon, r * slat]
@@ -504,8 +622,13 @@ impl Ephemeris {
         start: JulianDate,
         options: StarOccultationOptions,
     ) -> Result<OccultationSearch, Error> {
-        self.search_occultation(Target::Star(star), start, None, options)
-            .map(|s| s.map_event(star_event))
+        self.search_lunar_star_occultation_ut1(
+            star,
+            start,
+            None,
+            options,
+            LunarOccultationFilter::default(),
+        )
     }
 
     /// Same search at the specified observer. The result is geometric even
@@ -519,8 +642,13 @@ impl Ephemeris {
         observer: GeodeticObserver,
         options: StarOccultationOptions,
     ) -> Result<OccultationSearch, Error> {
-        self.search_occultation(Target::Star(star), start, Some(observer), options)
-            .map(|s| s.map_event(star_event))
+        self.search_lunar_star_occultation_ut1(
+            star,
+            start,
+            Some(observer),
+            options,
+            LunarOccultationFilter::default(),
+        )
     }
 
     /// Next/previous lunar occultation of an explicitly selected NAIF body
@@ -534,11 +662,13 @@ impl Ephemeris {
         start: JulianDate,
         options: BodyOccultationOptions,
     ) -> Result<BodyOccultationSearch, Error> {
-        self.search_occultation(
-            Target::body(body_id, target_radius_km)?,
+        self.search_lunar_body_occultation_ut1(
+            body_id,
+            target_radius_km,
             start,
             None,
             options,
+            LunarOccultationFilter::default(),
         )
     }
 
@@ -553,11 +683,47 @@ impl Ephemeris {
         observer: GeodeticObserver,
         options: BodyOccultationOptions,
     ) -> Result<BodyOccultationSearch, Error> {
-        self.search_occultation(
-            Target::body(body_id, target_radius_km)?,
+        self.search_lunar_body_occultation_ut1(
+            body_id,
+            target_radius_km,
             start,
             Some(observer),
             options,
+            LunarOccultationFilter::default(),
+        )
+    }
+
+    /// Filtered occultation search. `None` selects the view from Earth's
+    /// center; `Some(observer)` selects a site. A rejected candidate counts
+    /// toward `one_candidate` and is not returned as an event.
+    pub fn search_lunar_star_occultation_ut1(
+        &mut self,
+        star: StarAstrometry,
+        start: JulianDate,
+        observer: Option<GeodeticObserver>,
+        options: StarOccultationOptions,
+        filter: LunarOccultationFilter,
+    ) -> Result<OccultationSearch, Error> {
+        self.search_occultation(Target::Star(star), start, observer, options, filter)
+            .map(|s| s.map_event(star_event))
+    }
+
+    /// Filtered planetary counterpart of [`Self::search_lunar_star_occultation_ut1`].
+    pub fn search_lunar_body_occultation_ut1(
+        &mut self,
+        body_id: i32,
+        target_radius_km: f64,
+        start: JulianDate,
+        observer: Option<GeodeticObserver>,
+        options: BodyOccultationOptions,
+        filter: LunarOccultationFilter,
+    ) -> Result<BodyOccultationSearch, Error> {
+        self.search_occultation(
+            Target::body(body_id, target_radius_km)?,
+            start,
+            observer,
+            options,
+            filter,
         )
     }
 
@@ -567,6 +733,7 @@ impl Ephemeris {
         start: JulianDate,
         observer: Option<GeodeticObserver>,
         options: StarOccultationOptions,
+        filter: LunarOccultationFilter,
     ) -> Result<BodyOccultationSearch, Error> {
         if let Some(site) = observer {
             site.validate()?;
@@ -641,19 +808,31 @@ impl Ephemeris {
             });
             let [m, s] = eval_seed(self, seed)?;
             if (m.lat - s.lat).abs() <= latitude_gate {
-                let mut evaluate = |t| {
-                    let sample = self.occultation_sample::<false>(target, t, observer, place)?;
+                let mut evaluate = |eph: &mut Self, t| {
+                    let sample = eph.occultation_sample::<false>(target, t, observer, place)?;
                     out.evaluation_count += 1;
                     Ok(sample)
                 };
                 let a = shift(seed, -SEED_WINDOW)?;
                 let b = shift(seed, SEED_WINDOW)?;
                 let max = if target.is_star() {
-                    minimize(a, b, &mut evaluate, &mut out.iteration_count)?
+                    minimize(a, b, &mut |t| evaluate(self, t), &mut out.iteration_count)?
                 } else {
-                    minimize_body(a, b, &mut evaluate, &mut out.iteration_count)?
+                    minimize_body(a, b, &mut |t| evaluate(self, t), &mut out.iteration_count)?
                 };
                 if direction * days_between(start, max.t) > 0.0 && max.margin() >= 0.0 {
+                    let (kind, grazing) =
+                        max.kind_and_grazing().ok_or(Error::UndefinedDirection)?;
+                    // Taiyin filters before solving the contacts.
+                    let centrality = self.occultation_centrality(target, max.t, place);
+                    if !filter.matches(kind, grazing, centrality) {
+                        if options.one_candidate {
+                            break;
+                        }
+                        probe = next;
+                        continue;
+                    }
+                    let mut evaluate = |t| evaluate(self, t);
                     let c1 = contact(
                         max,
                         -1.0,
@@ -689,25 +868,19 @@ impl Ephemeris {
                     } else {
                         (None, None)
                     };
-                    let centrality = self.occultation_centrality(target, max.t, place);
                     out.event = Some(LunarBodyOccultation {
                         body_id: match target {
                             Target::Body { id, .. } => id,
                             Target::Star(_) => 0,
                         },
-                        kind: if inside >= 0.0 && max.radius >= max.target_radius {
-                            LunarBodyOccultationKind::Total
-                        } else {
-                            LunarBodyOccultationKind::Partial
-                        },
+                        kind,
                         maximum_ut1: max.t,
                         contacts: LunarBodyOccultationContacts { c1, c2, c3, c4 },
                         separation_rad: max.separation,
                         moon_radius_rad: max.radius,
                         target_radius_rad: max.target_radius,
                         margin_rad: max.margin(),
-                        grazing: max.margin().abs().min(inside.abs())
-                            <= 1.0e-12 * 1.0_f64.max(max.radius).max(max.target_radius),
+                        grazing,
                         centrality,
                     });
                     return Ok(out);

@@ -177,6 +177,33 @@ fn scan(
 }
 
 impl Ephemeris {
+    pub(super) fn occultation_visibility_sample<const EARTH_ORIGIN: bool>(
+        &mut self,
+        target: Target,
+        ut1: JulianDate,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+    ) -> Result<OccultationVisibilitySample, Error> {
+        let [moon, target, sun] = self
+            .occultation_horizontal_directions::<EARTH_ORIGIN>(target, ut1, observer)?
+            .map(|(azimuth_rad, altitude)| OccultationHorizonDirection {
+                azimuth_rad,
+                altitude_rad: refraction.observed_altitude(altitude),
+            });
+        if [moon, target, sun]
+            .iter()
+            .any(|v| !v.altitude_rad.is_finite())
+        {
+            return Err(Error::UndefinedDirection);
+        }
+        Ok(OccultationVisibilitySample {
+            ut1,
+            moon,
+            target,
+            sun,
+        })
+    }
+
     /// Check visibility using a fixed-star event from the local search and
     /// the same star and observer. Contact epochs are not changed.
     pub fn lunar_star_occultation_visibility_ut1(
@@ -236,26 +263,8 @@ impl Ephemeris {
             return Err(Error::InvalidObserver);
         }
         refraction.validate()?;
-        let mut sample = |ut1| {
-            let [moon, target, sun] = self
-                .occultation_horizontal_directions(target, ut1, observer)?
-                .map(|(azimuth_rad, altitude)| OccultationHorizonDirection {
-                    azimuth_rad,
-                    altitude_rad: refraction.observed_altitude(altitude),
-                });
-            if [moon, target, sun]
-                .iter()
-                .any(|v| !v.altitude_rad.is_finite())
-            {
-                return Err(Error::UndefinedDirection);
-            }
-            Ok(OccultationVisibilitySample {
-                ut1,
-                moon,
-                target,
-                sun,
-            })
-        };
+        let mut sample =
+            |ut1| self.occultation_visibility_sample::<false>(target, ut1, observer, refraction);
         let c1 = sample(epochs.c1)?;
         let c2 = epochs.c2.map(&mut sample).transpose()?;
         let maximum = sample(epochs.maximum)?;

@@ -2,8 +2,14 @@
 
 use std::f64::consts::FRAC_PI_2;
 
-use super::{days_between, shift, sphere, OccultationPlace, Target, DEG, SEED_WINDOW};
-use crate::{ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate, StarAstrometry};
+use super::{
+    days_between, occultation_phenomena, shift, sphere, LunarBodyOccultationKind,
+    LunarOccultationPhenomena, OccultationCentrality, OccultationPlace,
+    OccultationVisibilitySample, Target, DEG, SEED_WINDOW,
+};
+use crate::{
+    ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate, Refraction, StarAstrometry,
+};
 
 // Taiyin's occultation map uses this historical reference ellipsoid, not the
 // WGS84 observer radius. Keep the two constants separate as in the original.
@@ -43,6 +49,23 @@ pub struct LunarOccultationGroundTrack {
     pub outer_limits: Vec<LunarOccultationLimitPair>,
     pub outer_mean_width_km: Option<f64>,
     pub outer_max_width_km: Option<f64>,
+}
+
+/// Surface circumstances at a single UT1 epoch. A noncentral event has a
+/// nearest surface point but no center-line path or map ring.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LunarOccultationWhere {
+    pub point: LunarOccultationTrackPoint,
+    pub centrality: OccultationCentrality,
+    /// `None` when the disks do not overlap at the reported point and epoch.
+    pub kind: Option<LunarBodyOccultationKind>,
+    pub grazing: bool,
+    pub moon_radius_rad: f64,
+    pub target_radius_rad: f64,
+    pub margin_rad: f64,
+    pub phenomena: LunarOccultationPhenomena,
+    pub visibility: OccultationVisibilitySample,
+    pub ground_track: Option<LunarOccultationGroundTrack>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -183,7 +206,10 @@ fn intersect_axis(moon: [f64; 3], target: [f64; 3], gast: f64) -> Option<Geo> {
     let t0 = (-b - root) / (2.0 * a);
     let t1 = (-b + root) / (2.0 * a);
     let t = if t0.abs() <= t1.abs() { t0 } else { t1 };
-    let [x, y, z] = std::array::from_fn(|i| moon[i] + d[i] * t);
+    geodetic_point(std::array::from_fn(|i| moon[i] + d[i] * t), gast)
+}
+
+fn geodetic_point([x, y, z]: [f64; 3], gast: f64) -> Option<Geo> {
     let (s, c) = gast.sin_cos();
     let fixed_x = x * c + y * s;
     let fixed_y = -x * s + y * c;
@@ -194,6 +220,63 @@ fn intersect_axis(moon: [f64; 3], target: [f64; 3], gast: f64) -> Option<Geo> {
     Some(Geo {
         lon: fixed_y.atan2(fixed_x),
         lat: (z / (AXIS_RATIO * AXIS_RATIO) / p).atan(),
+    })
+}
+
+fn nearest_observer(moon: [f64; 3], target: [f64; 3], gast: f64) -> Option<Geo> {
+    let [dx, dy, dz] = std::array::from_fn(|i| target[i] - moon[i]);
+    let len2 = dx * dx + dy * dy + dz * dz;
+    if !len2.is_finite() || len2 <= 0.0 {
+        return None;
+    }
+    let u = -(moon[0] * dx + moon[1] * dy + moon[2] * dz) / len2;
+    let mut near = [moon[0] + u * dx, moon[1] + u * dy, moon[2] + u * dz];
+    if !near.iter().all(|v| v.is_finite()) || near[0].hypot(near[1]) <= 0.0 {
+        let scale = EARTH_RADIUS_KM / moon[0].hypot(moon[1]).hypot(moon[2]);
+        near = moon.map(|v| v * scale);
+    }
+    let [mut lon, mut lat] = geodetic_point(near, gast).map(|p| [p.lon, p.lat])?;
+    let (gs, gc) = gast.sin_cos();
+    let e2 = 1.0 - AXIS_RATIO * AXIS_RATIO;
+    let score = |lon: f64, lat: f64| {
+        let (s, c) = lat.sin_cos();
+        let n = EARTH_RADIUS_KM / (1.0 - e2 * s * s).sqrt();
+        let x = n * c * lon.cos();
+        let y = n * c * lon.sin();
+        let p = [x * gc - y * gs, x * gs + y * gc, n * (1.0 - e2) * s];
+        let along = ((p[0] - moon[0]) * dx + (p[1] - moon[1]) * dy + (p[2] - moon[2]) * dz) / len2;
+        let ex = p[0] - (moon[0] + along * dx);
+        let ey = p[1] - (moon[1] + along * dy);
+        let ez = p[2] - (moon[2] + along * dz);
+        ex * ex + ey * ey + ez * ez
+    };
+    let mut step = 8.0 * DEG;
+    let mut best = score(lon, lat);
+    if !best.is_finite() {
+        return None;
+    }
+    for _ in 0..20 {
+        let mut improved = false;
+        // Each accepted neighbor immediately becomes the next reference.
+        for [dlon, dlat] in [[-step, 0.0], [step, 0.0], [0.0, -step], [0.0, step]] {
+            let next_lon = lon + dlon;
+            let next_lat = (lat + dlat).sin().clamp(-1.0, 1.0).asin();
+            let q = score(next_lon, next_lat);
+            if q.is_finite() && q < best {
+                (lon, lat, best) = (next_lon, next_lat, q);
+                improved = true;
+            }
+        }
+        if !improved {
+            step *= 0.5;
+        }
+        if step < 1e-8 {
+            break;
+        }
+    }
+    Some(Geo {
+        lon: normalize_lon(lon),
+        lat,
     })
 }
 
@@ -276,6 +359,84 @@ fn outer_limit(
 }
 
 impl Ephemeris {
+    /// Circumstances at the center-line intersection, or at the nearest
+    /// geodetic observer when the axis misses Earth at `ut1`.
+    pub fn lunar_star_occultation_where_ut1(
+        &mut self,
+        star: StarAstrometry,
+        ut1: JulianDate,
+        place: OccultationPlace,
+        refraction: Refraction,
+    ) -> Result<LunarOccultationWhere, Error> {
+        self.occultation_where(Target::Star(star), ut1, place, refraction)
+    }
+
+    /// Planetary counterpart. The explicit radius is in km. Refraction is
+    /// applied only to the returned horizon sample, not the footprint.
+    pub fn lunar_body_occultation_where_ut1(
+        &mut self,
+        body_id: i32,
+        target_radius_km: f64,
+        ut1: JulianDate,
+        place: OccultationPlace,
+        refraction: Refraction,
+    ) -> Result<LunarOccultationWhere, Error> {
+        self.occultation_where(
+            Target::body(body_id, target_radius_km)?,
+            ut1,
+            place,
+            refraction,
+        )
+    }
+
+    fn occultation_where(
+        &mut self,
+        target: Target,
+        ut1: JulianDate,
+        place: OccultationPlace,
+        refraction: Refraction,
+    ) -> Result<LunarOccultationWhere, Error> {
+        refraction.validate()?;
+        let ([moon, body], gast) = self.occultation_axis_state(target, ut1, place)?;
+        let intersection = intersect_axis(moon, body, gast);
+        let geo = intersection
+            .or_else(|| nearest_observer(moon, body, gast))
+            .ok_or(Error::UndefinedDirection)?;
+        let observer = GeodeticObserver::wgs84(geo.lon, geo.lat, 0.0);
+        let sample = self.occultation_sample::<true>(target, ut1, Some(observer), place)?;
+        let (kind, grazing) = sample
+            .kind_and_grazing()
+            .map_or((None, false), |(k, g)| (Some(k), g));
+        let visibility =
+            self.occultation_visibility_sample::<true>(target, ut1, observer, refraction)?;
+        let central = intersection.is_some();
+        let ground_track = if central {
+            self.occultation_ground_track(target, ut1, place)?
+        } else {
+            None
+        };
+        Ok(LunarOccultationWhere {
+            point: geo.point(ut1),
+            centrality: if central {
+                OccultationCentrality::Central
+            } else {
+                OccultationCentrality::Noncentral
+            },
+            kind,
+            grazing,
+            moon_radius_rad: sample.radius,
+            target_radius_rad: sample.target_radius,
+            margin_rad: sample.margin(),
+            phenomena: occultation_phenomena(
+                sample.separation,
+                sample.radius,
+                sample.target_radius,
+            ),
+            visibility,
+            ground_track,
+        })
+    }
+
     /// Ground track of a fixed-star occultation around `reference_ut1`,
     /// usually the maximum returned by an occultation search. `None` means
     /// the center line misses Earth at that epoch, not that the event is
@@ -312,6 +473,16 @@ impl Ephemeris {
         t: JulianDate,
         place: OccultationPlace,
     ) -> Result<Option<Geo>, Error> {
+        let ([moon, body], gast) = self.occultation_axis_state(target, t, place)?;
+        Ok(intersect_axis(moon, body, gast))
+    }
+
+    fn occultation_axis_state(
+        &mut self,
+        target: Target,
+        t: JulianDate,
+        place: OccultationPlace,
+    ) -> Result<([[f64; 3]; 2], f64), Error> {
         let [m, s] = self.occultation_places::<false, true>(
             target,
             t,
@@ -321,9 +492,11 @@ impl Ephemeris {
         )?;
         let tt = self.ut1_to_tt(t)?;
         let gast = self.greenwich_apparent_sidereal_time(t, tt);
-        Ok(intersect_axis(
-            sphere(m.lon, m.lat, m.range_km),
-            sphere(s.lon, s.lat, s.range_km),
+        Ok((
+            [
+                sphere(m.lon, m.lat, m.range_km),
+                sphere(s.lon, s.lat, s.range_km),
+            ],
             gast,
         ))
     }

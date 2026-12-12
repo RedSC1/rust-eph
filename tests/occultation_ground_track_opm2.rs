@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use luna_ephemeris::{
-    BodyOccultationOptions, Ephemeris, Error, JplRelease, JulianDate, LunarOccultationTrackPoint,
-    OccultationPlace, StarCatalog, StarOccultationOptions,
+    BodyOccultationOptions, Ephemeris, Error, JplRelease, JulianDate, LunarBodyOccultationKind,
+    LunarOccultationTrackPoint, OccultationCentrality, OccultationPlace, Refraction, StarCatalog,
+    StarOccultationOptions,
 };
 
 fn required(var: &str) -> PathBuf {
@@ -124,14 +125,23 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
             },
             _ => OccultationPlace::default(),
         };
+        let refraction = if mode == 3 {
+            Refraction::Bennett {
+                pressure_hpa: 1010.0,
+                temperature_c: 10.0,
+            }
+        } else {
+            Refraction::None
+        };
         let got = if id == 0 {
-            eph.lunar_star_occultation_ground_track_ut1(
+            eph.lunar_star_occultation_where_ut1(
                 stars.find(key_for_catalog).unwrap().astrometry,
                 t,
                 place,
+                refraction,
             )
         } else {
-            eph.lunar_body_occultation_ground_track_ut1(id, radius, t, place)
+            eph.lunar_body_occultation_where_ut1(id, radius, t, place, refraction)
         }
         .unwrap_or_else(|err| panic!("{key} mode={mode}: {err:?}"));
         results.push((key, t, mode, id == 0, expected_central, got));
@@ -165,8 +175,82 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
     let mut max_polygon_delta = 0.0_f64;
     let mut max_polygon_bounds_delta = 0.0_f64;
     let mut max_polygon_time_delta = 0.0_f64;
+    let mut max_where_coord_delta = 0.0_f64;
+    let mut max_where_angle_delta = 0.0_f64;
+    let mut max_where_fraction_delta = 0.0_f64;
     for (key, t, mode, stellar, expected_central, got) in results {
         let label = format!("{key} mode={mode}");
+        let where_row: Vec<f64> = rows
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        let mut flags = match got.kind {
+            Some(LunarBodyOccultationKind::Partial) => 1,
+            Some(LunarBodyOccultationKind::Total) => 2,
+            None => 0,
+        };
+        if got.grazing {
+            flags |= 8;
+        }
+        flags |= if got.centrality == OccultationCentrality::Central {
+            16
+        } else {
+            32
+        };
+        assert_eq!(flags, where_row[0] as u32, "{label}: where flags");
+        let coord_delta = point_delta(got.point, where_row[1], where_row[2]);
+        max_where_coord_delta = max_where_coord_delta.max(coord_delta);
+        assert!(coord_delta < 1e-6, "{label}: where point {coord_delta}°");
+        let ph = got.phenomena;
+        for (i, (a, b)) in [
+            got.moon_radius_rad,
+            got.target_radius_rad,
+            got.margin_rad,
+            ph.angular_distance_rad,
+            ph.diameter_ratio,
+            ph.magnitude,
+            ph.obscuration,
+            ph.occulted_fraction,
+        ]
+        .into_iter()
+        .zip(&where_row[3..11])
+        .enumerate()
+        {
+            let err = (a - b).abs();
+            let tol = if i < 4 {
+                3e-8
+            } else if i == 5 {
+                2e-3
+            } else {
+                1e-5_f64.max(b.abs() * 1e-9)
+            };
+            assert!(err < tol, "{label}: where geometry field {i}: {a} vs {b}");
+            if i == 7 {
+                max_where_fraction_delta = max_where_fraction_delta.max(err);
+            }
+        }
+        let v = got.visibility;
+        let vis_flags = u8::from(v.moon.altitude_rad >= 0.0)
+            | (u8::from(v.target.altitude_rad >= 0.0) << 1)
+            | (u8::from(v.sun.altitude_rad < 0.0) << 2);
+        assert_eq!(
+            vis_flags, where_row[11] as u8,
+            "{label}: where visibility flags"
+        );
+        for (dir, expected) in [v.moon, v.target, v.sun]
+            .into_iter()
+            .zip(where_row[12..].chunks_exact(2))
+        {
+            let az = dir.azimuth_rad.unwrap() - expected[1];
+            let delta = (dir.altitude_rad - expected[0])
+                .abs()
+                .max(az.sin().atan2(az.cos()).abs());
+            max_where_angle_delta = max_where_angle_delta.max(delta);
+            assert!(delta < 1e-7, "{label}: where horizon direction {delta} rad");
+        }
+        let got = got.ground_track;
         let row: Vec<f64> = rows
             .next()
             .unwrap()
@@ -356,6 +440,7 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
         worst_limits = worst_limits.max(limit_max);
     }
     assert!(rows.next().is_none());
+    eprintln!("where: max location {max_where_coord_delta:.3e}°, horizon {max_where_angle_delta:.3e} rad, occulted fraction {max_where_fraction_delta:.3e}");
     assert!(crossings[0] >= 2 && crossings[1] >= 1);
     eprintln!("{polygon_points} polygon vertices; dateline cases {crossings:?} (star, planet); polygon max {max_polygon_delta:.3e}°, bounds {max_polygon_bounds_delta:.3e}°, timestamps {max_polygon_time_delta:.3e} s");
     eprintln!("{central_cases} central and {noncentral_cases} noncentral, points {n_points:?}: edge {worst_time:.3e} s, reference {worst_ref:.3e}°, center {worst_center:.3e}° (interior {worst_interior:.3e}°), limits {worst_limits:.3e}° (including endpoint-adjacent {worst_interior_limit:.3e}°, core {worst_core_limit:.3e}°), distance {worst_km:.3e} km");

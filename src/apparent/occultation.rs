@@ -79,7 +79,7 @@ pub(crate) struct OccultationAngles {
 }
 
 impl Ephemeris {
-    pub(crate) fn occultation_horizontal_directions(
+    pub(crate) fn occultation_horizontal_directions<const EARTH_ORIGIN: bool>(
         &mut self,
         target: Target,
         ut1: JulianDate,
@@ -87,23 +87,41 @@ impl Ephemeris {
     ) -> Result<[(Option<f64>, f64); 3], Error> {
         let tt = self.ut1_to_tt(ut1)?;
         let frame = ApparentFrame::TrueEquatorOfDate;
-        let [body_offset, target_offset] =
-            self.occultation_site_offsets(site, ut1, tt, matches!(target, Target::Star(_)))?;
-        let moon = self
-            .apparent_cartesian_at_offset(MOON, tt, frame, Some(body_offset))?
-            .position_km();
-        let target = match target {
-            Target::Star(star) => {
-                self.star_apparent_at_offset(star, tt, frame, Some(target_offset))?
-                    .position_km
-            }
-            Target::Body { id, .. } => self
-                .apparent_cartesian_at_offset(id, tt, frame, Some(target_offset))?
-                .position_km(),
+        let [moon, target, sun] = if EARTH_ORIGIN {
+            let place = OccultationPlace::default();
+            let [m, p] =
+                self.occultation_places::<false, true>(target, ut1, Some(site), frame, place)?;
+            let [_, s] = self.occultation_places::<false, true>(
+                Target::Body {
+                    id: SUN,
+                    radius_km: 0.0,
+                },
+                ut1,
+                Some(site),
+                frame,
+                place,
+            )?;
+            [m, p, s].map(|a| crate::occultation::sphere(a.lon, a.lat, a.range_km))
+        } else {
+            let [body_offset, target_offset] =
+                self.occultation_site_offsets(site, ut1, tt, matches!(target, Target::Star(_)))?;
+            let moon = self
+                .apparent_cartesian_at_offset(MOON, tt, frame, Some(body_offset))?
+                .position_km();
+            let target = match target {
+                Target::Star(star) => {
+                    self.star_apparent_at_offset(star, tt, frame, Some(target_offset))?
+                        .position_km
+                }
+                Target::Body { id, .. } => self
+                    .apparent_cartesian_at_offset(id, tt, frame, Some(target_offset))?
+                    .position_km(),
+            };
+            let sun = self
+                .apparent_cartesian_at_offset(SUN, tt, frame, Some(body_offset))?
+                .position_km();
+            [moon, target, sun]
         };
-        let sun = self
-            .apparent_cartesian_at_offset(SUN, tt, frame, Some(body_offset))?
-            .position_km();
         let gast = self.of_date_rotations(tt).house_angles(ut1).0;
         let (s, c) = (gast + site.longitude_rad)
             .rem_euclid(std::f64::consts::TAU)
@@ -302,51 +320,59 @@ impl Ephemeris {
                 matrix(tt.add_seconds(MATRIX_STEP_DAYS * DAY)?),
             );
         }
-        let sample =
-            |source: State, observer: State, sun: State| -> Result<OccultationAngles, Error> {
-                let from_sun = state_difference(observer, sun);
-                let (p, rate, range_km, _) = if SPEED {
-                    unit_rate(source.position_km, source.velocity_km_s)?
-                } else {
-                    let (p, r) = direction(source.position_km)?;
-                    (p, [0.0; 3], r, 0.0)
-                };
-                let (p, rate) = if deflection && SPEED {
-                    deflect(p, rate, source, from_sun)?
-                } else if deflection {
-                    (
-                        solar_deflection(p, source.position_km, from_sun.position_km)?,
-                        rate,
-                    )
-                } else {
-                    (p, rate)
-                };
-                let (p, rate) = if aberration && SPEED {
-                    let (_, _, r, dr) = unit_rate(from_sun.position_km, from_sun.velocity_km_s)?;
-                    aberrate_state(p, rate, observer.velocity_km_s, acc, r, dr)?
-                } else if aberration {
-                    let (_, r) = direction(from_sun.position_km)?;
-                    (annual_aberration(p, observer.velocity_km_s, r)?, rate)
-                } else {
-                    (p, rate)
-                };
-                let [x, y, z] = rotation.rotate(frame, p);
-                let lon_rate_per_day = if SPEED {
-                    let [dx, dy, _] = add(rotation.rotate(frame, rate), apply_mat(frame_rate, p));
-                    (x * dy - y * dx) / (x * x + y * y) * DAY
-                } else {
-                    0.0
-                };
-                Ok(OccultationAngles {
-                    lon: y.atan2(x).rem_euclid(std::f64::consts::TAU),
-                    lat: z.atan2(x.hypot(y)),
-                    range_km,
-                    lon_rate_per_day,
-                })
+        let sample = |source: State,
+                      observer: State,
+                      sun: State,
+                      deflection: bool|
+         -> Result<OccultationAngles, Error> {
+            let from_sun = state_difference(observer, sun);
+            let (p, rate, range_km, _) = if SPEED {
+                unit_rate(source.position_km, source.velocity_km_s)?
+            } else {
+                let (p, r) = direction(source.position_km)?;
+                (p, [0.0; 3], r, 0.0)
             };
+            let (p, rate) = if deflection && SPEED {
+                deflect(p, rate, source, from_sun)?
+            } else if deflection {
+                (
+                    solar_deflection(p, source.position_km, from_sun.position_km)?,
+                    rate,
+                )
+            } else {
+                (p, rate)
+            };
+            let (p, rate) = if aberration && SPEED {
+                let (_, _, r, dr) = unit_rate(from_sun.position_km, from_sun.velocity_km_s)?;
+                aberrate_state(p, rate, observer.velocity_km_s, acc, r, dr)?
+            } else if aberration {
+                let (_, r) = direction(from_sun.position_km)?;
+                (annual_aberration(p, observer.velocity_km_s, r)?, rate)
+            } else {
+                (p, rate)
+            };
+            let [x, y, z] = rotation.rotate(frame, p);
+            let lon_rate_per_day = if SPEED {
+                let [dx, dy, _] = add(rotation.rotate(frame, rate), apply_mat(frame_rate, p));
+                (x * dy - y * dx) / (x * x + y * y) * DAY
+            } else {
+                0.0
+            };
+            Ok(OccultationAngles {
+                lon: y.atan2(x).rem_euclid(std::f64::consts::TAU),
+                lat: z.atan2(x.hypot(y)),
+                range_km,
+                lon_rate_per_day,
+            })
+        };
         Ok([
-            sample(sources[0], observers[0], suns[0])?,
-            sample(sources[1], observers[1], suns[1])?,
+            sample(sources[0], observers[0], suns[0], deflection)?,
+            sample(
+                sources[1],
+                observers[1],
+                suns[1],
+                deflection && target_id != Some(SUN),
+            )?,
         ])
     }
 }

@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use luna_ephemeris::{
-    Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate, OccultationCentrality,
-    OccultationDirection, OccultationPlace, StarCatalog, StarOccultationOptions,
+    Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate, LunarOccultationFilter,
+    OccultationCentrality, OccultationDirection, OccultationPlace, StarCatalog,
+    StarOccultationOptions,
 };
 
 fn required(var: &str) -> PathBuf {
@@ -59,6 +60,45 @@ fn stellar_occultations_match_cpp_on_opm2_and_cross_check_swiss() {
         2_460_883.393_48,
         2_463_828.035_85,
     ];
+    // The Spica event is real but noncentral; the filter's decision must not
+    // substitute the next event when one_candidate was requested.
+    let (lon, lat) = sites[1];
+    let observer = Some(GeodeticObserver::wgs84(
+        lon.to_radians(),
+        lat.to_radians(),
+        0.0,
+    ));
+    let start = JulianDate::from_jd(2_460_478.1).unwrap();
+    let options = StarOccultationOptions {
+        one_candidate: true,
+        ..Default::default()
+    };
+    for (filter, found) in [
+        (
+            LunarOccultationFilter {
+                central: true,
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            LunarOccultationFilter {
+                noncentral: true,
+                partial: true,
+                ..Default::default()
+            },
+            true,
+        ),
+    ] {
+        let r = eph
+            .search_lunar_star_occultation_ut1(astrometry[1], start, observer, options, filter)
+            .unwrap();
+        assert_eq!(r.candidate_count, 1);
+        assert_eq!(r.event.is_some(), found);
+        if let Some(event) = r.event {
+            assert_eq!(event.phenomena().occulted_fraction, 1.0);
+        }
+    }
     let base = Case {
         star: 0,
         local: false,
