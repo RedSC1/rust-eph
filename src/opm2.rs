@@ -8,6 +8,7 @@ use crate::{Error, JulianDate, State};
 
 const DAY: f64 = 86_400.0;
 const BOUNDARY_TOLERANCE_DAYS: f64 = 1e-9;
+const GRID_MISMATCH: &str = "declared coverage does not match segment grid";
 const EARTH_MOON_MASS_RATIO: f64 = 81.300_568_221_497_22;
 const BAD: Error = Error::InvalidOpm2("invalid or truncated section");
 type Vec3 = [f64; 3];
@@ -303,7 +304,9 @@ impl File {
         {
             return Err(BAD);
         }
-        let coverage = (jd(finite_at(ephe, 32)?)?, jd(finite_at(ephe, 40)?)?);
+        let coverage_start = finite_at(ephe, 32)?;
+        let coverage_end = finite_at(ephe, 40)?;
+        let coverage = (jd(coverage_start)?, jd(coverage_end)?);
         if coverage.0 >= coverage.1 {
             return Err(BAD);
         }
@@ -316,13 +319,10 @@ impl File {
         let origin_jd = finite_at(grid, 24)?;
         let origin = jd(origin_jd)?;
         let period = finite_at(grid, 32)?;
-        if segments == 0
-            || segments > i32::MAX as usize
-            || period <= 0.0
-            || first_index.checked_add(segments as i64).is_none()
-        {
+        if segments == 0 || segments > i32::MAX as usize || period <= 0.0 {
             return Err(BAD);
         }
+        let end_index = first_index.checked_add(segments as i64).ok_or(BAD)?;
         let mut left_pad = finite_at(domn, 8)?;
         let mut right_pad = finite_at(domn, 16)?;
         if left_pad < 0.0 || right_pad < 0.0 {
@@ -366,6 +366,17 @@ impl File {
                 jd(a)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let grid_start = (first_index as f64).mul_add(period, origin_jd);
+        let last_start = ((end_index - 1) as f64).mul_add(period, origin_jd);
+        let grid_end = (end_index as f64).mul_add(period, origin_jd);
+        if starts.windows(2).any(|pair| pair[0] >= pair[1])
+            || !grid_end.is_finite()
+            || grid_end <= last_start
+            || grid_start - coverage_start > BOUNDARY_TOLERANCE_DAYS
+            || coverage_end - grid_end > BOUNDARY_TOLERANCE_DAYS
+        {
+            return Err(Error::InvalidOpm2(GRID_MISMATCH));
+        }
         let frame_mid = (
             (first_index as f64 + 0.5).mul_add(period, origin_jd),
             (first_index as f64 + segments as f64 - 0.5).mul_add(period, origin_jd),
@@ -399,20 +410,27 @@ impl File {
         if !self.covers(t) {
             return Err(Error::OutOfCoverage(self.target));
         }
-        if days_from(t, self.coverage.1).abs() <= BOUNDARY_TOLERANCE_DAYS {
-            return Ok(self.starts.len() - 1);
+        let last = self.starts.len() - 1;
+        if last == 0 {
+            return Ok(0);
         }
-        let raw = (days_from(t, self.origin) / self.period).floor();
-        if !(i64::MIN as f64..-(i64::MIN as f64)).contains(&raw) {
-            return Err(BAD);
+        // Match Taiyin: the quotient can round to either side of a seam.
+        // Verify it against the precomputed starts using the full split JD.
+        let guess = (days_from(t, self.origin) / self.period).floor();
+        let candidate = if guess <= self.first_index as f64 {
+            0
+        } else if guess >= (self.first_index + last as i64) as f64 {
+            last
+        } else {
+            (guess as i64 - self.first_index) as usize
+        };
+        if (candidate == 0 || self.starts[candidate] <= t)
+            && (candidate == last || t < self.starts[candidate + 1])
+        {
+            Ok(candidate)
+        } else {
+            Ok(self.starts.partition_point(|&start| start <= t).saturating_sub(1))
         }
-        (raw as i64)
-            .checked_sub(self.first_index)
-            .and_then(|i| usize::try_from(i).ok())
-            .filter(|&i| i < self.starts.len())
-            .ok_or(Error::InvalidOpm2(
-                "declared coverage does not match segment grid",
-            ))
     }
 
     fn state_with_derivatives<const ACCEL: bool>(
@@ -727,19 +745,29 @@ mod tests {
     }
 
     fn raw_file(source: u32, start_index: i64, body_x: [u8; 2]) -> Vec<u8> {
-        const T0: f64 = 2_451_545.0;
+        raw_file_with_grid(source, 2_451_545.0, 1.0, start_index, body_x)
+    }
+
+    fn raw_file_with_grid(
+        source: u32,
+        origin: f64,
+        period: f64,
+        start_index: i64,
+        body_x: [u8; 2],
+    ) -> Vec<u8> {
         let mut ephe = [0_u8; 48];
         for (i, n) in [(0, 8_u32), (8, 1), (12, 1), (16, 1), (24, 3)] {
             ephe[i..i + 4].copy_from_slice(&n.to_le_bytes());
         }
-        ephe[32..40].copy_from_slice(&(T0 + start_index as f64).to_le_bytes());
-        ephe[40..48].copy_from_slice(&(T0 + start_index as f64 + 2.0).to_le_bytes());
+        ephe[32..40].copy_from_slice(&(start_index as f64).mul_add(period, origin).to_le_bytes());
+        ephe[40..48]
+            .copy_from_slice(&((start_index + 2) as f64).mul_add(period, origin).to_le_bytes());
         let mut grid = [0_u8; 56];
         grid[0..4].copy_from_slice(&1_u32.to_le_bytes());
         grid[8..16].copy_from_slice(&start_index.to_le_bytes());
         grid[16..24].copy_from_slice(&2_u64.to_le_bytes());
-        grid[24..32].copy_from_slice(&T0.to_le_bytes());
-        grid[32..40].copy_from_slice(&1.0_f64.to_le_bytes());
+        grid[24..32].copy_from_slice(&origin.to_le_bytes());
+        grid[32..40].copy_from_slice(&period.to_le_bytes());
         let mut domn = [0_u8; 24];
         domn[0] = 1;
         let mut qntb = [0_u8; 16];
@@ -795,6 +823,33 @@ mod tests {
     }
 
     #[test]
+    fn rounded_grid_quotient_at_de441_file_and_segment_seams() {
+        // The EMB grid at the first DE441 v2 file transition, with simple
+        // coefficients so choosing the wrong segment is immediately visible.
+        let origin = -3_100_025.187_000_866_5;
+        let step = 365.259_656_672_531;
+        let left = File::parse(&raw_file_with_grid(1, origin, step, 608, [20, 40])).unwrap();
+        let right = File::parse(&raw_file_with_grid(1, origin, step, 610, [60, 80])).unwrap();
+        let cut = right.coverage.0;
+        let seam = right.starts[1];
+        let set = Set {
+            files: BTreeMap::from([(8, vec![left, right])]),
+        };
+        for (boundary, probe, x) in [
+            (cut, -0.002, 20.0),
+            (cut, 0.0, 30.0),
+            (cut, 0.002, 30.0),
+            (seam, -0.000_001, 30.0),
+            (seam, 0.0, 40.0),
+            (seam, 0.000_001, 40.0),
+        ] {
+            let t = boundary.add_seconds(probe).unwrap();
+            let state = set.state(8, 0, t).unwrap();
+            assert_eq!(state.position_km[0], x, "{boundary:?} + {probe} s");
+        }
+    }
+
+    #[test]
     fn last_covering_input_and_reversed_route() {
         let early = File::parse(&raw_file(1, 0, [20, 40])).unwrap();
         let late = File::parse(&raw_file(1, 1, [60, 80])).unwrap();
@@ -820,8 +875,8 @@ mod tests {
     fn a_failed_selected_file_is_not_retried() {
         let early = File::parse(&raw_file(1, 0, [20, 40])).unwrap();
         let mut late = File::parse(&raw_file(1, 0, [60, 80])).unwrap();
-        // The selected file declares the epoch covered, but its grid does not.
-        late.first_index = 100;
+        // Simulate an evaluation failure in the selected file.
+        late.coefficients[0] = f64::INFINITY;
         let set = Set {
             files: BTreeMap::from([(8, vec![early, late])]),
         };
@@ -829,6 +884,19 @@ mod tests {
             set.state(8, 0, jd(2_451_545.5).unwrap()),
             Err(Error::InvalidOpm2(_))
         ));
+    }
+
+    #[test]
+    fn reject_coverage_that_extends_beyond_the_grid() {
+        for (field, value) in [(32, 2_451_544.0_f64), (40, 2_451_548.0)] {
+            let mut raw = raw_file(1, 0, [20, 40]);
+            let ephe = usize_at(&raw, 28 + 8).unwrap();
+            raw[ephe + field..ephe + field + 8].copy_from_slice(&value.to_le_bytes());
+            assert!(matches!(
+                File::parse(&raw),
+                Err(Error::InvalidOpm2(GRID_MISMATCH))
+            ));
+        }
     }
 
     #[test]
