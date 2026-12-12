@@ -1,5 +1,6 @@
 // Test-only driver. For daylight cases use Taiyin's public fixed-event API;
 // for below-horizon cases use the same solver before visibility clipping.
+#include "taiyin/angle.h"
 #include "taiyin/body_id.h"
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"
@@ -16,6 +17,15 @@
 namespace taiyin {
 namespace runtime {
 struct FastApparentCorrectionSeries;
+Status probe_local_solar_eclipse_for_search(
+    const NativeCalcContext*, SplitJulianDate, double, double, double, uint64_t,
+    bool, bool*, SplitJulianDate*, EphemerisEvalDiagnostic*) noexcept;
+Status eval_local_topocentric_separation_radii(
+    const NativeCalcContext*, SplitJulianDate, uint64_t, double, double, double,
+    bool, double*, double*, double*, EphemerisEvalDiagnostic*) noexcept;
+Status refine_local_magnitude_maximum(
+    const NativeCalcContext*, SplitJulianDate*, uint64_t, double, double, double,
+    double, int, EphemerisEvalDiagnostic*) noexcept;
 Status solve_local_solar_eclipse_at_tt_with_besselian_seed(
     const NativeCalcContext*, SplitJulianDate, double, double, double, uint64_t,
     SplitJulianDate, const SolarBesselianPolynomial*, FastApparentCorrectionSeries*,
@@ -48,6 +58,21 @@ void emit_circumstances(const Result& result) {
               << ' ' << result.center_separation_deg << ' ' << result.sun_angular_radius_deg
               << ' ' << result.moon_angular_radius_deg << ' ' << result.sun_altitude_deg
               << ' ' << result.sun_azimuth_deg;
+}
+
+void emit_explicit_search(taiyin::SplitJulianDate start, taiyin::SplitJulianDate maximum,
+                          taiyin::SplitJulianDate visible_maximum,
+                          const taiyin::SplitJulianDate* geometric,
+                          const taiyin::SplitJulianDate* visible) {
+    using namespace taiyin::runtime;
+    std::cout << (maximum - start) * 86400.0 << ' '
+              << (visible_maximum - start) * 86400.0;
+    for (const auto* times : {geometric, visible}) {
+        for (size_t i = TAIYIN_LOCAL_SOLAR_CONTACT_C1; i <= TAIYIN_LOCAL_SOLAR_CONTACT_C4; ++i) {
+            std::cout << ' ' << (times[i] - start) * 86400.0;
+        }
+    }
+    std::cout << '\n';
 }
 
 template <typename Result>
@@ -131,7 +156,45 @@ int main(int argc, char** argv) {
 
         const SplitJulianDate seed(day, fraction);
         const uint64_t contacts = TAIYIN_ECLIPSE_INCLUDE_CONTACTS;
-        if (mode == 12 || mode == 13) {
+        if (mode == 15) {
+            if (argc != 3 || native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB)
+                    != TAIYIN_STATUS_OK) return 21;
+            double separation, sun_radius, moon_radius;
+            if (eval_local_topocentric_separation_radii(&context, seed, TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION,
+                    lon * TAIYIN_PI / 180.0, lat * TAIYIN_PI / 180.0, height, false,
+                    &separation, &sun_radius, &moon_radius, nullptr) != TAIYIN_STATUS_OK) return 22;
+            std::cout << separation << ' ' << sun_radius << ' ' << moon_radius << '\n';
+        } else if (mode == 14) {
+            // Diagnose millisecond differences on a rough limb with shared seeds.
+            SplitJulianDate rust_seed;
+            int64_t rust_day;
+            double rust_fraction;
+            if (argc != 3 || !(std::cin >> rust_day >> rust_fraction)
+                || native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB)
+                    != TAIYIN_STATUS_OK) return 18;
+            rust_seed = SplitJulianDate(rust_day, rust_fraction);
+            const auto flags = TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION | TAIYIN_ECLIPSE_EXCLUDE_PENUMBRAL;
+            SplitJulianDate cpp_seed;
+            bool possible;
+            if (probe_local_solar_eclipse_for_search(&context, seed, lon, lat, height, flags,
+                    false, &possible, &cpp_seed, nullptr) != TAIYIN_STATUS_OK || !possible) return 19;
+            std::cout << (cpp_seed - seed) * 86400.0;
+            for (const auto& local_seed : {cpp_seed, rust_seed}) {
+                LocalSolarEclipseResult out{};
+                if (solve_local_solar_eclipse_at_tt_with_besselian_seed(&context, local_seed,
+                    lon, lat, height, flags, local_seed, nullptr, nullptr, false, &out, nullptr)
+                    != TAIYIN_STATUS_OK) return 20;
+                std::cout << ' ' << (out.maximum_jd_tt - seed) * 86400.0;
+            }
+            for (int iterations = 1; iterations <= 10; ++iterations) {
+                auto peak = rust_seed;
+                if (refine_local_magnitude_maximum(&context, &peak, flags,
+                    lon * TAIYIN_PI / 180.0, lat * TAIYIN_PI / 180.0, height,
+                    1.0 / 96.0, iterations, nullptr) != TAIYIN_STATUS_OK) return 23;
+                std::cout << ' ' << (peak - seed) * 86400.0;
+            }
+            std::cout << '\n';
+        } else if (mode == 12 || mode == 13) {
             if (argc != 3) return 18;
             const auto flags = contacts | TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION;
             if (mode == 12) {
@@ -180,24 +243,21 @@ int main(int argc, char** argv) {
         } else if (mode >= 6 && mode <= 9) {
             const auto visibility = mode >= 8 ? LocalEclipseVisibility::IncludeInvisible
                                               : LocalEclipseVisibility::VisibleOnly;
+            const auto flags = contacts | (argc == 3 ? TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION : 0u);
             if (mode & 1) {
                 LocalSolarEclipseSearchResultUt out;
                 const auto status = search_next_local_solar_eclipse_ut_with_visibility(
-                    &context, seed, 0, contacts, visibility, &out, nullptr);
+                    &context, seed, 0, flags, visibility, &out, nullptr);
                 if (status != TAIYIN_STATUS_OK) return 12;
-                std::cout << (out.geometric.maximum_jd_ut - seed) * 86400.0 << ' '
-                    << (out.visible_maximum_jd_ut - seed) * 86400.0 << ' '
-                    << (out.geometric.contact_jd_ut[TAIYIN_LOCAL_SOLAR_CONTACT_C1] - seed) * 86400.0 << ' '
-                    << (out.geometric.contact_jd_ut[TAIYIN_LOCAL_SOLAR_CONTACT_C4] - seed) * 86400.0 << '\n';
+                emit_explicit_search(seed, out.geometric.maximum_jd_ut, out.visible_maximum_jd_ut,
+                                     out.geometric.contact_jd_ut, out.visibility.contact_jd_ut);
             } else {
                 LocalSolarEclipseSearchResult out;
                 const auto status = search_next_local_solar_eclipse_tt_with_visibility(
-                    &context, seed, 0, contacts, visibility, &out, nullptr);
+                    &context, seed, 0, flags, visibility, &out, nullptr);
                 if (status != TAIYIN_STATUS_OK) return 13;
-                std::cout << (out.geometric.maximum_jd_tt - seed) * 86400.0 << ' '
-                    << (out.visible_maximum_jd_tt - seed) * 86400.0 << ' '
-                    << (out.geometric.contact_jd_tt[TAIYIN_LOCAL_SOLAR_CONTACT_C1] - seed) * 86400.0 << ' '
-                    << (out.geometric.contact_jd_tt[TAIYIN_LOCAL_SOLAR_CONTACT_C4] - seed) * 86400.0 << '\n';
+                emit_explicit_search(seed, out.geometric.maximum_jd_tt, out.visible_maximum_jd_tt,
+                                     out.geometric.contact_jd_tt, out.visibility.contact_jd_tt);
             }
         } else if (mode == 5) {
             LocalSolarEclipseResultUt out{};

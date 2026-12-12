@@ -492,6 +492,7 @@ impl Ephemeris {
         ut1: bool,
         direction: EclipseSearchDirection,
         filter: SolarEclipseFilter<'_>,
+        limb: Option<&LunarLimbModel>,
         mut visit: impl FnMut(SolarEclipse) -> ControlFlow<T>,
     ) -> Result<Option<T>, Error> {
         let (start, end) = (window.start, window.end);
@@ -529,7 +530,7 @@ impl Ephemeris {
                 continue;
             }
             if let Some(event) =
-                self.solve_filtered_solar_seed(seed, Some(window), ut1, filter, None)?
+                self.solve_filtered_solar_seed(seed, Some(window), ut1, filter, limb)?
             {
                 if let ControlFlow::Break(value) = visit(event) {
                     return Ok(Some(value));
@@ -547,12 +548,14 @@ impl Ephemeris {
         ut1: bool,
         direction: EclipseSearchDirection,
         filter: SolarEclipseFilter<'_>,
+        limb: Option<&LunarLimbModel>,
     ) -> Result<Option<SolarEclipse>, Error> {
         self.visit_global_solar_eclipses(
             EclipseWindow::for_direction(start, end, direction),
             ut1,
             direction,
             filter,
+            limb,
             ControlFlow::Break,
         )
     }
@@ -563,6 +566,7 @@ impl Ephemeris {
         end: JulianDate,
         ut1: bool,
         filter: SolarEclipseFilter<'_>,
+        limb: Option<&LunarLimbModel>,
     ) -> Result<Vec<SolarEclipse>, Error> {
         let mut events = Vec::new();
         self.visit_global_solar_eclipses(
@@ -570,6 +574,7 @@ impl Ephemeris {
             ut1,
             EclipseSearchDirection::Next,
             filter,
+            limb,
             |event| {
                 events.push(event);
                 ControlFlow::<()>::Continue(())
@@ -623,7 +628,7 @@ impl Ephemeris {
         direction: EclipseSearchDirection,
         filter: SolarEclipseFilter<'_>,
     ) -> Result<Option<SolarEclipse>, Error> {
-        self.search_global_solar_eclipse(start, end, false, direction, filter)
+        self.search_global_solar_eclipse(start, end, false, direction, filter, None)
     }
 
     /// As [`Self::search_solar_eclipse_tt_with_filter`], with UT1 input and output.
@@ -634,7 +639,33 @@ impl Ephemeris {
         direction: EclipseSearchDirection,
         filter: SolarEclipseFilter<'_>,
     ) -> Result<Option<SolarEclipse>, Error> {
-        self.search_global_solar_eclipse(start, end, true, direction, filter)
+        self.search_global_solar_eclipse(start, end, true, direction, filter, None)
+    }
+
+    /// As [`Self::search_solar_eclipse_tt_with_filter`], using TLL1 to find
+    /// the penumbral contacts. Model errors are returned without retrying
+    /// with the circular limb. The time window still uses greatest eclipse.
+    pub fn search_solar_eclipse_tt_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        direction: EclipseSearchDirection,
+        filter: SolarEclipseFilter<'_>,
+        limb: &LunarLimbModel,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.search_global_solar_eclipse(start, end, false, direction, filter, Some(limb))
+    }
+
+    /// As [`Self::search_solar_eclipse_tt_with_limb`], with UT1 input and output.
+    pub fn search_solar_eclipse_ut1_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        direction: EclipseSearchDirection,
+        filter: SolarEclipseFilter<'_>,
+        limb: &LunarLimbModel,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.search_global_solar_eclipse(start, end, true, direction, filter, Some(limb))
     }
 
     /// All global solar eclipses with greatest eclipse in `[start, end]` (TT),
@@ -664,7 +695,7 @@ impl Ephemeris {
         end: JulianDate,
         filter: SolarEclipseFilter<'_>,
     ) -> Result<Vec<SolarEclipse>, Error> {
-        self.collect_global_solar_eclipses(start, end, false, filter)
+        self.collect_global_solar_eclipses(start, end, false, filter, None)
     }
 
     /// As [`Self::search_solar_eclipses_tt_with_filter`], with UT1 input and output.
@@ -674,7 +705,30 @@ impl Ephemeris {
         end: JulianDate,
         filter: SolarEclipseFilter<'_>,
     ) -> Result<Vec<SolarEclipse>, Error> {
-        self.collect_global_solar_eclipses(start, end, true, filter)
+        self.collect_global_solar_eclipses(start, end, true, filter, None)
+    }
+
+    /// As [`Self::search_solar_eclipses_tt_with_filter`], with TLL1
+    /// penumbral contacts. Includes both endpoints; a model error aborts the scan.
+    pub fn search_solar_eclipses_tt_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        filter: SolarEclipseFilter<'_>,
+        limb: &LunarLimbModel,
+    ) -> Result<Vec<SolarEclipse>, Error> {
+        self.collect_global_solar_eclipses(start, end, false, filter, Some(limb))
+    }
+
+    /// As [`Self::search_solar_eclipses_tt_with_limb`], with UT1 input and output.
+    pub fn search_solar_eclipses_ut1_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        filter: SolarEclipseFilter<'_>,
+        limb: &LunarLimbModel,
+    ) -> Result<Vec<SolarEclipse>, Error> {
+        self.collect_global_solar_eclipses(start, end, true, filter, Some(limb))
     }
 
     fn solve_solar_eclipse_near(

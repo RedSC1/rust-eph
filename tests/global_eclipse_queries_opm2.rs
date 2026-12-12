@@ -1,11 +1,12 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rust_eph::{
     EclipseSearchDirection, Ephemeris, Error, JplRelease, JulianDate, LunarEclipse,
-    LunarEclipseKind, SolarEclipse, SolarEclipseCentrality, SolarEclipseFilter, SolarEclipseKind,
+    LunarEclipseKind, LunarLimbModel, SolarEclipse, SolarEclipseCentrality, SolarEclipseFilter,
+    SolarEclipseKind,
 };
 
 fn jd(value: f64) -> JulianDate {
@@ -30,9 +31,14 @@ impl Query {
 }
 
 fn oracle(root: &PathBuf, mode: &str, input: String) -> String {
+    eclipse_oracle(root, mode, input, None)
+}
+
+fn eclipse_oracle(root: &Path, mode: &str, input: String, limb: Option<&Path>) -> String {
     let mut process = Command::new(std::env::var_os("LUNA_ECLIPSE_ORACLE").unwrap())
         .arg(root)
         .arg(mode)
+        .args(limb)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -555,4 +561,207 @@ fn filtered_windows_and_direction_match_taiyin() {
         assert!(lines.next().is_none());
     }
     eprintln!("{queries} filtered TT/UT1 queries, {total} matched events; max differences in seconds [Sun, Moon]: peaks {maxima:?}, contacts {contacts:?}");
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2, Kaguya TLL1 and the Taiyin global eclipse oracle"]
+fn profiled_ranges_and_direction_match_taiyin() {
+    use EclipseSearchDirection::{Next, Previous};
+    let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
+    let limb_path = PathBuf::from(std::env::var_os("TLL1_PATH").unwrap());
+    let limb = LunarLimbModel::load_tll1(&limb_path).unwrap();
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["sun", "emb", "moon"].map(|n| root.join(format!("{n}.opm2"))),
+        JplRelease::De441,
+    )
+    .unwrap();
+    let mut worst = [0.0_f64; 2];
+    let mut count = [0; 2];
+    let mut worst_solar_penumbra = 0.0_f64;
+    let mut queries = 0;
+    for solar in [true, false] {
+        let mode = if solar {
+            "--solar-opm2-tll1"
+        } else {
+            "--lunar-opm2-tll1"
+        };
+        let start = jd(if solar { 2_456_200.5 } else { 2_460_000.5 });
+        let end = jd(2_461_080.5);
+        let mut input = String::new();
+        let mut expected = Vec::new();
+        let (a, af) = start.parts();
+        let (b, bf) = end.parts();
+        for ut1 in [false, true] {
+            let batch_code = if ut1 { 'u' } else { 't' };
+            let directions = [
+                (Next, if ut1 { 'g' } else { 'f' }),
+                (Previous, if ut1 { 'c' } else { 'b' }),
+            ];
+            if solar {
+                let batch = if ut1 {
+                    Ephemeris::search_solar_eclipses_ut1_with_limb
+                } else {
+                    Ephemeris::search_solar_eclipses_tt_with_limb
+                };
+                let single = if ut1 {
+                    Ephemeris::search_solar_eclipse_ut1_with_limb
+                } else {
+                    Ephemeris::search_solar_eclipse_tt_with_limb
+                };
+                for (mask, filter) in [
+                    (0, SolarEclipseFilter::default()),
+                    (
+                        32 | 8 | 16,
+                        SolarEclipseFilter {
+                            kinds: &[SolarEclipseKind::Annular, SolarEclipseKind::Hybrid],
+                            centrality: Some(SolarEclipseCentrality::Central),
+                        },
+                    ),
+                ] {
+                    let events = batch(&mut eph, start, end, filter, &limb).unwrap();
+                    assert!(events.len() > 1);
+                    writeln!(input, "{batch_code} {a} {af:.17e} {b} {bf:.17e} {mask}").unwrap();
+                    expected.push(events.iter().copied().map(from_solar).collect::<Vec<_>>());
+                    for (dir, code) in directions {
+                        let pick = single(&mut eph, start, end, dir, filter, &limb).unwrap();
+                        assert_eq!(
+                            pick,
+                            if dir == Next {
+                                events.first()
+                            } else {
+                                events.last()
+                            }
+                            .copied()
+                        );
+                        writeln!(input, "{code} {a} {af:.17e} {b} {bf:.17e} {mask}").unwrap();
+                        expected.push(pick.into_iter().map(from_solar).collect());
+                    }
+                    let &last = events.last().unwrap();
+                    let before = last.maximum.add_seconds(-3600.0).unwrap();
+                    let after = last.maximum.add_seconds(3600.0).unwrap();
+                    assert_eq!(
+                        single(&mut eph, before, last.maximum, Next, filter, &limb).unwrap(),
+                        Some(last)
+                    );
+                    assert_eq!(
+                        single(&mut eph, last.maximum, after, Next, filter, &limb).unwrap(),
+                        None
+                    );
+                    assert_eq!(
+                        single(&mut eph, before, last.maximum, Previous, filter, &limb).unwrap(),
+                        None
+                    );
+                    assert_eq!(
+                        batch(&mut eph, last.maximum, after, filter, &limb).unwrap(),
+                        [last]
+                    );
+                }
+            } else {
+                let batch = if ut1 {
+                    Ephemeris::search_lunar_eclipses_ut1_with_limb
+                } else {
+                    Ephemeris::search_lunar_eclipses_tt_with_limb
+                };
+                let single = if ut1 {
+                    Ephemeris::search_lunar_eclipse_ut1_with_limb
+                } else {
+                    Ephemeris::search_lunar_eclipse_tt_with_limb
+                };
+                for (mask, kinds) in [(0, &[][..]), (4, &[LunarEclipseKind::Total][..])] {
+                    let events = batch(&mut eph, start, end, kinds, &limb).unwrap();
+                    assert!(events.len() > 1);
+                    writeln!(input, "{batch_code} {a} {af:.17e} {b} {bf:.17e} {mask}").unwrap();
+                    expected.push(events.iter().copied().map(from_lunar).collect::<Vec<_>>());
+                    for (dir, code) in directions {
+                        let pick = single(&mut eph, start, end, dir, kinds, &limb).unwrap();
+                        assert_eq!(
+                            pick,
+                            if dir == Next {
+                                events.first()
+                            } else {
+                                events.last()
+                            }
+                            .copied()
+                        );
+                        writeln!(input, "{code} {a} {af:.17e} {b} {bf:.17e} {mask}").unwrap();
+                        expected.push(pick.into_iter().map(from_lunar).collect());
+                    }
+                    let &last = events.last().unwrap();
+                    let before = last.maximum.add_seconds(-3600.0).unwrap();
+                    let after = last.maximum.add_seconds(3600.0).unwrap();
+                    assert_eq!(
+                        single(&mut eph, before, last.maximum, Next, kinds, &limb).unwrap(),
+                        Some(last)
+                    );
+                    assert_eq!(
+                        single(&mut eph, last.maximum, after, Next, kinds, &limb).unwrap(),
+                        None
+                    );
+                    assert_eq!(
+                        single(&mut eph, before, last.maximum, Previous, kinds, &limb).unwrap(),
+                        None
+                    );
+                    assert_eq!(
+                        batch(&mut eph, last.maximum, after, kinds, &limb).unwrap(),
+                        [last]
+                    );
+                }
+            }
+        }
+        let output = eclipse_oracle(&root, mode, input, Some(&limb_path));
+        let mut lines = output.lines();
+        let i = usize::from(!solar);
+        for (q, events) in expected.into_iter().enumerate() {
+            queries += 1;
+            let header = lines.next().unwrap();
+            assert_eq!(header, format!("0 {}", events.len()), "{mode} {q}");
+            for event in events {
+                count[i] += 1;
+                let row: Vec<f64> = lines
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|s| s.parse().unwrap())
+                    .collect();
+                assert_eq!(event.mask, row[0] as u32);
+                let times = if solar { &row[1..] } else { &row[4..] };
+                assert_eq!(event.times.len(), times.len());
+                if solar {
+                    date_differences(
+                        start,
+                        [event.times[0], event.times[4]],
+                        &[times[0], times[4]],
+                        &mut worst_solar_penumbra,
+                        1e-3,
+                    );
+                }
+                date_differences(
+                    start,
+                    event.times,
+                    times,
+                    &mut worst[i],
+                    if solar { 1e-3 } else { 1e-5 },
+                );
+            }
+        }
+        assert!(lines.next().is_none());
+    }
+    // This shallow 2013 event is rejected by Taiyin's 30-second TLL1 guard.
+    let (start, end) = (jd(2_456_437.0), jd(2_456_439.0));
+    assert!(matches!(
+        eph.search_lunar_eclipses_tt_with_limb(start, end, &[], &limb),
+        Err(Error::LunarLimbContactDidNotConverge)
+    ));
+    assert_eq!(eph.search_lunar_eclipses_tt(start, end).unwrap().len(), 1);
+    assert_eq!(
+        eclipse_oracle(
+            &root,
+            "--lunar-opm2-tll1",
+            "T 2456437 0 2456439 0\n".into(),
+            Some(&limb_path)
+        )
+        .trim(),
+        "-4 0"
+    );
+    eprintln!("{queries} profiled TT/UT1 queries, {count:?} matched Sun/Moon events, worst time difference {worst:?} s (solar P1/P4 {worst_solar_penumbra:e} s)");
 }

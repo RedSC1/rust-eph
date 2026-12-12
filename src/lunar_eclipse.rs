@@ -315,6 +315,7 @@ impl Ephemeris {
         scale: Scale,
         direction: EclipseSearchDirection,
         kinds: &[LunarEclipseKind],
+        limb: Option<&LunarLimbModel>,
         mut visit: impl FnMut(LunarEclipse) -> ControlFlow<T>,
     ) -> Result<Option<T>, Error> {
         require_interval(window.start, window.end)?;
@@ -342,7 +343,7 @@ impl Ephemeris {
                 }
                 continue;
             }
-            if let Some(event) = self.solve_lunar_seed(seed, scale, Some(window), kinds, None)? {
+            if let Some(event) = self.solve_lunar_seed(seed, scale, Some(window), kinds, limb)? {
                 if let ControlFlow::Break(value) = visit(event) {
                     return Ok(Some(value));
                 }
@@ -358,12 +359,14 @@ impl Ephemeris {
         scale: Scale,
         direction: EclipseSearchDirection,
         kinds: &[LunarEclipseKind],
+        limb: Option<&LunarLimbModel>,
     ) -> Result<Option<LunarEclipse>, Error> {
         self.visit_global_lunar_eclipses(
             EclipseWindow::for_direction(start, end, direction),
             scale,
             direction,
             kinds,
+            limb,
             ControlFlow::Break,
         )
     }
@@ -374,6 +377,7 @@ impl Ephemeris {
         end: JulianDate,
         scale: Scale,
         kinds: &[LunarEclipseKind],
+        limb: Option<&LunarLimbModel>,
     ) -> Result<Vec<LunarEclipse>, Error> {
         let mut events = Vec::new();
         self.visit_global_lunar_eclipses(
@@ -381,6 +385,7 @@ impl Ephemeris {
             scale,
             EclipseSearchDirection::Next,
             kinds,
+            limb,
             |event| {
                 events.push(event);
                 ControlFlow::<()>::Continue(())
@@ -425,7 +430,7 @@ impl Ephemeris {
         direction: EclipseSearchDirection,
         kinds: &[LunarEclipseKind],
     ) -> Result<Option<LunarEclipse>, Error> {
-        self.search_global_lunar_eclipse(start, end, Scale::Tt, direction, kinds)
+        self.search_global_lunar_eclipse(start, end, Scale::Tt, direction, kinds, None)
     }
 
     /// As [`Self::search_lunar_eclipse_tt_with_filter`], with UT1 input and output.
@@ -436,7 +441,33 @@ impl Ephemeris {
         direction: EclipseSearchDirection,
         kinds: &[LunarEclipseKind],
     ) -> Result<Option<LunarEclipse>, Error> {
-        self.search_global_lunar_eclipse(start, end, Scale::Ut1, direction, kinds)
+        self.search_global_lunar_eclipse(start, end, Scale::Ut1, direction, kinds, None)
+    }
+
+    /// As [`Self::search_lunar_eclipse_tt_with_filter`], using TLL1 for
+    /// classification and contact times. Missing model coverage or failed
+    /// contact refinement is an error, not a circular-limb retry.
+    pub fn search_lunar_eclipse_tt_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        direction: EclipseSearchDirection,
+        kinds: &[LunarEclipseKind],
+        limb: &LunarLimbModel,
+    ) -> Result<Option<LunarEclipse>, Error> {
+        self.search_global_lunar_eclipse(start, end, Scale::Tt, direction, kinds, Some(limb))
+    }
+
+    /// As [`Self::search_lunar_eclipse_tt_with_limb`], with UT1 input and output.
+    pub fn search_lunar_eclipse_ut1_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        direction: EclipseSearchDirection,
+        kinds: &[LunarEclipseKind],
+        limb: &LunarLimbModel,
+    ) -> Result<Option<LunarEclipse>, Error> {
+        self.search_global_lunar_eclipse(start, end, Scale::Ut1, direction, kinds, Some(limb))
     }
 
     /// All global lunar eclipses with maximum in `[start, end]` (TT),
@@ -466,7 +497,7 @@ impl Ephemeris {
         end: JulianDate,
         kinds: &[LunarEclipseKind],
     ) -> Result<Vec<LunarEclipse>, Error> {
-        self.collect_global_lunar_eclipses(start, end, Scale::Tt, kinds)
+        self.collect_global_lunar_eclipses(start, end, Scale::Tt, kinds, None)
     }
 
     /// As [`Self::search_lunar_eclipses_tt_with_filter`], with UT1 input and output.
@@ -476,7 +507,31 @@ impl Ephemeris {
         end: JulianDate,
         kinds: &[LunarEclipseKind],
     ) -> Result<Vec<LunarEclipse>, Error> {
-        self.collect_global_lunar_eclipses(start, end, Scale::Ut1, kinds)
+        self.collect_global_lunar_eclipses(start, end, Scale::Ut1, kinds, None)
+    }
+
+    /// As [`Self::search_lunar_eclipses_tt_with_filter`], with TLL1
+    /// classification and contacts. Includes both endpoints; a model error
+    /// aborts the scan.
+    pub fn search_lunar_eclipses_tt_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        kinds: &[LunarEclipseKind],
+        limb: &LunarLimbModel,
+    ) -> Result<Vec<LunarEclipse>, Error> {
+        self.collect_global_lunar_eclipses(start, end, Scale::Tt, kinds, Some(limb))
+    }
+
+    /// As [`Self::search_lunar_eclipses_tt_with_limb`], with UT1 input and output.
+    pub fn search_lunar_eclipses_ut1_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        kinds: &[LunarEclipseKind],
+        limb: &LunarLimbModel,
+    ) -> Result<Vec<LunarEclipse>, Error> {
+        self.collect_global_lunar_eclipses(start, end, Scale::Ut1, kinds, Some(limb))
     }
 
     fn solve_lunar_eclipse_near(

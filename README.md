@@ -685,12 +685,20 @@ contact radii and can change the kind of a grazing eclipse. Greatest eclipse
 and the reported magnitudes retain their usual definitions. A libration
 outside the loaded grid is an error, not a switch back to the circular limb.
 The same applies if the fitted contact cannot be refined within Taiyin's
-30-second correction limit. Existing search methods still use the circular
-limb; to get local visibility for a corrected event, pass its result to
-`local_lunar_eclipse_visibility_tt` or `local_lunar_eclipse_visibility_ut1`.
-The TLL1 data file is supplied by the caller and is not bundled with RustEph.
+30-second correction limit. For a range, use
+`search_lunar_eclipse_tt_with_limb(start, end, direction, kinds, &limb)` for
+the first/last match, or `search_lunar_eclipses_tt_with_limb(start, end,
+kinds, &limb)` for all matches. Both have UT1 equivalents. An error aborts
+the search; it is not silently rerun with a circular limb. The TLL1 data
+file is supplied by the caller and is not bundled with RustEph.
 
 ### Lunar eclipses at a site
+
+For local TLL1 searches, use `search_next_local_lunar_eclipse_tt_with_limb`
+or its UT1 variant with the same refraction and visibility options as the
+circular-limb search. The global contacts use TLL1; horizon visibility uses
+the Moon's center at those times. For an event you already solved, pass it
+to `local_lunar_eclipse_visibility_tt` or `local_lunar_eclipse_visibility_ut1`.
 
 `search_next_local_lunar_eclipse_ut1` (or `_tt`) skips globally occurring
 eclipses that are not visible from the supplied WGS84 site. If you already
@@ -789,8 +797,11 @@ To refine the global penumbral contacts P1/P4 with an explicitly loaded
 TLL1 model, use `solve_solar_eclipse_at_tt_with_limb(near, &limb)` or
 `solve_solar_eclipse_at_ut1_with_limb`. The solver finds the tangent on the
 WGS84 ellipsoid using the directional lunar radius. C1/C4 (shadow-axis
-contacts) do not change. Range searches, geographic limits and maps still
-use the circular limb.
+contacts) do not change. For a range, use
+`search_solar_eclipse_tt_with_limb(start, end, direction, filter, &limb)`
+or `search_solar_eclipses_tt_with_limb(start, end, filter, &limb)`.
+Both have UT1 equivalents. Geographic limits and maps still use the circular
+limb.
 
 ## Solar eclipse paths
 
@@ -919,7 +930,10 @@ the observer. They refine the local maximum time and contacts. Annular
 inner contacts use the limb opposite the Sun; the outer contacts and total
 inner contacts use the limb facing the Sun. The reported magnitude,
 obscuration and kind still use smooth discs at the refined maximum, as in
-Taiyin. Local range searches remain circular-limb calculations.
+Taiyin. `search_next_local_solar_eclipse_tt_with_limb` and its UT1 variant
+also take a `LocalEclipseVisibilityOptions`: you can include events below
+the horizon, or keep only the visible ones. Visibility clips the corrected
+contact times; the horizon crossing itself is unchanged.
 
 Pass a nearby global maximum to `solve_local_solar_eclipse_ut1` (or use the
 `_tt` variant with a TT seed). The result includes the site's own maximum,

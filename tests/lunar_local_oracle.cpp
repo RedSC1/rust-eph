@@ -43,7 +43,7 @@ bool read_event(Global& event, SplitJulianDate* maximum, SplitJulianDate* contac
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 1;
+    if (argc != 2 && argc != 3) return 1;
     const std::string root(argv[1]);
     const std::string sun = root + "/sun.opm2", emb = root + "/emb.opm2", moon = root + "/moon.opm2";
     const char* paths[] = {sun.c_str(), emb.c_str(), moon.c_str()};
@@ -54,6 +54,7 @@ int main(int argc, char** argv) {
     config.load_builtin_eop = false;
     config.strict_discovery = true;
     if (!initialize_global_ephemeris_runtime(config)) return 2;
+    if (argc == 3 && load_global_lunar_limb_model(argv[2]) != TAIYIN_STATUS_OK) return 2;
 
     NativeCalcContext ctx;
     if (native_context_set_geocentric_observer(&ctx, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB) != TAIYIN_STATUS_OK
@@ -74,7 +75,8 @@ int main(int argc, char** argv) {
     std::cout << std::setprecision(17);
     while (std::cin >> use_ut >> supplied >> day >> fraction >> lon >> lat >> height >> pressure >> temperature) {
         const SplitJulianDate epoch(day, fraction);
-        const uint64_t flags = pressure > 0.0 ? TAIYIN_LOCAL_LUNAR_ECLIPSE_REFRACTION : 0u;
+        const uint64_t flags = (pressure > 0.0 ? TAIYIN_LOCAL_LUNAR_ECLIPSE_REFRACTION : 0u)
+            | (argc == 3 ? TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION : 0u);
         if (native_context_set_observer_location(&ctx, native_observer_location_degrees(lon, lat, height)) != TAIYIN_STATUS_OK
             || (pressure > 0.0 && native_context_set_atmosphere_pressure_temperature(&ctx, pressure, temperature)
                 != TAIYIN_STATUS_OK)) return 4;

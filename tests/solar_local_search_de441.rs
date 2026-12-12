@@ -1,16 +1,26 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rust_eph::{
     Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate, LocalEclipseVisibility,
-    LocalSolarEclipseSearchMatch, LocalSolarVisibleMaximum, SolarEclipseKind,
+    LocalSolarEclipseSearchMatch, LocalSolarVisibleMaximum, LunarLimbModel, SolarEclipseKind,
 };
 
 #[test]
 #[ignore = "requires DE441 OPM2 and the C++ local eclipse oracle"]
 fn explicit_solar_visibility_matches_cpp() {
+    compare_explicit_solar_visibility(None);
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2, Kaguya TLL1 and the C++ local eclipse oracle"]
+fn profiled_solar_visibility_matches_cpp() {
+    compare_explicit_solar_visibility(Some(Path::new(&std::env::var_os("TLL1_PATH").unwrap())));
+}
+
+fn compare_explicit_solar_visibility(limb_path: Option<&Path>) {
     use LocalEclipseVisibility::*;
     use LocalSolarEclipseSearchMatch::*;
     let cases = [
@@ -27,12 +37,15 @@ fn explicit_solar_visibility_matches_cpp() {
         (2_460_405.0, 2_460_780.0, -0.1276, 51.5072, 0.0, 7, true),
         (2_457_090.0, 2_457_103.0, -53.67, 66.94, 20.0, 6, true),
         (2_457_090.0, 2_457_103.0, -53.67, 66.94, 20.0, 9, true),
+        (2_460_230.0, 2_460_235.0, -106.65, 35.08, 1619.0, 7, true),
     ];
     let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
     let paths = ["sun", "emb", "moon"].map(|name| root.join(format!("{name}.opm2")));
     let mut eph = Ephemeris::load_opm2_parts(paths, JplRelease::De441).unwrap();
+    let limb = limb_path.map(|p| LunarLimbModel::load_tll1(p).unwrap());
     let mut oracle = Command::new(std::env::var_os("LUNA_SOLAR_LOCAL_ORACLE").unwrap())
         .arg(root)
+        .args(limb_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -46,7 +59,7 @@ fn explicit_solar_visibility_matches_cpp() {
     let output = oracle.wait_with_output().unwrap();
     assert!(output.status.success(), "C++ oracle {}", output.status);
     let mut lines = std::str::from_utf8(&output.stdout).unwrap().lines();
-    let mut worst = 0_f64;
+    let mut worst = [0_f64; 3];
     for (start, end, lon, lat, height, mode, visible) in cases {
         let start = JulianDate::from_jd(start).unwrap();
         let end = JulianDate::from_jd(end).unwrap();
@@ -61,10 +74,29 @@ fn explicit_solar_visibility_matches_cpp() {
         } else {
             Ephemeris::search_next_local_solar_eclipse_tt_with_visibility
         };
-        let e = search(&mut eph, start, end, observer, filter)
-            .unwrap()
-            .unwrap();
-        let (geo, v) = match e {
+        let mut find = |start, end, filter: LocalEclipseVisibility| {
+            if let Some(limb) = &limb {
+                let profiled = if mode % 2 == 1 {
+                    Ephemeris::search_next_local_solar_eclipse_ut1_with_limb
+                } else {
+                    Ephemeris::search_next_local_solar_eclipse_tt_with_limb
+                };
+                profiled(&mut eph, start, end, observer, filter.into(), limb)
+            } else {
+                search(&mut eph, start, end, observer, filter)
+            }
+        };
+        let e = find(start, end, filter).unwrap().unwrap();
+        if limb.is_some() {
+            let peak = match e {
+                Visible(result) => result.geometric.maximum,
+                Invisible(geo) => geo.maximum,
+            };
+            let narrow_end = peak.add_seconds(3600.0).unwrap();
+            assert_eq!(find(start, peak, filter).unwrap(), Some(e));
+            assert_eq!(find(peak, narrow_end, filter).unwrap(), None);
+        }
+        let (geo, v, visible_contacts) = match e {
             Visible(result) => {
                 if lon == -53.67 {
                     assert!(result.visible_maximum > result.geometric.maximum);
@@ -73,13 +105,23 @@ fn explicit_solar_visibility_matches_cpp() {
                             && result.visible_contacts.c4.is_some()
                     );
                 }
-                (result.geometric, Some(result.visible_maximum))
+                if lon == -106.65 {
+                    assert_eq!(result.geometric.kind, SolarEclipseKind::Annular);
+                    assert!(
+                        result.visible_contacts.c2.is_some()
+                            && result.visible_contacts.c3.is_some()
+                    );
+                }
+                let c = result.visible_contacts;
+                (
+                    result.geometric,
+                    Some(result.visible_maximum),
+                    [c.c1, c.c2, c.c3, c.c4],
+                )
             }
             Invisible(geo) => {
-                assert!(search(&mut eph, start, end, observer, VisibleOnly)
-                    .unwrap()
-                    .is_none());
-                (geo, None)
+                assert!(find(start, end, VisibleOnly).unwrap().is_none());
+                (geo, None, [None; 4])
             }
         };
         assert_eq!(v.is_some(), visible);
@@ -89,27 +131,34 @@ fn explicit_solar_visibility_matches_cpp() {
             .split_whitespace()
             .map(|t| t.parse().unwrap())
             .collect();
-        assert_eq!(values.len(), 4);
-        for (actual, expected) in [
-            Some(geo.maximum),
-            v,
-            Some(geo.contacts.c1),
-            Some(geo.contacts.c4),
-        ]
-        .into_iter()
-        .zip(values)
+        assert_eq!(values.len(), 10);
+        let c = geo.contacts;
+        for (i, (actual, expected)) in [Some(geo.maximum), v, Some(c.c1), c.c2, c.c3, Some(c.c4)]
+            .into_iter()
+            .chain(visible_contacts)
+            .zip(values)
+            .enumerate()
         {
             if let Some(actual) = actual {
                 let diff = (actual.seconds_since(start) - expected).abs();
-                assert!(diff < 0.0003, "mode {mode}, lon {lon}: {diff} seconds");
-                worst = worst.max(diff);
+                let tolerance = if limb.is_some() && i < 2 {
+                    0.005
+                } else {
+                    0.0003
+                };
+                assert!(
+                    diff < tolerance,
+                    "mode {mode}, lon {lon}, time {i}: {diff} seconds"
+                );
+                let group = i.min(2);
+                worst[group] = worst[group].max(diff);
             } else {
                 assert!(expected.is_nan());
             }
         }
     }
     assert!(lines.next().is_none());
-    println!("Explicit local solar: maximum C++/Rust time difference {worst:.9} s");
+    println!("Explicit local solar (TLL1={}): max C++/Rust time differences [maximum, visible max, all contacts] {worst:?} s", limb.is_some());
 }
 
 #[test]

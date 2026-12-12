@@ -5,8 +5,8 @@ use super::{LunarEclipse, Scale, MOON};
 use crate::event_root::require_interval;
 use crate::{
     Disc, EclipseSearchDirection, Ephemeris, Error, GeodeticObserver, HorizonOptions, JulianDate,
-    LocalEclipseVisibility, LocalEclipseVisibilityOptions, Refraction, RiseSetOutcome,
-    VisibilitySearchMode,
+    LocalEclipseVisibility, LocalEclipseVisibilityOptions, LunarLimbModel, Refraction,
+    RiseSetOutcome, VisibilitySearchMode,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,6 +214,7 @@ impl Ephemeris {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_local_lunar_eclipse(
         &mut self,
         start: JulianDate,
@@ -222,6 +223,7 @@ impl Ephemeris {
         refraction: Refraction,
         scale: Scale,
         options: LocalEclipseVisibilityOptions,
+        limb: Option<&LunarLimbModel>,
     ) -> Result<Option<LocalLunarEclipse>, Error> {
         require_interval(start, end)?;
         let horizon = prepare(observer, refraction)?;
@@ -233,6 +235,7 @@ impl Ephemeris {
                 scale,
                 EclipseSearchDirection::Next,
                 &[],
+                limb,
             )?
             else {
                 break;
@@ -335,7 +338,7 @@ impl Ephemeris {
         refraction: Refraction,
         options: LocalEclipseVisibilityOptions,
     ) -> Result<Option<LocalLunarEclipse>, Error> {
-        self.search_local_lunar_eclipse(start, end, observer, refraction, Scale::Tt, options)
+        self.search_local_lunar_eclipse(start, end, observer, refraction, Scale::Tt, options, None)
     }
 
     /// Searches in UT1 with explicit visibility filtering and horizon search mode.
@@ -347,6 +350,50 @@ impl Ephemeris {
         refraction: Refraction,
         options: LocalEclipseVisibilityOptions,
     ) -> Result<Option<LocalLunarEclipse>, Error> {
-        self.search_local_lunar_eclipse(start, end, observer, refraction, Scale::Ut1, options)
+        self.search_local_lunar_eclipse(start, end, observer, refraction, Scale::Ut1, options, None)
+    }
+
+    /// As [`Self::search_next_local_lunar_eclipse_tt_with_options`], with
+    /// TLL1 global contact times. Horizon tests still use the observer's
+    /// Moon-center altitude, not the topographic contact radius.
+    pub fn search_next_local_lunar_eclipse_tt_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        options: LocalEclipseVisibilityOptions,
+        limb: &LunarLimbModel,
+    ) -> Result<Option<LocalLunarEclipse>, Error> {
+        self.search_local_lunar_eclipse(
+            start,
+            end,
+            observer,
+            refraction,
+            Scale::Tt,
+            options,
+            Some(limb),
+        )
+    }
+
+    /// As [`Self::search_next_local_lunar_eclipse_tt_with_limb`], with UT1 times.
+    pub fn search_next_local_lunar_eclipse_ut1_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        options: LocalEclipseVisibilityOptions,
+        limb: &LunarLimbModel,
+    ) -> Result<Option<LocalLunarEclipse>, Error> {
+        self.search_local_lunar_eclipse(
+            start,
+            end,
+            observer,
+            refraction,
+            Scale::Ut1,
+            options,
+            Some(limb),
+        )
     }
 }

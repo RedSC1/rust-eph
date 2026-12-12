@@ -1,10 +1,11 @@
 use rust_eph::{
     Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate, LocalEclipseVisibility,
-    LocalLunarEclipse, LocalLunarEclipseContact, LunarEclipse, LunarEclipseKind, Refraction,
+    LocalLunarEclipse, LocalLunarEclipseContact, LunarEclipse, LunarEclipseKind, LunarLimbModel,
+    Refraction,
 };
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn jd(value: f64) -> JulianDate {
@@ -384,8 +385,19 @@ fn visible_search_skips_a_hidden_eclipse_and_preserves_scale_and_coverage() {
 #[test]
 #[ignore = "requires DE441 OPM2 and the C++ lunar visibility oracle"]
 fn explicit_lunar_visibility_matches_cpp() {
+    compare_explicit_lunar_visibility(None);
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2, Kaguya TLL1 and the C++ lunar visibility oracle"]
+fn profiled_lunar_visibility_matches_cpp() {
+    compare_explicit_lunar_visibility(Some(Path::new(&std::env::var_os("TLL1_PATH").unwrap())));
+}
+
+fn compare_explicit_lunar_visibility(limb_path: Option<&Path>) {
     use LocalEclipseVisibility::*;
     let (root, mut eph) = load();
+    let limb = limb_path.map(|p| LunarLimbModel::load_tll1(p).unwrap());
     let start = jd(2_460_924.5);
     let end = jd(2_461_115.5);
     let cases = [
@@ -397,6 +409,7 @@ fn explicit_lunar_visibility_matches_cpp() {
     ];
     let mut oracle = Command::new(std::env::var_os("LUNA_LUNAR_LOCAL_ORACLE").unwrap())
         .arg(root)
+        .args(limb_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -423,9 +436,26 @@ fn explicit_lunar_visibility_matches_cpp() {
         } else {
             Ephemeris::search_next_local_lunar_eclipse_tt_with_visibility
         };
-        let local = search(&mut eph, start, end, site, Refraction::None, filter)
-            .unwrap()
-            .unwrap();
+        let local = if let Some(limb) = &limb {
+            let profiled = if ut == 1 {
+                Ephemeris::search_next_local_lunar_eclipse_ut1_with_limb
+            } else {
+                Ephemeris::search_next_local_lunar_eclipse_tt_with_limb
+            };
+            profiled(
+                &mut eph,
+                start,
+                end,
+                site,
+                Refraction::None,
+                filter.into(),
+                limb,
+            )
+        } else {
+            search(&mut eph, start, end, site, Refraction::None, filter)
+        }
+        .unwrap()
+        .unwrap();
         let row: Vec<f64> = lines
             .next()
             .unwrap()
@@ -452,5 +482,8 @@ fn explicit_lunar_visibility_matches_cpp() {
         }
     }
     assert!(lines.next().is_none());
-    println!("Explicit local lunar: maximum C++/Rust contact time difference {worst:.9} s");
+    println!(
+        "Explicit local lunar (TLL1={}): maximum C++/Rust contact time difference {worst:.9} s",
+        limb.is_some()
+    );
 }

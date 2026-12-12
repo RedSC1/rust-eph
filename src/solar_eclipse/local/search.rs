@@ -1,15 +1,15 @@
 //! Taiyin's Meeus / local-probe / exact-contact search with horizon clipping.
 
 use super::{
-    complete_contacts, days_from, exact_pair, gast_at, geometry, horizon, refine_peak, shift_days,
-    CorrectionSeries, LocalPeak, LocalSolarEclipse, Polynomial, Site,
+    complete_contacts, contact_geometry, days_from, exact_pair, gast_at, geometry, horizon,
+    refine_peak, shift_days, CorrectionSeries, LocalPeak, LocalSolarEclipse, Polynomial, Site,
 };
 use crate::apparent::ECLIPSE_TARGETS;
 use crate::event_root::require_interval;
 use crate::solar_eclipse::{meeus_filter, meeus_index, meeus_solar_seed};
 use crate::{
     Ephemeris, Error, GeodeticObserver, JulianDate, LocalEclipseVisibility,
-    LocalEclipseVisibilityOptions, VisibilitySearchMode,
+    LocalEclipseVisibilityOptions, LunarLimbModel, VisibilitySearchMode,
 };
 
 /// Which instant supplied the maximum magnitude visible at the site.
@@ -150,6 +150,7 @@ fn probe(
     eph: &mut Ephemeris,
     site: &Site,
     conjunction: JulianDate,
+    limb: Option<&LunarLimbModel>,
 ) -> Result<Option<JulianDate>, Error> {
     let mut table = [ProbeSample::default(); PROBE_COUNT];
     let mut best_index = 0;
@@ -171,7 +172,9 @@ fn probe(
         }
     }
     let tt = shift_days(conjunction, probe_peak_offset(&table, best_index, best_mag))?;
-    let geo = geometry(eph, site, tt)?;
+    // The C++ probe table and its peak seed are smooth. Only the final
+    // guard, evaluated with exact station rays, uses the selected limb.
+    let geo = contact_geometry(eph, site, tt, false, limb)?;
     Ok((geo.separation <= geo.sr + geo.mr + CONTACT_GUARD_DEG).then_some(tt))
 }
 
@@ -252,6 +255,87 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires DE441 OPM2, Kaguya TLL1 and the Taiyin local solar oracle"]
+    fn annular_topographic_maximum_matches_cpp_at_shared_seed() {
+        use std::io::Write;
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+
+        let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
+        let limb_path = PathBuf::from(std::env::var_os("TLL1_PATH").unwrap());
+        let mut eph = Ephemeris::load_opm2_parts(
+            ["sun", "emb", "moon"].map(|n| root.join(format!("{n}.opm2"))),
+            crate::JplRelease::De441,
+        )
+        .unwrap();
+        let limb = LunarLimbModel::load_tll1(&limb_path).unwrap();
+        let site = Site::new(GeodeticObserver::wgs84(
+            (-106.65_f64).to_radians(),
+            35.08_f64.to_radians(),
+            1619.0,
+        ))
+        .unwrap();
+        let date = JulianDate::from_jd(2_460_232.25).unwrap();
+        let moon = meeus_solar_seed(meeus_index(date)).unwrap();
+        let seed = probe(&mut eph, &site, moon, Some(&limb)).unwrap().unwrap();
+        let mut samples = Vec::new();
+        let peak = super::super::refine_maximum(seed, |tt| {
+            let geo = contact_geometry(&mut eph, &site, tt, false, Some(&limb))?;
+            samples.push((tt, [geo.separation, geo.sr, geo.mr]));
+            Ok(geo.overlap_magnitude())
+        })
+        .unwrap();
+
+        let mut oracle = Command::new(std::env::var_os("LUNA_SOLAR_LOCAL_ORACLE").unwrap())
+            .arg(root)
+            .arg(limb_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (d, f) = moon.parts();
+        let (sd, sf) = seed.parts();
+        let mut input = oracle.stdin.take().unwrap();
+        writeln!(input, "14 {d} {f:.17e} -106.65 35.08 1619 {sd} {sf:.17e}").unwrap();
+        for (tt, _) in &samples {
+            let (day, fraction) = tt.parts();
+            writeln!(input, "15 {day} {fraction:.17e} -106.65 35.08 1619").unwrap();
+        }
+        drop(input);
+        let output = oracle.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let rows = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|v| v.parse::<f64>().unwrap())
+            .collect::<Vec<_>>();
+        let (row, geometry) = rows.split_at(13);
+        let mut same_epoch_geometry = [0.0_f64; 3];
+        assert_eq!(geometry.len(), samples.len() * 3);
+        for ((_, rust), cpp) in samples.iter().zip(geometry.chunks_exact(3)) {
+            for (worst, (&a, &b)) in same_epoch_geometry.iter_mut().zip(rust.iter().zip(cpp)) {
+                *worst = worst.max((a - b).abs());
+            }
+        }
+        let after_step = samples
+            .chunks_exact(3)
+            .skip(1)
+            .map(|s| s[1].0)
+            .chain([peak]);
+        let step_deltas: Vec<_> = after_step
+            .zip(&row[3..])
+            .map(|(t, cpp)| t.seconds_since(moon) - cpp)
+            .collect();
+        let delta_seed = seed.seconds_since(moon) - row[0];
+        let delta_peak = peak.seconds_since(moon) - row[1];
+        let shared_seed = peak.seconds_since(moon) - row[2];
+        eprintln!("Albuquerque TLL1: probe Δ {delta_seed:e} s, independent maximum Δ {delta_peak:e} s, shared-probe maximum Δ {shared_seed:e} s; shared epochs geometry Δ {same_epoch_geometry:?} degrees, epochs after each parabolic step Δ {step_deltas:?} s");
+        assert!(delta_seed.abs() < 1e-5);
+        assert!(same_epoch_geometry.into_iter().all(|d| d < 1e-8));
+        assert!(shared_seed.abs() < 0.01);
+    }
+
+    #[test]
     fn sunset_before_sunrise_bounds_night_not_daylight() {
         use LocalSolarVisibleMaximum::*;
         let at = |hour| JulianDate::from_parts(2_457_101, hour / 24.0).unwrap();
@@ -318,6 +402,7 @@ impl LocalSolarEclipseSearchResult {
 }
 
 impl Ephemeris {
+    #[allow(clippy::too_many_arguments)]
     fn search_local_solar_eclipse(
         &mut self,
         start: JulianDate,
@@ -326,6 +411,7 @@ impl Ephemeris {
         ut1: bool,
         options: LocalEclipseVisibilityOptions,
         legacy_probe: bool,
+        limb: Option<&LunarLimbModel>,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
         require_interval(start, end)?;
         let site = Site::new(observer)?;
@@ -346,10 +432,10 @@ impl Ephemeris {
             if days_from(conjunction, end_tt) > 5.0 {
                 break;
             }
-            let Some(seed) = probe(self, &site, conjunction)? else {
+            let Some(seed) = probe(self, &site, conjunction, limb)? else {
                 continue;
             };
-            let Some(peak) = refine_peak(self, &site, seed, None)? else {
+            let Some(peak) = refine_peak(self, &site, seed, limb)? else {
                 continue;
             };
             // Check the geometric maximum, including for events first visible
@@ -380,7 +466,7 @@ impl Ephemeris {
                     Ok((series.at(tt)?, gast_at(series.eph, tt)?))
                 })?
             };
-            let geometric = complete_contacts(self, &site, &peak, &seed_poly, None)?;
+            let geometric = complete_contacts(self, &site, &peak, &seed_poly, limb)?;
             let c = geometric.contacts;
             let c1_alt = geometry(self, &site, c.c1)?.altitude(site.lat);
             let c4_alt = geometry(self, &site, c.c4)?.altitude(site.lat);
@@ -455,6 +541,7 @@ impl Ephemeris {
             false,
             LocalEclipseVisibilityOptions::default(),
             true,
+            None,
         )
         .map(|m| m.and_then(LocalSolarEclipseSearchMatch::into_visible))
     }
@@ -474,6 +561,7 @@ impl Ephemeris {
             true,
             LocalEclipseVisibilityOptions::default(),
             true,
+            None,
         )
         .map(|m| m.and_then(LocalSolarEclipseSearchMatch::into_visible))
     }
@@ -520,7 +608,7 @@ impl Ephemeris {
         observer: GeodeticObserver,
         options: LocalEclipseVisibilityOptions,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
-        self.search_local_solar_eclipse(start, end, observer, false, options, false)
+        self.search_local_solar_eclipse(start, end, observer, false, options, false, None)
     }
 
     /// Searches in UT1 with explicit visibility filtering and horizon search mode.
@@ -531,6 +619,32 @@ impl Ephemeris {
         observer: GeodeticObserver,
         options: LocalEclipseVisibilityOptions,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
-        self.search_local_solar_eclipse(start, end, observer, true, options, false)
+        self.search_local_solar_eclipse(start, end, observer, true, options, false, None)
+    }
+
+    /// As [`Self::search_next_local_solar_eclipse_tt_with_options`], with an
+    /// explicit TLL1 model for the maximum and contacts. Horizon crossings
+    /// and the reported magnitude at sunrise/sunset retain the same model.
+    pub fn search_next_local_solar_eclipse_tt_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        options: LocalEclipseVisibilityOptions,
+        limb: &LunarLimbModel,
+    ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
+        self.search_local_solar_eclipse(start, end, observer, false, options, false, Some(limb))
+    }
+
+    /// As [`Self::search_next_local_solar_eclipse_tt_with_limb`], with UT1 times.
+    pub fn search_next_local_solar_eclipse_ut1_with_limb(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        options: LocalEclipseVisibilityOptions,
+        limb: &LunarLimbModel,
+    ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
+        self.search_local_solar_eclipse(start, end, observer, true, options, false, Some(limb))
     }
 }
