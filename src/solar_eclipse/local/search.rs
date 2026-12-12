@@ -171,7 +171,7 @@ fn probe(
         }
     }
     let tt = shift_days(conjunction, probe_peak_offset(&table, best_index, best_mag))?;
-    let geo = site.geometry(exact_pair(eph, tt)?, gast_at(eph, tt)?)?;
+    let geo = geometry(eph, site, tt)?;
     Ok((geo.separation <= geo.sr + geo.mr + CONTACT_GUARD_DEG).then_some(tt))
 }
 
@@ -183,21 +183,19 @@ struct Visibility {
 }
 
 fn visibility(
-    series: &mut CorrectionSeries<'_>,
+    eph: &mut Ephemeris,
     site: &Site,
     peak: &LocalPeak,
     observer: GeodeticObserver,
     mode: VisibilitySearchMode,
 ) -> Result<Visibility, Error> {
     let horizon = match mode {
-        VisibilitySearchMode::Fast => horizon::rise_set(series.eph, site, peak.maximum)?,
-        VisibilitySearchMode::Precise => {
-            horizon::rise_set_precise(series.eph, observer, peak.maximum)?
-        }
+        VisibilitySearchMode::Fast => horizon::rise_set(eph, site, peak.maximum)?,
+        VisibilitySearchMode::Precise => horizon::rise_set_precise(eph, observer, peak.maximum)?,
     };
     let mut at_horizon = |tt: Option<_>| -> Result<f64, Error> {
         match tt {
-            Some(t) => Ok(geometry(series, site, t)?.magnitude().max(0.0)),
+            Some(t) => Ok(geometry(eph, site, t)?.magnitude().max(0.0)),
             None => Ok(0.0),
         }
     };
@@ -351,14 +349,13 @@ impl Ephemeris {
             let Some(seed) = probe(self, &site, conjunction)? else {
                 continue;
             };
-            let mut series = CorrectionSeries::with_sample_radius(self, seed, 1)?;
-            let Some(peak) = refine_peak(&mut series, &site, seed)? else {
+            let Some(peak) = refine_peak(self, &site, seed)? else {
                 continue;
             };
             // Check the geometric maximum, including for events first visible
             // at sunrise. Compare in the caller's scale for exact endpoints.
             let output_peak = if ut1 {
-                series.eph.tt_to_ut1(peak.maximum)?
+                self.tt_to_ut1(peak.maximum)?
             } else {
                 peak.maximum
             };
@@ -367,7 +364,7 @@ impl Ephemeris {
             }
             if legacy_probe
                 && peak.altitude <= 0.0
-                && visibility(&mut series, &site, &peak, observer, options.search_mode)?
+                && visibility(self, &site, &peak, observer, options.search_mode)?
                     .max
                     .is_none()
             {
@@ -377,14 +374,16 @@ impl Ephemeris {
             // Match the final C++ contact pass: new ±6 h correction grid
             // centered on the refined maximum, then its quadratic seed.
             let peak_tt = peak.maximum;
-            let mut series = CorrectionSeries::with_sample_radius(self, peak_tt, 2)?;
-            let seed_poly = Polynomial::fit_for_search(peak_tt, |tt| {
-                Ok((series.at(tt)?, gast_at(series.eph, tt)?))
-            })?;
-            let geometric = complete_contacts(&mut series, &site, &peak, &seed_poly)?;
+            let seed_poly = {
+                let mut series = CorrectionSeries::with_sample_radius(self, peak_tt, 2)?;
+                Polynomial::fit_for_search(peak_tt, |tt| {
+                    Ok((series.at(tt)?, gast_at(series.eph, tt)?))
+                })?
+            };
+            let geometric = complete_contacts(self, &site, &peak, &seed_poly)?;
             let c = geometric.contacts;
-            let c1_alt = geometry(&mut series, &site, c.c1)?.altitude(site.lat);
-            let c4_alt = geometry(&mut series, &site, c.c4)?.altitude(site.lat);
+            let c1_alt = geometry(self, &site, c.c1)?.altitude(site.lat);
+            let c4_alt = geometry(self, &site, c.c4)?.altitude(site.lat);
             let v = if c1_alt > 0.0 && c4_alt > 0.0 && peak.altitude > 0.0 {
                 Visibility {
                     horizon: horizon::Horizon {
@@ -400,7 +399,7 @@ impl Ephemeris {
                     sunset: 0.0,
                 }
             } else {
-                visibility(&mut series, &site, &peak, observer, options.search_mode)?
+                visibility(self, &site, &peak, observer, options.search_mode)?
             };
             let Some((visible_maximum_kind, visible_maximum, visible_magnitude)) = v.max else {
                 if options.visibility == LocalEclipseVisibility::IncludeInvisible {

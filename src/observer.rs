@@ -182,6 +182,42 @@ pub(crate) fn horizontal_angles([east, north, up]: Vector) -> (Option<f64>, f64)
 }
 
 impl Ephemeris {
+    // TT/UT1 true-equator station, as used by Taiyin's final eclipse and
+    // observed-position geometry. Difference the whole terrestrial matrix,
+    // including precession and nutation, over the same 0.001-day step.
+    pub(crate) fn true_equator_station_at(
+        &mut self,
+        ecef_km: Vector,
+        ut1: JulianDate,
+        tt: JulianDate,
+    ) -> Result<(State, f64), Error> {
+        let mut transform = |ut1, tt| {
+            let rot = self.of_date_rotations(tt);
+            let gast = rot.house_angles(ut1).0;
+            let inverse = std::array::from_fn(|i| {
+                let mut axis = [0.0; 3];
+                axis[i] = 1.0;
+                rot.rotate(ApparentFrame::TrueEquatorOfDate, axis)
+            });
+            (multiply(inverse, rz(-gast)), gast)
+        };
+        const H: f64 = 0.001 * DAY_SECONDS;
+        let (at, gast) = transform(ut1, tt);
+        let (before, _) = transform(ut1.add_seconds(-H)?, tt.add_seconds(-H)?);
+        let (after, _) = transform(ut1.add_seconds(H)?, tt.add_seconds(H)?);
+        let velocity_km_s = std::array::from_fn(|i| {
+            let rate = std::array::from_fn(|j| (after[i][j] - before[i][j]) / (2.0 * H));
+            dot(rate, ecef_km)
+        });
+        Ok((
+            State {
+                position_km: at.map(|row| dot(row, ecef_km)),
+                velocity_km_s,
+            },
+            gast,
+        ))
+    }
+
     /// Fast solar horizon geometry follows Taiyin's Fast2 approximation:
     /// rotate the geocentric apparent Sun, apply parallax, then project the
     /// daily-motion derivative. The full observed API uses a site offset

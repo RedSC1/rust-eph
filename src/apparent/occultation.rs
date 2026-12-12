@@ -156,26 +156,7 @@ impl Ephemeris {
         let before = tt.add_seconds(-h)?;
         let after = tt.add_seconds(h)?;
 
-        // calc_observed_ut uses the true-equator/GAST terrestrial transform
-        // and differences the entire matrix around the reception epoch.
-        let mut body_matrix = |ut1, tt| {
-            let rot = self.of_date_rotations(tt);
-            let inverse = std::array::from_fn(|i| {
-                let mut axis = [0.0; 3];
-                axis[i] = 1.0;
-                rot.rotate(ApparentFrame::TrueEquatorOfDate, axis)
-            });
-            multiply(inverse, rz(-rot.house_angles(ut1).0))
-        };
-        let moon_rotation = body_matrix(ut1, tt);
-        let moon_rate = matrix_rate(
-            body_matrix(ut1.add_seconds(-h)?, before),
-            body_matrix(ut1.add_seconds(h)?, after),
-        );
-        let moon = State {
-            position_km: apply_mat(moon_rotation, ecef),
-            velocity_km_s: apply_mat(moon_rate, ecef),
-        };
+        let (moon, _) = self.true_equator_station_at(ecef, ut1, tt)?;
         if !stellar {
             // C++ evaluates the Moon and planet in the same observed batch.
             return Ok([moon; 2]);
@@ -230,12 +211,13 @@ impl Ephemeris {
         } else {
             (self.state_at_epoch(EARTH, SSB, reception)?, [0.0; 3])
         };
-        // Taiyin's ground projection selects Earth as the ephemeris origin.
-        // For its topocentric samples only the site offset remains on that
-        // origin. The stellar adapter still uses the barycentric observer.
-        let moon_origin = if EARTH_ORIGIN { EARTH } else { SSB };
+        // Earth-relative states are interchangeable only for equal-epoch
+        // geometry. Retarded states and aberration use the SSB, including
+        // the ground projection. Catalog stars always use the SSB.
+        let earth_relative = EARTH_ORIGIN && place == OccultationPlace::Geometric;
+        let moon_origin = if earth_relative { EARTH } else { SSB };
         let mut observers = [earth; 2];
-        if EARTH_ORIGIN {
+        if earth_relative {
             debug_assert!(!SPEED);
             observers[0] = State::default();
             if stellar.is_none() {
@@ -258,12 +240,7 @@ impl Ephemeris {
         }
         let suns = if aberration || deflection {
             let sun = self.state_at_epoch(SUN, SSB, reception)?;
-            let moon_sun = if EARTH_ORIGIN {
-                self.state_at_epoch(SUN, EARTH, reception)?
-            } else {
-                sun
-            };
-            [moon_sun, if stellar.is_some() { sun } else { moon_sun }]
+            [sun; 2]
         } else {
             [State::default(); 2]
         };
@@ -280,9 +257,8 @@ impl Ephemeris {
             for (i, id) in [Some(MOON), target_id].into_iter().enumerate() {
                 let Some(id) = id else { continue };
                 let observer = observers[i];
-                let (source, unit, _, delay) = self.astrometric_direction_from_origin(
+                let (source, unit, _, delay) = self.astrometric_direction(
                     id,
-                    moon_origin,
                     reception,
                     observer.position_km,
                     sources[i].position_km,
@@ -290,7 +266,7 @@ impl Ephemeris {
                 sources[i].position_km = source;
                 if SPEED {
                     let v = self
-                        .state_at_epoch(id, moon_origin, reception.shifted(-delay))?
+                        .state_at_epoch(id, SSB, reception.shifted(-delay))?
                         .velocity_km_s;
                     let target_rate = dot(unit, v);
                     let observer_rate = dot(unit, observer.velocity_km_s);

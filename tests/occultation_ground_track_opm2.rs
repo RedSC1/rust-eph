@@ -9,6 +9,10 @@ use luna_ephemeris::{
     StarOccultationOptions,
 };
 
+// Use one tolerance for interior and tangent vertices. The endpoint no
+// longer comes from either near-double intersection root.
+const MAP_COORD_TOL_DEG: f64 = 1e-6;
+
 fn required(var: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(var).unwrap_or_else(|| panic!("set {var}")))
 }
@@ -292,6 +296,8 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
             track.center_line.len() >= 14 && !track.outer_limits.is_empty(),
             "{label}"
         );
+        assert_eq!(track.center_line.first().unwrap().ut1, begin_ut1);
+        assert_eq!(track.center_line.last().unwrap().ut1, end_ut1);
         n_points[0] += track.center_line.len();
         n_points[1] += track.outer_limits.len() * 2;
         for (value, expected) in [
@@ -330,6 +336,10 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
         let mut raw_last: Option<f64> = None;
         let mut unwrapped_last: Option<f64> = None;
         let mut crosses = false;
+        let count = track.center_line.len();
+        let second_center = track.center_line[1].ut1;
+        let penultimate_center = track.center_line[count - 2].ut1;
+        let uses_tangent = |ut1| ut1 <= second_center || ut1 >= penultimate_center;
         for ((vertex, p), cpp) in polygon
             .vertices
             .iter()
@@ -349,7 +359,10 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
                 .abs()
                 .max((vertex.latitude_deg - cpp[2]).abs());
             max_polygon_delta = max_polygon_delta.max(diff);
-            assert!(diff < 1e-4, "{label}: polygon coordinate {diff}°");
+            assert!(
+                diff < MAP_COORD_TOL_DEG,
+                "{label}: polygon coordinate {diff}°"
+            );
             if let Some(last) = raw_last {
                 crosses |= (p.longitude_deg - last).abs() > 180.0;
             }
@@ -374,7 +387,10 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
         {
             let diff = (a - b).abs();
             max_polygon_bounds_delta = max_polygon_bounds_delta.max(diff);
-            assert!(diff < 1e-4, "{label}: unwrapped polygon bounds {diff}°");
+            assert!(
+                diff < MAP_COORD_TOL_DEG,
+                "{label}: unwrapped polygon bounds {diff}°"
+            );
         }
         if key.ends_with("-dateline") || (key == "mercury" && mode == 0) {
             assert!(crosses, "{label}: expected a real antimeridian crossing");
@@ -390,52 +406,48 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
         }
         let mut center_max = 0.0_f64;
         let mut limit_max = 0.0_f64;
-        let count = track.center_line.len();
-        let second_center = track.center_line[1].ut1;
-        let penultimate_center = track.center_line[count - 2].ut1;
         for (i, p) in track.center_line.into_iter().enumerate() {
             let r = remaining.next().unwrap();
             assert!(
-                (p.ut1.seconds_since(t) - r[0]).abs() < 5e-4,
+                (p.ut1.seconds_since(t) - r[0]).abs() < 1e-6,
                 "{label}: center timestamp"
             );
             let diff = point_delta(p, r[1], r[2]);
             center_max = center_max.max(diff);
             if i != 0 && i + 1 != count {
                 worst_interior = worst_interior.max(diff);
-                assert!(diff < 1e-6, "{label}: interior center coordinate {diff}°");
             }
+            assert!(
+                diff < MAP_COORD_TOL_DEG,
+                "{label}: center coordinate {diff}°"
+            );
         }
         for pair in track.outer_limits {
             assert_eq!(pair.north.ut1, pair.south.ut1);
             for p in [pair.north, pair.south] {
                 let r = remaining.next().unwrap();
                 assert!(
-                    (p.ut1.seconds_since(t) - r[0]).abs() < 5e-4,
+                    (p.ut1.seconds_since(t) - r[0]).abs() < 1e-6,
                     "{label}: limit timestamp"
                 );
                 let delta = point_delta(p, r[1], r[2]);
                 limit_max = limit_max.max(delta);
-                // Path ends are tangent to the Earth ellipsoid; the nearly
-                // double quadratic root is more sensitive to floating-point
-                // rounding than the interior.
                 if p.ut1.seconds_since(begin_ut1) > 0.001 && end_ut1.seconds_since(p.ut1) > 0.001 {
                     worst_interior_limit = worst_interior_limit.max(delta);
                 }
                 // Limits next to an endpoint use that endpoint to estimate
                 // the cross-track direction. Check the core separately.
-                if p.ut1 > second_center && p.ut1 < penultimate_center {
+                if !uses_tangent(p.ut1) {
                     worst_core_limit = worst_core_limit.max(delta);
-                    assert!(delta < 1e-6, "{label}: core limit coordinate {delta}°");
                 }
+                assert!(
+                    delta < MAP_COORD_TOL_DEG,
+                    "{label}: limit coordinate {delta}°"
+                );
             }
         }
         assert!(remaining.next().is_none() && remaining.remainder().is_empty());
         eprintln!("{label}: center {center_max:.3e}°, limits {limit_max:.3e}°");
-        assert!(
-            center_max < 1e-4 && limit_max < 1e-4,
-            "{label}: track point mismatch"
-        );
         worst_center = worst_center.max(center_max);
         worst_limits = worst_limits.max(limit_max);
     }

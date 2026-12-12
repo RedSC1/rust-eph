@@ -55,24 +55,30 @@ fn aberrate(
     u: Vector,
     du: Vector,
     earth_velocity: Vector,
+    earth_acceleration: Vector,
     sun_distance: f64,
     sun_distance_rate: f64,
 ) -> Result<(Vector, Vector), Error> {
-    // As in the C++ fast snapshot, the observer acceleration is zero here.
     let beta = scale(earth_velocity, LIGHT_SECONDS_PER_KM);
+    let dbeta = scale(earth_acceleration, LIGHT_SECONDS_PER_KM);
     let inv_gamma = (1.0 - dot(beta, beta)).sqrt();
+    let dinv_gamma = -dot(beta, dbeta) / inv_gamma;
     let ub = dot(u, beta);
-    let dub = dot(du, beta);
-    let boost = scale(beta, 1.0 + ub / (1.0 + inv_gamma));
-    let dboost = scale(beta, dub / (1.0 + inv_gamma));
+    let dub = dot(du, beta) + dot(u, dbeta);
+    let g = 1.0 + inv_gamma;
+    let boost = scale(beta, 1.0 + ub / g);
+    let dboost = add(
+        scale(dbeta, 1.0 + ub / g),
+        scale(beta, dub / g - ub * dinv_gamma / (g * g)),
+    );
     let potential = sub(beta, scale(u, ub));
-    let dpotential = sub([0.0; 3], add(scale(du, ub), scale(u, dub)));
+    let dpotential = sub(dbeta, add(scale(du, ub), scale(u, dub)));
     let factor = SOLAR_SCHWARZSCHILD_KM / sun_distance;
     let dfactor = -factor * sun_distance_rate / sun_distance;
     let (unit, rate, _, _) = unit_rate(
         add(add(scale(u, inv_gamma), boost), scale(potential, factor)),
         add(
-            add(scale(du, inv_gamma), dboost),
+            add(add(scale(du, inv_gamma), scale(u, dinv_gamma)), dboost),
             add(scale(dpotential, factor), scale(potential, dfactor)),
         ),
     )?;
@@ -80,12 +86,51 @@ fn aberrate(
 }
 
 impl Ephemeris {
+    pub(crate) fn solar_eclipse_station_pair(
+        &mut self,
+        tt: JulianDate,
+        offset: State,
+    ) -> Result<[Vector; 2], Error> {
+        let reception = tdb_from_tt(tt);
+        let mut observer = self.state_at_epoch(EARTH, SSB, reception)?;
+        observer.accumulate(offset, 1.0);
+        let sun = self.state_at_epoch(SUN, SSB, reception)?.position_km;
+        let from_sun = sub(observer.position_km, sun);
+        let mut pair = [[0.0; 3]; 2];
+        for (v, target) in pair.iter_mut().zip(ECLIPSE_TARGETS) {
+            let target_pos = if target == SUN {
+                sun
+            } else {
+                self.state_at_epoch(target, SSB, reception)?.position_km
+            };
+            let (source, p, distance, _) = self.astrometric_direction(
+                target,
+                reception,
+                observer.position_km,
+                sub(target_pos, observer.position_km),
+            )?;
+            *v = scale(
+                correct_apparent_direction(
+                    p,
+                    source,
+                    from_sun,
+                    observer.velocity_km_s,
+                    target != SUN,
+                )?,
+                distance,
+            );
+        }
+        let rotation = self.of_date_rotations(tt);
+        Ok(pair.map(|v| rotation.rotate(ApparentFrame::TrueEquatorOfDate, v)))
+    }
+
     pub(crate) fn solar_eclipse_equatorial_states(
         &mut self,
         tt: JulianDate,
     ) -> Result<[State; 2], Error> {
         let reception = tdb_from_tt(tt);
-        let earth = self.state_at_epoch(EARTH, SSB, reception)?;
+        let (earth, earth_acceleration) =
+            self.state_at_epoch_with_derivatives::<true>(EARTH, SSB, reception)?;
         let sun = self.state_at_epoch(SUN, SSB, reception)?;
         let from_sun = State {
             position_km: sub(earth.position_km, sun.position_km),
@@ -132,7 +177,14 @@ impl Ephemeris {
                     from_sun,
                 )?
             };
-            let (a, da) = aberrate(u, du, earth.velocity_km_s, sun_distance, sun_rate)?;
+            let (a, da) = aberrate(
+                u,
+                du,
+                earth.velocity_km_s,
+                earth_acceleration,
+                sun_distance,
+                sun_rate,
+            )?;
             *state = State {
                 position_km: scale(a, distance),
                 velocity_km_s: add(scale(a, radial), scale(da, distance)),

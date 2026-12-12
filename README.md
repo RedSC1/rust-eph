@@ -449,6 +449,11 @@ solar altitude and azimuth at a WGS84 site. These calls neither search for
 contacts nor filter below-horizon results. No overlap gives negative magnitude
 and zero obscuration.
 
+Site circumstances, contact refinement and local maximum use the observer's
+barycentric position at reception for light time. The site's rotational
+velocity enters the one aberration correction. Besselian seeds and map
+geometry keep their geocentric-ray approximation.
+
 ### Closed map polygons
 
 Use `solar_eclipse_map_tt` or `solar_eclipse_map_ut1` for a filled map. The
@@ -762,6 +767,8 @@ Pass a reference UT1 epoch (normally the search result's `maximum_ut1`) to
 Use the same target, target radius (for a planet), and `OccultationPlace` as
 the original search. The center-line edges are Earth-limb crossings of the
 Moon–target axis, not contacts as seen from a particular observer.
+The path endpoints are the ellipsoid tangencies themselves, not the last
+points at which the axis still intersects the Earth.
 
 ```rust,ignore
 use luna_ephemeris::OccultationPlace;
