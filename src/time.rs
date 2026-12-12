@@ -128,10 +128,19 @@ impl Ephemeris {
     }
 
     pub fn tt_to_ut1(&self, tt: JulianDate) -> Result<JulianDate, Error> {
+        self.tt_to_ut1_with_tolerance(tt, 12, 1e-8)
+    }
+
+    pub(crate) fn tt_to_ut1_with_tolerance(
+        &self,
+        tt: JulianDate,
+        iterations: usize,
+        tolerance_seconds: f64,
+    ) -> Result<JulianDate, Error> {
         let mut trial = tt;
-        for _ in 0..12 {
+        for _ in 0..iterations {
             let next = tt.add_seconds(-self.delta_t_seconds(trial))?;
-            if next.seconds_since(trial).abs() <= 1e-8 {
+            if next.seconds_since(trial).abs() <= tolerance_seconds {
                 return Ok(next);
             }
             trial = next;

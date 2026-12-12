@@ -132,6 +132,24 @@ This adds four samples to the center evaluation; it does not change the
 outside coverage or the longitude is undefined, the rate call returns an
 error instead of extrapolating, using a one-sided stencil, or switching data.
 
+## Equation of time and local solar time
+
+```rust,ignore
+let equation = eph.equation_of_time_ut1(ut1)?;
+let longitude = 120.0_f64.to_radians(); // east of Greenwich
+let local_mean = ut1.add_seconds(longitude / std::f64::consts::TAU * 86_400.0)?;
+let local_apparent = eph.local_mean_to_apparent_solar_time(local_mean, longitude)?;
+let restored = eph.local_apparent_to_mean_solar_time(local_apparent, longitude)?;
+```
+
+The equation of time is apparent (true) solar time minus mean solar time.
+It is computed from the Sun's geocentric apparent right ascension and
+Greenwich apparent sidereal time using the selected models and ephemeris.
+Use `equation_of_time_tt` if the instant is supplied in TT. The local
+clock readings are not UTC, time-zone civil time, or topocentric
+observations; longitude is east-positive in radians. Missing ephemeris
+coverage is an error.
+
 ## Topocentric positions and horizontal coordinates
 
 ```rust
@@ -1350,6 +1368,18 @@ Native Swiss evaluates its heliocentric leg at the retarded planetary epoch,
 unlike the two apparent vectors used by Taiyin and Luna. The native Swiss
 fraction comparison excludes the Sun (its unfilled phase fraction is 0),
 and the native diameter comparison uses only Swiss's built-in radii.
+
+The solar-time oracle uses the same DE442 OPM2 data for Rust and Taiyin.
+It covers five precession/nutation selections, TT and UT1, east and west
+longitudes, and local clocks crossing midnight in both directions.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/solar_time_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -pthread -o /tmp/luna-solar-time-oracle
+DE442_OPM2_BUNDLE="$TAIYIN_SRC/data/ephemerides/opm2/major-bodies/de442-full" \
+    LUNA_SOLAR_TIME_ORACLE=/tmp/luna-solar-time-oracle \
+    cargo test --release --test solar_time_de442 -- --ignored --nocapture
+```
 
 Format references: [NAIF DAF](https://naif.jpl.nasa.gov/pub/naif/toolkit_docs/C/req/daf.html)
 and [NAIF SPK](https://naif.jpl.nasa.gov/pub/naif/toolkit_docs/C/req/spk.html).

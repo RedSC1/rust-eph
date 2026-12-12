@@ -21,6 +21,7 @@ mod sidereal;
 mod sidereal_terms;
 mod solar_eclipse;
 mod solar_horizon_seed;
+mod solar_time;
 mod spk;
 mod stars;
 mod time;
@@ -59,6 +60,7 @@ pub use solar_eclipse::{
     SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseWhere,
     VisibleLocalSolarContacts,
 };
+pub use solar_time::EquationOfTime;
 pub use stars::{CatalogStar, StarAstrometry, StarCatalog};
 pub use time::JulianDate;
 
@@ -144,6 +146,8 @@ pub enum Error {
     UnsupportedSegment { target: i32, kind: i32, frame: i32 },
     InvalidEpoch,
     TimeConversionDidNotConverge,
+    InvalidSolarTimeLongitude,
+    SolarTimeDidNotConverge,
     LightTimeDidNotConverge,
     UndefinedDirection,
     InvalidAyanamsha,
@@ -191,6 +195,8 @@ impl fmt::Display for Error {
             }
             Self::InvalidEpoch => f.write_str("invalid or out-of-range epoch"),
             Self::TimeConversionDidNotConverge => f.write_str("TT to UT1 did not converge"),
+            Self::InvalidSolarTimeLongitude => f.write_str("solar-time longitude must be finite and in [-π, π] radians"),
+            Self::SolarTimeDidNotConverge => f.write_str("apparent to mean solar time did not converge"),
             Self::LightTimeDidNotConverge => f.write_str("light time did not converge"),
             Self::UndefinedDirection => f.write_str("apparent direction is undefined"),
             Self::InvalidAyanamsha => f.write_str("ayanamsha offset is not finite"),
