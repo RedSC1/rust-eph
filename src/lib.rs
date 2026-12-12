@@ -32,6 +32,7 @@ mod solar_transit;
 mod spk;
 mod stars;
 mod time;
+mod tkc1;
 
 pub use angular_events::{AngularSeparationMinimum, ElongationDirection, GreatestElongation, InnerPlanet};
 pub use apparent::{ApparentPosition, FramedApparentPosition};
@@ -87,6 +88,7 @@ pub use solar_transit::{
     SolarTransitRadiusTarget,
 };
 pub use stars::{CatalogStar, StarAstrometry, StarCatalog};
+pub use tkc1::{CatalogSmallBody, SmallBodyCatalog};
 pub use time::{
     tai_to_tt, tt_to_tai, Dut1Sample, EopTable, JulianDate, LeapSeconds, UtcConversion, UtcDateTime,
     UtcEstimateReason, UtcTimeScales, UtcTimeSource,
@@ -170,6 +172,8 @@ pub enum Error {
     InvalidTsc1(&'static str),
     InvalidStarAstrometry,
     StarNotFound,
+    SmallBodyNotFound,
+    KeplerEvaluationFailed,
     UnsupportedOpm2(&'static str, u32),
     UnsupportedSegment { target: i32, kind: i32, frame: i32 },
     InvalidEpoch,
@@ -228,8 +232,11 @@ impl fmt::Display for Error {
             Self::InvalidSpk(reason) => write!(f, "invalid SPK: {reason}"),
             Self::InvalidOpm2(reason) => write!(f, "invalid OPM2: {reason}"),
             Self::InvalidTsc1(reason) => write!(f, "invalid TSC1: {reason}"),
+            Self::InvalidTkc1(reason) => write!(f, "invalid TKC1: {reason}"),
             Self::InvalidStarAstrometry => f.write_str("invalid fixed-star astrometry"),
             Self::StarNotFound => f.write_str("fixed star not found in the selected catalog"),
+            Self::SmallBodyNotFound => f.write_str("small-body alias not found in the selected catalog"),
+            Self::KeplerEvaluationFailed => f.write_str("could not evaluate TKC1 Kepler elements"),
             Self::UnsupportedOpm2(field, id) => write!(f, "unsupported OPM2 {field}: {id}"),
             Self::UnsupportedSegment {
                 target,

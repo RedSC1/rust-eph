@@ -95,6 +95,40 @@ There is no directory discovery, SPK fallback or automatic physical-center
 substitution. Earth is reconstructed from the supplied EMB and geocentric Moon
 when a direct Earth entry is absent, as in the Taiyin major-body OPM2 products.
 
+## Small bodies from a TKC1 catalog
+
+```rust
+use rust_eph::{JulianDate, SmallBodyCatalog};
+
+let catalog = SmallBodyCatalog::load_tkc1("sbdb-tier0-core.tkc1")?;
+let ceres = catalog.find("(1) Ceres")?; // or catalog.get(2_000_001)?
+let tdb = JulianDate::from_parts(2_460_000, 0.5)?;
+let state = ceres.state_tdb_jd(tdb)?;
+println!("relative to {}: {:?} km", ceres.center_id(), state.position_km);
+```
+
+TKC1 is explicit and separate from `Ephemeris`: the catalog does not change
+SPK/OPM2 selection, and missing targets, uncovered epochs and gaps never fall
+back to another source. RustEph does not bundle the files; the Taiyin repository
+provides three catalogs under `data/kepler/sbdb/`.
+
+The results are geometric, in ICRF/J2000 equatorial axes, relative to the
+record's center (the Sun for the bundled Taiyin catalogs). This propagates
+elliptic osculating elements with the same two-body model as Taiyin; it does
+not include perturbations, light time or aberration. `state_tdb_jd` returns
+km and km/s, and `state_with_acceleration_tdb_jd` also returns km/s². The
+Taiyin target ID returned by `target_id()` can differ from `sbdb_spkid()`.
+
+To reproduce the comparison against the C++ implementation with Taiyin's own
+catalogs and a built static library:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/tkc1_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rust-eph-tkc1-oracle
+TKC1_CATALOG_DIR="$TAIYIN_SRC/data/kepler/sbdb" TKC1_TAIYIN_ORACLE=/tmp/rust-eph-tkc1-oracle \
+    cargo test --release --test tkc1 -- --ignored --nocapture
+```
+
 ## TT, UT1 and geocentric apparent position
 
 ```rust
