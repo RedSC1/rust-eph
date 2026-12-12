@@ -112,6 +112,7 @@ use time::Epoch;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JplRelease {
     De441,
+    De442,
 }
 
 /// Relative Cartesian state in the SPK J2000 frame (NAIF frame ID 1).
@@ -314,14 +315,15 @@ impl Ephemeris {
         Self::load_opm2_parts([path], release)
     }
 
-    /// Open explicitly listed OPM2 files of one DE441-derived product.
+    /// Open explicitly listed OPM2 files matching the selected JPL solution.
     /// The last supplied covering file wins for an overlapping route.
     /// No directories are scanned and no evaluation retries with SPK.
     pub fn load_opm2_parts<P: AsRef<Path>>(
         paths: impl IntoIterator<Item = P>,
         release: JplRelease,
     ) -> Result<Self, Error> {
-        Ok(Self::new(Source::Opm2(opm2::Set::open(paths)?), release))
+        let source = Source::Opm2(opm2::Set::open(paths, release)?);
+        Ok(Self::new(source, release))
     }
 
     fn new(source: Source, release: JplRelease) -> Self {

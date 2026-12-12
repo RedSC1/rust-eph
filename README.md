@@ -1,7 +1,7 @@
 # Luna Ephemeris
 
-A standalone Rust ephemeris library. Reads explicitly selected DE441 SPK or
-DE441-derived OPM2 files and evaluates geometric states and geocentric or
+A standalone Rust ephemeris library. Reads explicitly selected DE441 or DE442
+SPK and OPM2 files and evaluates geometric states and geocentric or
 topocentric apparent positions. It has no runtime dependencies or bundled
 ephemeris data.
 
@@ -36,8 +36,9 @@ cargo run --release --example state -- /path/to/de441.bsp 4 399 0
   reads segment metadata, then individual polynomial records as needed.
   Each opened file reuses up to 16 recently loaded coefficient records.
   Leave SPK files unchanged while they are open.
-  `De441` is chosen by the caller, not inferred from a filename or verified by
-  the generic SPK header. Do not mix different solutions as parts.
+  Choose `JplRelease::De441` or `JplRelease::De442` explicitly; the solution is
+  not inferred from a filename or verified by the generic SPK header. Do not
+  mix different solutions as parts.
 
 ## Loading OPM2 instead of SPK
 
@@ -47,7 +48,7 @@ use luna_ephemeris::{Ephemeris, JplRelease, JulianDate};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut eph = Ephemeris::load_opm2_parts(
         ["neptune.opm2", "emb.opm2", "moon.opm2"],
-        JplRelease::De441,
+        JplRelease::De442, // Taiyin's DE442 OPM2 bundle
     )?;
     let tdb = JulianDate::from_parts(2_451_545, 0.0)?;
     let neptune = eph.state_tdb_jd(8, 399, tdb)?;
@@ -64,9 +65,10 @@ Neptune's barycenter relative to the SSB without the Earth/Moon files.
 This reader supports uncompressed OPM2 container version 1, including the raw
 Chebyshev, shared-shape and lunar coefficient-reference models. Coefficients
 are unpacked and dequantized once at load time; supply only the files and
-shards you need. DE441 is
-currently the only time preset; a tagged DE442 product is rejected. Use the
-last supplied covering file to resolve overlapping data for the same pair.
+shards you need. The selected solution must match every file's source ID:
+`De441` accepts the original legacy ID 0 and ID 1, while `De442` accepts ID 2.
+Unknown IDs and mixed DE441/DE442 parts are rejected. The last supplied
+covering file wins for overlapping data from the same solution.
 There is no directory discovery, SPK fallback or automatic physical-center
 substitution. Earth is reconstructed from the supplied EMB and geocentric Moon
 when a direct Earth entry is absent, as in the Taiyin major-body OPM2 products.
@@ -104,9 +106,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `delta_t_seconds(ut1)` estimates TT−UT1. The DE441 preset adjusts Taiyin's
   historical baseline from −25.85 to −25.936 arcsec/century² with the
   secular correction −0.91072 × (difference in acceleration) × ((year−1955.5)/100)²
-  before 1955.5. Modern table values and the BSP's Moon position are not
-  changed. The UT1 path uses this model, not UTC or EOP. Taiyin's own DE441
-  binding currently leaves the baseline unadjusted.
+  before 1955.5. DE442 uses Taiyin's unadjusted baseline; it does not apply the
+  DE441-specific correction or assume a separate DE442 tidal constant. Neither
+  preset changes modern table values or the BSP's Moon position. The UT1
+  path uses this model, not UTC or EOP.
 - `ut1_to_tt` and `tt_to_ut1` use split Julian dates; use `from_parts` when
   fractional precision matters. The inverse may return an error at tiny jumps
   in the rounded historical spline. No alternate model is selected if a

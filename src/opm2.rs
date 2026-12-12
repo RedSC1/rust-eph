@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::{Error, JulianDate, State};
+use crate::{Error, JplRelease, JulianDate, State};
 
 const DAY: f64 = 86_400.0;
 const BOUNDARY_TOLERANCE_DAYS: f64 = 1e-9;
@@ -282,13 +282,24 @@ struct File {
 }
 
 impl File {
-    fn parse(raw: &[u8]) -> Result<Self, Error> {
+    fn parse(raw: &[u8], release: JplRelease) -> Result<Self, Error> {
         let (source, sections) = read_sections(raw)?;
-        if source == 2 {
-            return Err(Error::UnsupportedOpm2(
-                "DE442 source with DE441 preset",
-                source,
-            ));
+        match (source, release) {
+            // The original DE441-derived product used an unassigned id (0).
+            (0 | 1, JplRelease::De441) | (2, JplRelease::De442) => {}
+            (0 | 1, JplRelease::De442) => {
+                return Err(Error::UnsupportedOpm2(
+                    "DE441 source with DE442 preset",
+                    source,
+                ));
+            }
+            (2, JplRelease::De441) => {
+                return Err(Error::UnsupportedOpm2(
+                    "DE442 source with DE441 preset",
+                    source,
+                ));
+            }
+            _ => return Err(Error::UnsupportedOpm2("source id", source)),
         }
         let get = |tag| sections.get(tag).copied().ok_or(BAD);
         let (ephe, grid, domn, qntb) = (get(b"EPHE")?, get(b"GRID")?, get(b"DOMN")?, get(b"QNTB")?);
@@ -624,10 +635,13 @@ impl Set {
         })
     }
 
-    pub(crate) fn open<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Result<Self, Error> {
+    pub(crate) fn open<P: AsRef<Path>>(
+        paths: impl IntoIterator<Item = P>,
+        release: JplRelease,
+    ) -> Result<Self, Error> {
         let mut files = BTreeMap::<i32, Vec<File>>::new();
         for path in paths {
-            let file = File::parse(&std::fs::read(path)?)?;
+            let file = File::parse(&std::fs::read(path)?, release)?;
             files.entry(file.target).or_default().push(file);
         }
         if files.is_empty() {
@@ -736,6 +750,10 @@ impl Set {
 mod tests {
     use super::*;
 
+    fn parse_de441(raw: &[u8]) -> Result<File, Error> {
+        File::parse(raw, JplRelease::De441)
+    }
+
     #[test]
     fn analytic_second_derivative_does_not_change_the_existing_state() {
         let c = [2.0, 3.0, 5.0];
@@ -804,7 +822,7 @@ mod tests {
 
     #[test]
     fn split_jd_seam_endpoint_and_strict_coverage() {
-        let file = File::parse(&raw_file(1, 0, [20, 40])).unwrap();
+        let file = parse_de441(&raw_file(1, 0, [20, 40])).unwrap();
         let seam = jd(2_451_546.0).unwrap();
         for (time, x) in [
             (seam.add_seconds(-0.001).unwrap(), 10.0),
@@ -828,8 +846,8 @@ mod tests {
         // coefficients so choosing the wrong segment is immediately visible.
         let origin = -3_100_025.187_000_866_5;
         let step = 365.259_656_672_531;
-        let left = File::parse(&raw_file_with_grid(1, origin, step, 608, [20, 40])).unwrap();
-        let right = File::parse(&raw_file_with_grid(1, origin, step, 610, [60, 80])).unwrap();
+        let left = parse_de441(&raw_file_with_grid(1, origin, step, 608, [20, 40])).unwrap();
+        let right = parse_de441(&raw_file_with_grid(1, origin, step, 610, [60, 80])).unwrap();
         let cut = right.coverage.0;
         let seam = right.starts[1];
         let set = Set {
@@ -851,8 +869,8 @@ mod tests {
 
     #[test]
     fn last_covering_input_and_reversed_route() {
-        let early = File::parse(&raw_file(1, 0, [20, 40])).unwrap();
-        let late = File::parse(&raw_file(1, 1, [60, 80])).unwrap();
+        let early = parse_de441(&raw_file(1, 0, [20, 40])).unwrap();
+        let late = parse_de441(&raw_file(1, 1, [60, 80])).unwrap();
         let set = Set {
             files: BTreeMap::from([(8, vec![early, late])]),
         };
@@ -873,8 +891,8 @@ mod tests {
 
     #[test]
     fn a_failed_selected_file_is_not_retried() {
-        let early = File::parse(&raw_file(1, 0, [20, 40])).unwrap();
-        let mut late = File::parse(&raw_file(1, 0, [60, 80])).unwrap();
+        let early = parse_de441(&raw_file(1, 0, [20, 40])).unwrap();
+        let mut late = parse_de441(&raw_file(1, 0, [60, 80])).unwrap();
         // Simulate an evaluation failure in the selected file.
         late.coefficients[0] = f64::INFINITY;
         let set = Set {
@@ -893,36 +911,57 @@ mod tests {
             let ephe = usize_at(&raw, 28 + 8).unwrap();
             raw[ephe + field..ephe + field + 8].copy_from_slice(&value.to_le_bytes());
             assert!(matches!(
-                File::parse(&raw),
+                parse_de441(&raw),
                 Err(Error::InvalidOpm2(GRID_MISMATCH))
             ));
         }
     }
 
     #[test]
-    fn reject_bad_containers_and_wrong_release() {
+    fn reject_bad_containers() {
         let raw = raw_file(1, 0, [20, 40]);
         assert!(matches!(
-            File::parse(&raw[..raw.len() - 1]),
+            parse_de441(&raw[..raw.len() - 1]),
             Err(Error::InvalidOpm2(_))
         ));
         let mut duplicate = raw.clone();
         duplicate[60..64].copy_from_slice(b"EPHE");
         assert!(matches!(
-            File::parse(&duplicate),
+            parse_de441(&duplicate),
             Err(Error::InvalidOpm2(_))
         ));
         let mut bad_width = raw;
         let n = bad_width.len();
         bad_width[n - 9] = 64;
         assert!(matches!(
-            File::parse(&bad_width),
+            parse_de441(&bad_width),
             Err(Error::InvalidOpm2(_))
         ));
-        assert!(matches!(
-            File::parse(&raw_file(2, 0, [20, 40])),
-            Err(Error::UnsupportedOpm2(_, 2))
-        ));
+    }
+
+    #[test]
+    fn source_id_must_match_the_explicit_release() {
+        for (source, accepted_by_de441, accepted_by_de442) in [
+            (0, true, false),
+            (1, true, false),
+            (2, false, true),
+            (3, false, false),
+        ] {
+            let raw = raw_file(source, 0, [20, 40]);
+            for (release, accepted) in [
+                (JplRelease::De441, accepted_by_de441),
+                (JplRelease::De442, accepted_by_de442),
+            ] {
+                match File::parse(&raw, release) {
+                    Ok(_) => assert!(accepted, "{release:?} unexpectedly accepts source {source}"),
+                    Err(Error::UnsupportedOpm2(_, id)) => {
+                        assert!(!accepted, "{release:?} denied source {source}");
+                        assert_eq!(id, source);
+                    }
+                    Err(e) => panic!("unexpected source validation error: {e}"),
+                }
+            }
+        }
     }
 
     #[test]

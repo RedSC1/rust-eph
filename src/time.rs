@@ -104,10 +104,13 @@ impl Epoch {
 }
 
 impl JplRelease {
-    /// Lunar secular tidal acceleration, in arcseconds per century squared.
+    /// Lunar secular tidal acceleration used by the historical time model,
+    /// in arcseconds per century squared.
     pub fn lunar_tidal_acceleration(self) -> f64 {
         match self {
             Self::De441 => -25.936,
+            // No DE442-specific adjustment: retain Taiyin's S15 baseline.
+            Self::De442 => S15_TIDAL_ACCELERATION,
         }
     }
 }
@@ -255,6 +258,14 @@ mod tests {
         assert!((tidal_correction(-720.0, JplRelease::De441) - 56.065181951648).abs() < 1e-8);
         assert_eq!(tidal_correction(1962.0, JplRelease::De441), 0.0);
         assert_eq!(base_delta_t(1972.0), 42.2294859);
+    }
+
+    #[test]
+    fn de442_uses_the_unadjusted_historical_baseline() {
+        for year in [-720.0, 1800.0, 1955.5, 2000.0] {
+            assert_eq!(tidal_correction(year, JplRelease::De442), 0.0);
+        }
+        assert!(tidal_correction(1800.0, JplRelease::De441) > 0.0);
     }
 
     #[test]
