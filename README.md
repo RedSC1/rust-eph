@@ -150,6 +150,31 @@ fn main() -> Result<(), rust_eph::Error> {
   when they need TT. To use your loaded data, pass `tt` to a `_tt` method or
   both `ut1` and `tt` to an explicit-pair call such as `horizontal_at`.
 
+#### Instance UTC policy
+
+For repeated civil-time calls, attach the same files to an `Ephemeris`:
+
+```rust,ignore
+use std::sync::Arc;
+
+eph.set_utc_tables(Some(Arc::new(leaps)), Some(Arc::new(eop)));
+let strict = eph.scales_from_utc(utc)?; // UTC, TAI, TT, UT1 and model TDB
+
+// Optional: only for this instance's UTC convenience calls.
+eph.set_allow_utc_out_of_range_estimate(true);
+let result = eph.scales_from_utc(utc)?;
+println!("{:?}", result.source);
+```
+
+`scales_from_utc`, `utc_to_ut1` and `ut1_to_utc` are strict by default. The
+opt-in treats a civil label as nominal UT1 when the required data is absent
+or out of coverage, then uses the selected DE solution's historical ΔT.
+`UtcTimeSource::EstimatedDeltaT(reason)` identifies that path, and it returns
+no TAI. It does not turn malformed inputs or inserted/deleted clock seconds
+into nominal dates. `UtcTimeSource::Eop { dut1, .. }` identifies table-based
+conversions; `dut1.predicted` distinguishes Bulletin A predictions from
+observed data. Direct TT/UT1 and standalone table methods are unchanged.
+
 To compare the two libraries on the same tables (no BSP needed):
 
 ```sh
@@ -158,11 +183,16 @@ c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/time_scales_oracle.cpp \
 IERS_LEAP_SECONDS=/path/to/leap-seconds.list IERS_FINALS2000A=/path/to/finals2000A.all \
     RUST_EPH_TIME_SCALES_ORACLE=/tmp/rust-eph-time-oracle \
     cargo test --release --locked --test time_scales -- --include-ignored --nocapture
+RUST_EPH_TIME_SCALES_ORACLE=/tmp/rust-eph-time-oracle \
+    cargo test --release --locked --lib utc_estimate_matches_taiyin_delta_t_path -- --ignored --nocapture
 ```
 
 Use the `all` series for this test: it covers dates from 1973. On a leap day,
 the test deliberately checks the difference caused by Taiyin's raw DUT1
 interpolation instead of treating it as the reference.
+For the estimate comparison the oracle explicitly enables the RustEph
+DE441 tidal correction in Taiyin for matching inputs; neither library's
+default historical model is altered by the test.
 
 ### Geocentric apparent longitude rate
 

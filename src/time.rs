@@ -2,9 +2,12 @@ use crate::delta_t_data::{ANNUAL, ANNUAL_START, HISTORICAL};
 use crate::{Ephemeris, Error, JplRelease};
 
 mod eop;
+mod policy;
 mod utc;
 
 pub use eop::{Dut1Sample, EopTable};
+pub(crate) use policy::UtcPolicy;
+pub use policy::{UtcConversion, UtcEstimateReason, UtcTimeScales, UtcTimeSource};
 pub use utc::{tai_to_tt, tt_to_tai, LeapSeconds, UtcDateTime};
 
 const J2000: i64 = 2_451_545;

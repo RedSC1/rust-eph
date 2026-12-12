@@ -84,7 +84,10 @@ pub use solar_transit::{
     SolarTransitRadiusTarget,
 };
 pub use stars::{CatalogStar, StarAstrometry, StarCatalog};
-pub use time::{tai_to_tt, tt_to_tai, Dut1Sample, EopTable, JulianDate, LeapSeconds, UtcDateTime};
+pub use time::{
+    tai_to_tt, tt_to_tai, Dut1Sample, EopTable, JulianDate, LeapSeconds, UtcConversion, UtcDateTime,
+    UtcEstimateReason, UtcTimeScales, UtcTimeSource,
+};
 
 /// Horizon filter shared by the explicit local solar and lunar searches.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -168,8 +171,11 @@ pub enum Error {
     UnsupportedSegment { target: i32, kind: i32, frame: i32 },
     InvalidEpoch,
     InvalidUtcDateTime,
+    UtcLeapSecondCannotEstimate,
+    MissingLeapSecondTable,
     InvalidLeapSecondTable(&'static str),
     LeapSecondsOutOfCoverage,
+    MissingEopTable,
     InvalidEopFile { line: usize, reason: &'static str },
     EopOutOfCoverage,
     TimeConversionDidNotConverge,
@@ -233,8 +239,11 @@ impl fmt::Display for Error {
             }
             Self::InvalidEpoch => f.write_str("invalid or out-of-range epoch"),
             Self::InvalidUtcDateTime => f.write_str("invalid UTC date or clock label"),
+            Self::UtcLeapSecondCannotEstimate => f.write_str("the nominal UT1 estimate cannot represent an inserted UTC leap second"),
+            Self::MissingLeapSecondTable => f.write_str("no leap-second table was configured"),
             Self::InvalidLeapSecondTable(reason) => write!(f, "invalid leap-seconds.list: {reason}"),
             Self::LeapSecondsOutOfCoverage => f.write_str("epoch is outside the loaded leap-second table's coverage"),
+            Self::MissingEopTable => f.write_str("no EOP table was configured"),
             Self::InvalidEopFile { line, reason } => write!(f, "invalid finals2000A data at line {line}: {reason}"),
             Self::EopOutOfCoverage => f.write_str("epoch is outside the loaded DUT1 coverage or falls in a data gap"),
             Self::TimeConversionDidNotConverge => f.write_str("TT to UT1 did not converge"),
@@ -334,8 +343,8 @@ impl From<io::Error> for Error {
     }
 }
 
-/// An explicitly configured ephemeris. It does not discover files or change
-/// models when a query fails.
+/// An explicitly configured ephemeris. It does not discover files or retry a
+/// failed ephemeris evaluation with another source. UTC estimation is opt-in.
 pub struct Ephemeris {
     release: JplRelease,
     source: Source,
@@ -343,6 +352,7 @@ pub struct Ephemeris {
     nutation_model: NutationModel,
     of_date_cache: Option<OfDateRotations>,
     origin_cache: earth_orientation::OriginCache,
+    utc_policy: time::UtcPolicy,
 }
 
 enum Source {
@@ -406,6 +416,7 @@ impl Ephemeris {
             nutation_model: NutationModel::default(),
             of_date_cache: None,
             origin_cache: earth_orientation::OriginCache::default(),
+            utc_policy: time::UtcPolicy::default(),
         }
     }
 

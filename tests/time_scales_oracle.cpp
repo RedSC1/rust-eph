@@ -1,9 +1,12 @@
 // Test only: compare dated UTC/TAI/TT and ordinary-day DUT1 to Taiyin.
+#include "taiyin/dispatch.h"
 #include "taiyin/internal/eop.h"
 #include "taiyin/internal/eop_finals2000a_data.h"
 #include "taiyin/internal/gzip.h"
 #include "taiyin/time.h"
 
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -12,6 +15,13 @@
 using namespace taiyin;
 using namespace taiyin::internal;
 
+// RustEph's existing DE441 preset has this correction; Taiyin's default
+// registration is intentionally a no-op. Match the models in this oracle only.
+static double de441_tidal_correction(const SplitJulianDate& ut1, int, int, const void*) {
+    const double centuries = std::min(0.0, (decimal_year_from_jd(ut1) - 1955.5) / 100.0);
+    return -0.91072 * (-25.936 + 25.85) * centuries * centuries;
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--dump-builtin-eop") {
         std::vector<uint8_t> raw;
@@ -19,6 +29,30 @@ int main(int argc, char** argv) {
         std::ofstream output(argv[2], std::ios::binary);
         output.write(reinterpret_cast<const char*>(raw.data()), raw.size());
         return output ? 0 : 2;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--estimate") {
+        TimeScaleOptions options = default_time_scale_options();
+        options.allow_utc_out_of_range_estimate = true;
+        constexpr int tide_id = 1701;
+        dispatch::register_delta_t_ephemeris_correction(tide_id, de441_tidal_correction);
+        if (!dispatch::bind_delta_t_ephemeris_correction(options.delta_t_model_id,
+                dispatch::EPHEMERIS_FAMILY_DE441, tide_id)) return 5;
+        CalendarDateTime clock;
+        std::cout << std::setprecision(17);
+        while (std::cin >> options.ephemeris_family_id >> clock.year >> clock.month
+                        >> clock.day >> clock.hour >> clock.minute >> clock.second) {
+            PreciseTimeScales value;
+            TimeScaleDiagnostic diagnostic;
+            if (!make_time_scales_from_utc(clock, nullptr, &options, &value, &diagnostic)
+                || diagnostic.route != TimeScaleRouteEstimatedDeltaT
+                || diagnostic.fallback_reason != TimeScaleFallbackNullEopTable
+                || !std::isnan(value.jd_tai.day_fraction)) return 5;
+            std::cout << value.jd_ut1.day_number << ' ' << value.jd_ut1.day_fraction << ' '
+                      << value.jd_tt.day_number << ' ' << value.jd_tt.day_fraction << ' '
+                      << value.jd_tdb.day_number << ' ' << value.jd_tdb.day_fraction << ' '
+                      << value.delta_t_seconds << '\n';
+        }
+        return std::cin.eof() ? 0 : 6;
     }
     EarthOrientationTable table = {};
     if (argc != 2 || !load_finals2000a_file(argv[1], &table)) return 1;

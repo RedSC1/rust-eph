@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 use super::{JulianDate, DAY};
 use crate::Error;
 
-const TT_MINUS_TAI: f64 = 32.184;
+pub(super) const TT_MINUS_TAI: f64 = 32.184;
 const NTP_EPOCH_MJD: i64 = 15_020;
 const UTC_START_MJD: i64 = 41_317; // 1972-01-01
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -93,6 +93,35 @@ impl UtcDateTime {
             mjd,
             nanos_of_day: elapsed.min(day_seconds as u64 * NANOS_PER_SECOND - 1),
         }
+    }
+
+    // Nominal 86,400-second clock for the explicitly estimated UTC path.
+    // Never collapse a leap-second label onto the following midnight.
+    pub(super) fn estimated_ut1(self) -> Result<JulianDate, Error> {
+        let elapsed = self.elapsed();
+        if elapsed >= DAY {
+            return Err(Error::UtcLeapSecondCannotEstimate);
+        }
+        mjd_midnight(self.mjd)?.add_seconds(elapsed)
+    }
+
+    pub(super) fn tai_at_offset(self, offset: i32) -> Result<JulianDate, Error> {
+        mjd_midnight(self.mjd)?.add_seconds(f64::from(offset) + self.elapsed())
+    }
+
+    pub(super) fn from_estimated_ut1(ut1: JulianDate) -> Result<Self, Error> {
+        let (day, fraction) = ut1.parts();
+        let on_second_half = fraction >= 0.5;
+        let mjd = day - 2_400_001 + i64::from(on_second_half);
+        if !civil_mjd(mjd) {
+            return Err(Error::InvalidUtcDateTime);
+        }
+        let elapsed = (if on_second_half {
+            fraction - 0.5
+        } else {
+            fraction + 0.5
+        }) * DAY;
+        Ok(Self::from_elapsed(mjd, elapsed, DAY))
     }
 }
 
@@ -187,7 +216,7 @@ impl LeapSeconds {
 
     pub fn utc_to_tai(&self, utc: UtcDateTime) -> Result<JulianDate, Error> {
         let offset = self.tai_minus_utc_seconds(utc)?;
-        mjd_midnight(utc.mjd)?.add_seconds(f64::from(offset) + utc.elapsed())
+        utc.tai_at_offset(offset)
     }
 
     pub fn tai_to_utc(&self, tai: JulianDate) -> Result<UtcDateTime, Error> {

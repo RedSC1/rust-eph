@@ -113,30 +113,32 @@ impl EopTable {
 
     pub fn dut1(&self, utc: UtcDateTime, leaps: &LeapSeconds) -> Result<Dut1Sample, Error> {
         let (_, length) = leaps.validate(utc)?;
-        let (left, right) = self.utc_bracket(utc.mjd, utc.elapsed())?;
-        Ok(if let Some(right) = right {
-            Dut1Sample {
-                seconds: left.dut1.seconds
-                    + continuous_change(left, right, length) * (utc.elapsed() / length),
-                predicted: left.dut1.predicted || right.dut1.predicted,
-            }
-        } else {
-            left.dut1
-        })
+        self.sample_at_day(utc.mjd, utc.elapsed(), length)
+            .map(|(_, dut1)| dut1)
     }
 
     pub fn utc_to_ut1(&self, utc: UtcDateTime, leaps: &LeapSeconds) -> Result<JulianDate, Error> {
         let (_, length) = leaps.validate(utc)?;
-        self.ut1_at_day(utc.mjd, utc.elapsed(), length)
+        self.sample_at_day(utc.mjd, utc.elapsed(), length)
+            .map(|(ut1, _)| ut1)
     }
 
-    fn ut1_at_day(&self, mjd: i64, elapsed: f64, length: f64) -> Result<JulianDate, Error> {
+    pub(super) fn sample_at_day(
+        &self,
+        mjd: i64,
+        elapsed: f64,
+        length: f64,
+    ) -> Result<(JulianDate, Dut1Sample), Error> {
         let (left, right) = self.utc_bracket(mjd, elapsed)?;
         if let Some(right) = right {
-            let dt = elapsed + continuous_change(left, right, length) * (elapsed / length);
-            left.ut1.add_seconds(dt)
+            let correction = continuous_change(left, right, length) * (elapsed / length);
+            let sample = Dut1Sample {
+                seconds: left.dut1.seconds + correction,
+                predicted: left.dut1.predicted || right.dut1.predicted,
+            };
+            Ok((left.ut1.add_seconds(elapsed + correction)?, sample))
         } else {
-            Ok(left.ut1)
+            Ok((left.ut1, left.dut1))
         }
     }
 
@@ -171,7 +173,8 @@ impl EopTable {
     pub fn tt_to_ut1(&self, tt: JulianDate, leaps: &LeapSeconds) -> Result<JulianDate, Error> {
         let tai = tt_to_tai(tt)?;
         let (mjd, midnight, length) = leaps.day_at_tai(tai)?;
-        self.ut1_at_day(mjd, tai.seconds_since(midnight), length)
+        self.sample_at_day(mjd, tai.seconds_since(midnight), length)
+            .map(|(ut1, _)| ut1)
     }
 
     /// Observed/predicted UT1 path, not the ephemeris's historical ΔT model.

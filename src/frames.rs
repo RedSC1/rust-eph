@@ -498,14 +498,7 @@ mod tests {
     fn all_precession_and_nutation_pairs_are_selectable_at_the_same_epoch() {
         let ut1 = JulianDate::from_parts(2_460_409, 0.26).unwrap();
         let tt = ut1.add_seconds(69.0).unwrap();
-        let mut eph = crate::Ephemeris {
-            release: crate::JplRelease::De441,
-            source: crate::Source::Spk(Vec::new()),
-            precession_model: PrecessionModel::default(),
-            nutation_model: NutationModel::default(),
-            of_date_cache: None,
-            origin_cache: OriginCache::default(),
-        };
+        let mut eph = crate::Ephemeris::new(crate::Source::Spk(Vec::new()), crate::JplRelease::De441);
         assert_eq!(eph.precession_model(), PrecessionModel::Vondrak2011);
         assert_eq!(eph.nutation_model(), NutationModel::Iau2000B);
         let baseline = eph.greenwich_apparent_sidereal_time(ut1, tt);
