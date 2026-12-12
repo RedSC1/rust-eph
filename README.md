@@ -861,6 +861,15 @@ the selected ΔT model. Horizontal altitudes are unrefracted. An unknown alias
 or missing Earth/Sun coverage is an error. Barnard's Star is not in the lite
 catalog; pass its astrometry or opt in to a catalog containing HIP 87937.
 
+Use `search_star_rise_set_ut1` for the first rise or set in a UT1 window.
+It accepts the same `HorizonOptions` as the body search, with `Disc::Center`:
+set the horizon altitude and choose whether to apply refraction. At high
+latitudes the result can be `AboveHorizon` or `BelowHorizon` rather than an
+event. `search_star_meridian_transit_ut1` finds the first upper or lower
+transit, even below the horizon. It follows Taiyin's fixed-star convention:
+GAST plus site longitude minus geocentric apparent right ascension, without
+refraction. The event also reports the unrefracted topocentric coordinates.
+
 ### Lunar occultations of fixed stars
 
 Pass the same astrometry to `search_geocentric_lunar_star_occultation_ut1`
@@ -1165,6 +1174,18 @@ DE441_OPM2_SHARD=/path/to/de441-opm2 \
     SWISS3_EPHE_PATH=/path/to/swiss3/ephe \
     LUNA_FIXED_STAR_ORACLE=/tmp/luna-fixed-star-oracle \
     cargo test --release --test fixed_stars_de441 -- --ignored --nocapture
+```
+
+The fixed-star horizon and transit comparison uses the same DE441 OPM2 and
+TSC1 inputs. It includes refracted and geometric crossings, raised horizons,
+and circumpolar stars both above and below the horizon.
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/star_visibility_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rust-eph-star-visibility
+DE441_OPM2_SHARD=/path/to/600y TAIYIN_LITE_TSC1=/path/to/stars-bright-v5.tsc1 \
+    RUST_EPH_STAR_VISIBILITY_ORACLE=/tmp/rust-eph-star-visibility \
+    cargo test --release --locked --test star_visibility_opm2 -- --ignored --nocapture
 ```
 
 To verify lunar occultation contacts, substitute

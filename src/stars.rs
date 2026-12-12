@@ -1,6 +1,7 @@
 //! Fixed stars: Taiyin's linear barycentric space motion and apparent place.
 
 mod catalog;
+mod visibility;
 pub use catalog::{CatalogStar, StarCatalog};
 
 use std::f64::consts::TAU;
