@@ -12,7 +12,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::{CorrectionSample, CorrectionSeries, SolarEclipseKind, DAY, FAILURE};
 use crate::apparent::{AU_KM, ECLIPSE_TARGETS};
-use crate::frames::{dot, Vector};
+use crate::frames::{cross, dot, Vector};
 use crate::lunar_limb::{limb_direction_toward, view_in_rotated_frame};
 use crate::observer::{WGS84_A_M, WGS84_E2, WGS84_F};
 use crate::rise_set::{MOON_MEAN_RADIUS_KM as MOON_KM, SUN_MEAN_RADIUS_KM as SUN_KM};
@@ -91,6 +91,16 @@ fn norm(v: Vector) -> f64 {
     dot(v, v).sqrt()
 }
 
+fn angular_separation_deg(a: Vector, b: Vector) -> f64 {
+    // acos loses the small transverse component when the rays nearly coincide.
+    let (sin_scaled, cos_scaled) = (norm(cross(a, b)), dot(a, b));
+    if sin_scaled == 0.0 && cos_scaled == 0.0 {
+        f64::NAN // Undefined for a zero ray.
+    } else {
+        degrees(sin_scaled.atan2(cos_scaled))
+    }
+}
+
 fn sub(a: Vector, b: Vector) -> Vector {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -162,11 +172,7 @@ impl Site {
     ) -> Result<LocalGeometry, Error> {
         let sun_distance = norm(sun);
         let moon_distance = norm(moon);
-        let separation = degrees(
-            (dot(sun, moon) / (sun_distance * moon_distance))
-                .clamp(-1.0, 1.0)
-                .acos(),
-        );
+        let separation = angular_separation_deg(sun, moon);
         let sr = degrees(SUN_KM.atan2(sun_distance));
         let mr = degrees(MOON_KM.atan2(moon_distance));
         if !separation.is_finite() || !(sr > 0.0 && mr > 0.0) {
@@ -687,6 +693,16 @@ impl Ephemeris {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separation_resolves_nearly_aligned_station_rays() {
+        let sun = [1.5e8, 0.0, 0.0];
+        let moon = [4e5, 4e-5, 0.0];
+        let opposite = [-4e5, 4e-5, 0.0];
+        assert!((angular_separation_deg(sun, moon) - degrees(1e-10)).abs() < 1e-16);
+        assert!((angular_separation_deg(sun, opposite) - degrees(PI - 1e-10)).abs() < 1e-13);
+        assert!(angular_separation_deg(sun, [0.0; 3]).is_nan());
+    }
 
     #[test]
     fn exact_contact_refinement_recovers_a_poor_seed() {
