@@ -82,7 +82,7 @@ impl Ephemeris {
         frame: ApparentFrame,
         offset: Option<State>,
     ) -> Result<ApparentCartesian, Error> {
-        self.apparent_cartesian_from(EARTH, tt, frame, offset, false, |eph, et| {
+        self.apparent_cartesian_from(EARTH, tt, frame, offset, false, None, |eph, et| {
             let relative = body.state_tdb_jd(et.split_jd()?)?.position_km;
             let center = body.center_id();
             if center == SSB {

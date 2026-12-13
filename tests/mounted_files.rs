@@ -53,6 +53,43 @@ fn named_files_match_explicit_loading_and_compose_real_spk_with_opm2() {
 }
 
 #[test]
+#[ignore = "requires the indexed full 51-shard asteroid OPM2 package"]
+fn full_asteroid_opm2_catalog_reads_all_targets_at_seams() {
+    let root = PathBuf::from(std::env::var_os("ASTEROID_OPM2_SHARDS").unwrap());
+    assert!(root.join("index.opc").is_file());
+    let opts = LoadOptions {
+        id: Some("real_full_asteroids"),
+    };
+    // The generated fixture stays read-only while mapped.
+    unsafe { load_mapped(root, FileType::Opm2, opts).unwrap() };
+    let mut eph = Ephemeris::from_source(opts.id.unwrap()).unwrap();
+    let ids = [
+        2_000_001, 2_000_002, 2_000_003, 2_000_004, 2_000_433, 20_002_060, 20_005_145, 20_007_066,
+        20_001_181,
+    ];
+    for boundary in 1..51 {
+        let jd = (-3_092_455 + boundary * 219_150) as i64;
+        for offset in [-1e-9, 0.0, 1e-9] {
+            let tdb = JulianDate::from_parts(jd, 0.0)
+                .unwrap()
+                .add_seconds(offset * 86_400.0)
+                .unwrap();
+            for target in ids {
+                let state = eph
+                    .state_tdb_jd(target, 10, tdb)
+                    .unwrap_or_else(|err| panic!("{target} at {jd}+{offset}: {err}"));
+                assert!(state
+                    .position_km
+                    .iter()
+                    .chain(&state.velocity_km_s)
+                    .all(|v| v.is_finite()));
+            }
+        }
+    }
+    println!("read nine targets before, on and after each of the 50 file boundaries");
+}
+
+#[test]
 #[ignore = "requires the Taiyin DE442 bundle and TSC1 lite"]
 fn mounted_tsc1_has_the_same_apparent_places_as_the_standalone_catalog() {
     let bundle = PathBuf::from(std::env::var_os("DE442_OPM2_BUNDLE").unwrap());

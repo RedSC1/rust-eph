@@ -288,7 +288,7 @@ impl Ephemeris {
     ) -> Result<Matrix, Error> {
         let rotation = self.of_date_rotations(tt).rotation_matrix(frame);
         let to_j2000 = std::array::from_fn(|i| std::array::from_fn(|j| rotation[j][i]));
-        let tdb = tdb_from_tt(tt).split_jd()?;
+        let tdb = tdb_from_tt(tt, self.tdb_model).split_jd()?;
         Ok(multiply(
             iau2009_moon_j2000_to_mean_earth_matrix(tdb),
             to_j2000,

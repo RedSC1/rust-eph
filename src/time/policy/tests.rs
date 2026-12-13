@@ -243,8 +243,27 @@ fn historical_delta_t_matches_taiyin_for_split_ut1() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
-    let de441 = eph(JplRelease::De441);
-    let de442 = eph(JplRelease::De442);
+    let mut profiles = vec![(441, eph(JplRelease::De441)), (442, eph(JplRelease::De442))];
+    for (family, name) in [
+        (200, "de200"),
+        (245, "de245"),
+        (403, "de403"),
+        (404, "de404"),
+        (405, "de405"),
+        (406, "de406"),
+        (421, "de421"),
+        (422, "de422"),
+        (430, "de430"),
+        (431, "de431"),
+        (441, "de441"),
+        (442, "de442"),
+        (0, "unadjusted"),
+    ] {
+        // Start from DE441 to also exercise explicit unadjusted selection.
+        let mut instance = eph(JplRelease::De441);
+        instance.set_tidal_acceleration(name).unwrap();
+        profiles.push((family, instance));
+    }
     let mut input = String::new();
     let mut cases = Vec::new();
     let years = [
@@ -256,9 +275,9 @@ fn historical_delta_t_matches_taiyin_for_split_ut1() {
         for seconds in [-86400.0, -1.0, 0.0, 1.0, 60.0 * 86400.0, 180.0 * 86400.0] {
             let ut1 = jan1.add_seconds(seconds).unwrap();
             let (day, fraction) = ut1.parts();
-            for (family, eph) in [(441, &de441), (0, &de442)] {
+            for (family, eph) in &profiles {
                 writeln!(input, "{family} {day} {fraction:.17}").unwrap();
-                cases.push((ut1, family, eph.delta_t_seconds(ut1)));
+                cases.push((ut1, *family, eph.delta_t_seconds(ut1)));
             }
         }
     }
@@ -285,4 +304,55 @@ fn historical_delta_t_matches_taiyin_for_split_ut1() {
         max = max.max(difference);
     }
     println!("{} estimates, max ΔT difference {max:.3e} s", cases.len());
+}
+
+#[test]
+#[ignore = "requires the separately built Taiyin time-scales oracle"]
+fn tdb_models_match_taiyin_at_split_epochs() {
+    use crate::{tdb_to_tt, tt_to_tdb, TdbModel};
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let mut input = String::new();
+    let mut cases = Vec::new();
+    // Remote epochs here check parity, not the physical accuracy of the series.
+    for i in 0..=512 {
+        let tt = JulianDate::from_parts(-3_000_000 + i * 21_000, 0.37123).unwrap();
+        let (day, fraction) = tt.parts();
+        for (id, model) in [(0, TdbModel::FastPeriodic), (1, TdbModel::SofaFull)] {
+            writeln!(input, "{id} {day} {fraction:.17}").unwrap();
+            cases.push((tt, model));
+        }
+    }
+    let mut child = Command::new(std::env::var_os("RUST_EPH_TIME_SCALES_ORACLE").unwrap())
+        .arg("--tdb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let send = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = child.wait_with_output().unwrap();
+    send.join().unwrap().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().count(), cases.len());
+    let mut maximum = 0.0_f64;
+    for ((tt, model), line) in cases.iter().zip(text.lines()) {
+        let row: Vec<_> = line.split_whitespace().collect();
+        let date = |i: usize| {
+            JulianDate::from_parts(row[i].parse().unwrap(), row[i + 1].parse().unwrap()).unwrap()
+        };
+        let rust = tt_to_tdb(*tt, *model).unwrap();
+        let difference = rust.seconds_since(date(1)).abs();
+        maximum = maximum.max(difference);
+        let inverse = tdb_to_tt(rust, *model).unwrap();
+        assert!(difference < 1e-9 && inverse.seconds_since(date(3)).abs() < 1e-9);
+        assert!(inverse.seconds_since(*tt).abs() < 1e-9);
+    }
+    println!(
+        "{} TT/TDB pairs, max difference {maximum:.3e} s",
+        cases.len()
+    );
 }

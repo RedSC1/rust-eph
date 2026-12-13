@@ -81,7 +81,8 @@ impl GeodeticObserver {
     }
 }
 
-/// Unrefracted topocentric apparent direction in the site's local horizon.
+/// Topocentric direction in the site's local horizon. Unrefracted unless
+/// explicitly requested or converted with [Self::with_refraction].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HorizontalPosition {
     /// North = 0, east = π/2. Undefined at zenith and nadir.
@@ -90,6 +91,16 @@ pub struct HorizontalPosition {
     pub altitude_rad: f64,
     pub distance_km: f64,
     pub light_time_seconds: f64,
+}
+
+impl HorizontalPosition {
+    /// Apply the requested atmosphere model to a geometric altitude once.
+    /// The azimuth, distance and light time are unchanged.
+    pub fn with_refraction(mut self, model: crate::Refraction) -> Result<Self, Error> {
+        model.validate()?;
+        self.altitude_rad = model.observed_altitude(self.altitude_rad);
+        Ok(self)
+    }
 }
 
 pub(crate) struct HorizonGeometry {
@@ -322,6 +333,20 @@ impl Ephemeris {
     ) -> Result<HorizontalPosition, Error> {
         self.horizontal_at(target, ut1, self.ut1_to_tt(ut1)?, observer)
     }
+
+    /// Apparent altitude with explicitly supplied weather and model.
+    /// The original horizontal methods remain unrefracted.
+    pub fn horizontal_at_with_refraction(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        tt: JulianDate,
+        observer: GeodeticObserver,
+        model: crate::Refraction,
+    ) -> Result<HorizontalPosition, Error> {
+        self.horizontal_at(target, ut1, tt, observer)?
+            .with_refraction(model)
+    }
 }
 
 #[cfg(test)]
@@ -335,6 +360,37 @@ mod tests {
         assert_eq!(horizontal_angles([1.0, 0.0, 0.0]), (Some(FRAC_PI_2), 0.0));
         assert_eq!(horizontal_angles([0.0, 0.0, 1.0]), (None, FRAC_PI_2));
         assert_eq!(horizontal_angles([0.0, 0.0, -1.0]), (None, -FRAC_PI_2));
+    }
+
+    #[test]
+    fn refraction_changes_only_altitude_and_rejects_invalid_weather() {
+        let horizontal = HorizontalPosition {
+            azimuth_rad: Some(2.0),
+            altitude_rad: 0.0,
+            distance_km: 1000.0,
+            light_time_seconds: 0.5,
+        };
+        let refracted = horizontal
+            .with_refraction(crate::Refraction::Bennett {
+                pressure_hpa: 1010.0,
+                temperature_c: 10.0,
+            })
+            .unwrap();
+        assert!(refracted.altitude_rad > 0.0);
+        assert_eq!(refracted.azimuth_rad, horizontal.azimuth_rad);
+        assert_eq!(refracted.distance_km, horizontal.distance_km);
+        assert_eq!(refracted.light_time_seconds, horizontal.light_time_seconds);
+        assert_eq!(
+            horizontal.with_refraction(crate::Refraction::None).unwrap(),
+            horizontal
+        );
+        assert!(matches!(
+            horizontal.with_refraction(crate::Refraction::Bennett {
+                pressure_hpa: f64::NAN,
+                temperature_c: 10.0,
+            }),
+            Err(Error::InvalidHorizonOptions)
+        ));
     }
 
     #[test]

@@ -15,6 +15,23 @@ using namespace taiyin;
 using namespace taiyin::internal;
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--tdb") {
+        int model;
+        long long day;
+        double fraction;
+        std::cout << std::setprecision(17);
+        while (std::cin >> model >> day >> fraction) {
+            const SplitJulianDate tt(day, fraction);
+            const TdbModel selected = model == 1 ? SofaFull : FastPeriodic;
+            SplitJulianDate tdb, inverse;
+            if (!tt_to_tdb_split_jd(tt, selected, &tdb)
+                || !tdb_to_tt_split_jd(tdb, selected, &inverse)) return 9;
+            std::cout << tdb_minus_tt_seconds(tt, selected) << ' '
+                      << tdb.day_number << ' ' << tdb.day_fraction << ' '
+                      << inverse.day_number << ' ' << inverse.day_fraction << '\n';
+        }
+        return std::cin.eof() ? 0 : 10;
+    }
     if (argc == 2 && std::string(argv[1]) == "--delta-t-ut1") {
         int family;
         long long day;
@@ -22,10 +39,8 @@ int main(int argc, char** argv) {
         std::cout << std::setprecision(17);
         while (std::cin >> family >> day >> fraction) {
             const SplitJulianDate ut1(day, fraction);
-            const int model = family == dispatch::EPHEMERIS_FAMILY_DE441
-                ? dispatch::DELTA_T_ESTIMATED_DE441 : dispatch::DELTA_T_ESTIMATED_DEFAULT;
             const double delta_t = dispatch::eval_delta_t_with_ephemeris_correction(
-                model, family, ut1, nullptr, nullptr);
+                dispatch::DELTA_T_ESTIMATED_DEFAULT, family, ut1, nullptr, nullptr);
             if (!std::isfinite(delta_t)) return 7;
             std::cout << delta_t << '\n';
         }

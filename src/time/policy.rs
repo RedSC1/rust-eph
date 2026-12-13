@@ -63,7 +63,7 @@ pub struct UtcTimeScales {
     pub tai: Option<JulianDate>,
     pub tt: JulianDate,
     pub ut1: JulianDate,
-    /// TDB using the same fast periodic model as native position calls.
+    /// TDB using the instance's selected TT/TDB model, as in position calls.
     pub tdb: JulianDate,
     pub delta_t_seconds: f64,
     pub source: UtcTimeSource,
@@ -114,7 +114,7 @@ impl Ephemeris {
             tai,
             tt,
             ut1,
-            tdb: tdb_from_tt(tt).split_jd()?,
+            tdb: tdb_from_tt(tt, self.tdb_model).split_jd()?,
             delta_t_seconds,
             source,
         })

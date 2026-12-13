@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::file_store::Access;
+use crate::time::TidalOverride;
 use crate::{
     opm2, spk, EopTable, Ephemeris, Epoch, Error, JplRelease, JulianDate, LeapSeconds,
     NutationModel, PrecessionModel, Source, StarAstrometry, StarCatalog, State,
@@ -82,6 +83,12 @@ pub(crate) struct Group {
     tidal_acceleration: Option<f64>,
 }
 
+impl Group {
+    pub(super) fn tidal_acceleration(&self) -> Option<f64> {
+        self.tidal_acceleration
+    }
+}
+
 struct Registry {
     groups: BTreeMap<String, Arc<Group>>,
     // None is the built-in unadjusted baseline, not a lunar acceleration.
@@ -97,6 +104,13 @@ impl Registry {
             })
         })
     }
+
+    fn tidal_profile(&self, id: &str) -> Result<Option<f64>, Error> {
+        self.tides
+            .get(id)
+            .copied()
+            .ok_or_else(|| Error::UnknownTidalAcceleration(id.to_owned()))
+    }
 }
 
 fn registry() -> &'static RwLock<Registry> {
@@ -104,9 +118,22 @@ fn registry() -> &'static RwLock<Registry> {
     REGISTRY.get_or_init(|| {
         RwLock::new(Registry {
             groups: BTreeMap::new(),
+            // Same historical time-conversion conventions as Taiyin's
+            // lunar tidal presets. A name here is not a file-format claim.
             tides: BTreeMap::from([
+                ("de200".to_owned(), Some(-23.8946)),
+                ("de245".to_owned(), Some(-25.625)),
+                ("de403".to_owned(), Some(-25.580)),
+                ("de404".to_owned(), Some(-25.580)),
+                ("de405".to_owned(), Some(-25.826)),
+                ("de406".to_owned(), Some(-25.826)),
+                ("de421".to_owned(), Some(-25.85)),
+                ("de422".to_owned(), Some(-25.85)),
+                ("de430".to_owned(), Some(-25.82)),
+                ("de431".to_owned(), Some(-25.80)),
                 ("de441".to_owned(), JplRelease::De441.tidal_profile()),
                 ("de442".to_owned(), JplRelease::De442.tidal_profile()),
+                ("unadjusted".to_owned(), None),
             ]),
         })
     })
@@ -130,7 +157,8 @@ fn register(id: &str, mount: Mount) -> Result<(), Error> {
 }
 
 /// Register a reusable historical lunar tidal acceleration, in arcseconds
-/// per century squared. Built-in names `de441` and `de442` cannot be replaced.
+/// per Julian century squared. Built-in and previously registered names
+/// cannot be replaced.
 pub fn register_tidal_acceleration(id: &str, value: f64) -> Result<(), Error> {
     check_id(id)?;
     if !value.is_finite() {
@@ -150,10 +178,7 @@ pub fn register_tidal_acceleration(id: &str, value: f64) -> Result<(), Error> {
 /// source to use the new profile in an existing instance.
 pub fn set_source_tidal_acceleration(source: &str, profile: &str) -> Result<(), Error> {
     let mut registry = registry().write().map_err(|_| poisoned())?;
-    let value = *registry
-        .tides
-        .get(profile)
-        .ok_or_else(|| Error::UnknownTidalAcceleration(profile.to_owned()))?;
+    let value = registry.tidal_profile(profile)?;
     let group = registry
         .groups
         .get_mut(source)
@@ -292,9 +317,7 @@ impl Ephemeris {
     /// orientation and UTC settings. Construction does not open new files.
     pub fn new(id: &str, options: EphemerisOptions) -> Result<Self, Error> {
         let group = group(id)?;
-        let tide = group.tidal_acceleration;
         let mut eph = Self::from_backend(Source::Named(group), JplRelease::De442);
-        eph.tidal_override = tide;
         eph.set_precession_model(options.precession_model);
         eph.set_nutation_model(options.nutation_model);
         eph.set_utc_tables(options.leap_seconds, options.eop);
@@ -317,11 +340,10 @@ impl Ephemeris {
     }
 
     /// Switch this instance to the group's latest snapshot without changing
-    /// the orientation or UTC options. File/segment caches remain keyed by
-    /// their actual source files, so changing the default cannot alias them.
+    /// orientation, UTC options or an explicit tidal override. File/segment
+    /// caches remain keyed by their actual files.
     pub fn set_default(&mut self, id: &str) -> Result<(), Error> {
         let group = group(id)?;
-        self.tidal_override = group.tidal_acceleration;
         self.release = JplRelease::De442;
         self.source = Source::Named(group);
         Ok(())
@@ -330,6 +352,28 @@ impl Ephemeris {
     /// Alias for [`Self::set_default`].
     pub fn select_source(&mut self, id: &str) -> Result<(), Error> {
         self.set_default(id)
+    }
+
+    /// Select a built-in or registered tidal profile for this instance only.
+    /// This is independent of the source and persists across source switches.
+    /// Use `"unadjusted"` to turn off the historical correction. The value
+    /// is resolved here; evaluating ΔT does not access the registry.
+    pub fn set_tidal_acceleration(&mut self, profile: &str) -> Result<(), Error> {
+        let value = registry()
+            .read()
+            .map_err(|_| poisoned())?
+            .tidal_profile(profile)?;
+        self.tidal_override = match value {
+            Some(value) => TidalOverride::Explicit(value),
+            None => TidalOverride::Unadjusted,
+        };
+        Ok(())
+    }
+
+    /// Restore the current source snapshot's tide (or the declared release
+    /// preset for an instance opened by a legacy file constructor).
+    pub fn reset_tidal_acceleration(&mut self) {
+        self.tidal_override = TidalOverride::FollowSource;
     }
 
     /// Geometric state in a different registered source at an explicit TDB

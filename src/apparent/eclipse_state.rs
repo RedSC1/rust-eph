@@ -91,7 +91,7 @@ impl Ephemeris {
         tt: JulianDate,
         offset: State,
     ) -> Result<[Vector; 2], Error> {
-        let reception = tdb_from_tt(tt);
+        let reception = tdb_from_tt(tt, self.tdb_model);
         let mut observer = self.state_at_epoch(EARTH, SSB, reception)?;
         observer.accumulate(offset, 1.0);
         let sun = self.state_at_epoch(SUN, SSB, reception)?.position_km;
@@ -128,7 +128,7 @@ impl Ephemeris {
         &mut self,
         tt: JulianDate,
     ) -> Result<[State; 2], Error> {
-        let reception = tdb_from_tt(tt);
+        let reception = tdb_from_tt(tt, self.tdb_model);
         let (earth, earth_acceleration) =
             self.state_at_epoch_with_derivatives::<true>(EARTH, SSB, reception)?;
         let sun = self.state_at_epoch(SUN, SSB, reception)?;

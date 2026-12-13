@@ -43,7 +43,7 @@ mod tkc1;
 pub use angular_events::{
     AngularSeparationMinimum, ElongationDirection, GreatestElongation, InnerPlanet,
 };
-pub use apparent::{ApparentPosition, FramedApparentPosition};
+pub use apparent::{ApparentCorrections, ApparentPosition, Deflector, FramedApparentPosition};
 pub use eclipse_search::EclipseSearchDirection;
 pub use frames::{ApparentFrame, NutationModel, PrecessionModel};
 pub use heliacal::{
@@ -106,7 +106,8 @@ pub use sources::{
 };
 pub use stars::{CatalogStar, StarAstrometry, StarCatalog};
 pub use time::{
-    tai_to_tt, tt_to_tai, Dut1Sample, EopTable, JulianDate, LeapSeconds, UtcConversion,
+    tai_to_tt, tdb_to_tt, tt_to_tai, tt_to_tdb, Dut1Sample, EopTable, JulianDate, LeapSeconds,
+    TdbModel, UtcConversion,
     UtcDateTime, UtcEstimateReason, UtcTimeScales, UtcTimeSource,
 };
 pub use tkc1::{CatalogSmallBody, SmallBodyCatalog};
@@ -218,6 +219,7 @@ pub enum Error {
     InvalidSolarTimeLongitude,
     SolarTimeDidNotConverge,
     LightTimeDidNotConverge,
+    InvalidApparentCorrections,
     UndefinedDirection,
     UnsupportedApparentObserver(i32),
     InvalidAyanamsha,
@@ -302,6 +304,7 @@ impl fmt::Display for Error {
             Self::InvalidSolarTimeLongitude => f.write_str("solar-time longitude must be finite and in [-π, π] radians"),
             Self::SolarTimeDidNotConverge => f.write_str("apparent to mean solar time did not converge"),
             Self::LightTimeDidNotConverge => f.write_str("light time did not converge"),
+            Self::InvalidApparentCorrections => f.write_str("invalid apparent-position deflector settings"),
             Self::UndefinedDirection => f.write_str("apparent direction is undefined"),
             Self::UnsupportedApparentObserver(id) => write!(f, "NAIF body {id} is not supported as an apparent-position observer"),
             Self::InvalidAyanamsha => f.write_str("ayanamsha offset is not finite"),
@@ -407,7 +410,8 @@ pub struct Ephemeris {
     of_date_cache: Option<OfDateRotations>,
     origin_cache: earth_orientation::OriginCache,
     utc_policy: time::UtcPolicy,
-    tidal_override: Option<f64>,
+    tdb_model: TdbModel,
+    tidal_override: time::TidalOverride,
     opm_segments: opm2::SegmentCache,
     spk_records: spk::RecordCache,
     mounted_files: sources::SelectionCache,
@@ -476,7 +480,8 @@ impl Ephemeris {
             of_date_cache: None,
             origin_cache: earth_orientation::OriginCache::default(),
             utc_policy: time::UtcPolicy::default(),
-            tidal_override: None,
+            tdb_model: TdbModel::FastPeriodic,
+            tidal_override: time::TidalOverride::FollowSource,
             opm_segments: Default::default(),
             spk_records: Default::default(),
             mounted_files: Default::default(),
@@ -485,7 +490,7 @@ impl Ephemeris {
 
     /// The DE release preset used by legacy constructors. For named mounts
     /// this reports the baseline preset (DE442), not file provenance;
-    /// the group's explicit tidal acceleration, if any, overrides the preset.
+    /// the group's tidal setting and any instance override are independent.
     pub fn release(&self) -> JplRelease {
         self.release
     }

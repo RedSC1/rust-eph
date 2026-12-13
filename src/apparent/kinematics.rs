@@ -299,7 +299,7 @@ impl Ephemeris {
         tt: JulianDate,
     ) -> Result<ApparentMotion, Error> {
         validate_apparent_body_observer(target, observer)?;
-        let observer = self.apparent_motion_observer::<false>(observer, tdb_from_tt(tt))?;
+        let observer = self.apparent_motion_observer::<false>(observer, tdb_from_tt(tt, self.tdb_model))?;
         self.apparent_motion_from_observer::<false>(target, observer)
     }
 
@@ -310,7 +310,7 @@ impl Ephemeris {
         b: i32,
         tt: JulianDate,
     ) -> Result<[Motion; 2], Error> {
-        let observer = self.apparent_motion_observer::<true>(EARTH, tdb_from_tt(tt))?;
+        let observer = self.apparent_motion_observer::<true>(EARTH, tdb_from_tt(tt, self.tdb_model))?;
         let a = self
             .apparent_motion_from_observer::<true>(a, observer)?
             .state;
@@ -328,7 +328,7 @@ impl Ephemeris {
         star: StarAstrometry,
         tt: JulianDate,
     ) -> Result<[Motion; 2], Error> {
-        let observer = self.apparent_motion_observer::<true>(EARTH, tdb_from_tt(tt))?;
+        let observer = self.apparent_motion_observer::<true>(EARTH, tdb_from_tt(tt, self.tdb_model))?;
         let body = self
             .apparent_motion_from_observer::<true>(body, observer)?
             .state;

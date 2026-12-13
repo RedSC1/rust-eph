@@ -1,7 +1,8 @@
 use crate::delta_t_data::{ANNUAL, ANNUAL_START, HISTORICAL};
-use crate::{Ephemeris, Error, JplRelease};
+use crate::{Ephemeris, Error, JplRelease, Source};
 
 mod eop;
+mod fairhead;
 mod policy;
 mod utc;
 
@@ -19,6 +20,22 @@ const PARABOLA_TIDAL_ACCELERATION: f64 = -26.0;
 const HISTORICAL_SPLINE_TIDAL_ACCELERATION: f64 = -25.82;
 const DE441_TIDAL_ACCELERATION: f64 = -25.936;
 const TIDAL_REFERENCE_YEAR: f64 = 1955.5;
+
+pub(crate) enum TidalOverride {
+    FollowSource,
+    Unadjusted,
+    Explicit(f64),
+}
+
+/// Geocentric TT/TDB conversion model. The fast model remains the default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TdbModel {
+    #[default]
+    FastPeriodic,
+    /// Full Fairhead–Bretagnon series as evaluated by Taiyin's ERFA-derived path.
+    /// This geocentric form does not add a site-dependent term.
+    SofaFull,
+}
 
 /// A split Julian date. The method taking the date specifies its time scale.
 /// Use `from_parts` to preserve sub-second resolution at remote epochs.
@@ -137,21 +154,38 @@ impl JplRelease {
 }
 
 impl Ephemeris {
+    /// Select the TT/TDB model for this instance, including UTC conversions.
+    pub fn set_tdb_model(&mut self, model: TdbModel) {
+        self.tdb_model = model;
+    }
+
+    pub fn tdb_model(&self) -> TdbModel {
+        self.tdb_model
+    }
+
     /// Explicit target acceleration in arcsec/century², or the historical
-    /// spline's reference value if the source uses the unadjusted baseline.
+    /// spline's reference value if the effective setting is unadjusted.
     pub fn lunar_tidal_acceleration(&self) -> f64 {
-        self.tidal_override
-            .unwrap_or_else(|| self.release().lunar_tidal_acceleration())
+        self.effective_tidal_acceleration()
+            .unwrap_or(HISTORICAL_SPLINE_TIDAL_ACCELERATION)
+    }
+
+    fn effective_tidal_acceleration(&self) -> Option<f64> {
+        match self.tidal_override {
+            TidalOverride::FollowSource => match &self.source {
+                Source::Named(group) => group.tidal_acceleration(),
+                _ => self.release().tidal_profile(),
+            },
+            TidalOverride::Unadjusted => None,
+            TidalOverride::Explicit(value) => Some(value),
+        }
     }
 
     /// Estimated TT minus UT1 in seconds, evaluated at the supplied UT1 date.
-    /// This uses the loaded solution's historical preset, not UTC or EOP.
+    /// This uses the instance's effective historical profile, not UTC or EOP.
     pub fn delta_t_seconds(&self, ut1: JulianDate) -> f64 {
         let year = decimal_year(ut1);
-        match self
-            .tidal_override
-            .or_else(|| self.release().tidal_profile())
-        {
+        match self.effective_tidal_acceleration() {
             Some(acceleration) => adjusted_delta_t(year, acceleration),
             None => base_delta_t(year),
         }
@@ -185,16 +219,63 @@ impl Ephemeris {
     }
 }
 
-pub(crate) fn tdb_from_tt(tt: JulianDate) -> Epoch {
+fn fast_tdb_minus_tt(tt: JulianDate) -> f64 {
     // Same short periodic TT/TDB model as Taiyin's fast path.
     let t = (((tt.day - J2000) as f64) + tt.fraction) / 36_525.0;
-    let delta = 0.001657 * (628.3076 * t + 6.2401).sin()
+    0.001657 * (628.3076 * t + 6.2401).sin()
         + 0.000022 * (575.3385 * t + 4.2970).sin()
         + 0.000014 * (1256.6152 * t + 6.1969).sin()
         + 0.000005 * (606.9777 * t + 4.0212).sin()
         + 0.000005 * (52.9691 * t + 0.4444).sin()
         + 0.000002 * (21.3299 * t + 5.5431).sin()
-        + 0.000010 * t * (628.3076 * t + 4.2490).sin();
+        + 0.000010 * t * (628.3076 * t + 4.2490).sin()
+}
+
+fn full_tdb_minus_tt(tt: JulianDate) -> f64 {
+    let t = ((tt.day - J2000) as f64 + tt.fraction) / 365_250.0;
+    let sum = |start: usize, end: usize| {
+        fairhead::TERMS[start..end]
+            .iter()
+            .rev()
+            .fold(0.0, |value, [a, w, p]| value + a * (w * t + p).sin())
+    };
+    let w0 = sum(0, 474);
+    let w1 = sum(474, 679);
+    let w2 = sum(679, 764);
+    let w3 = sum(764, 784);
+    let w4 = sum(784, 787);
+    let wf = t * (t * (t * (t * w4 + w3) + w2) + w1) + w0;
+    let wj = 0.00065e-6 * (6069.776754 * t + 4.021194).sin()
+        + 0.00033e-6 * (213.299095 * t + 5.543132).sin()
+        - 0.00196e-6 * (6208.294251 * t + 5.696701).sin()
+        - 0.00173e-6 * (74.781599 * t + 2.435900).sin()
+        + 0.03638e-6 * t * t;
+    wf + wj
+}
+
+fn tdb_minus_tt(tt: JulianDate, model: TdbModel) -> f64 {
+    match model {
+        TdbModel::FastPeriodic => fast_tdb_minus_tt(tt),
+        TdbModel::SofaFull => full_tdb_minus_tt(tt),
+    }
+}
+
+/// Convert a split TT Julian date to geocentric TDB using the selected model.
+pub fn tt_to_tdb(tt: JulianDate, model: TdbModel) -> Result<JulianDate, Error> {
+    tt.add_seconds(tdb_minus_tt(tt, model))
+}
+
+/// Invert the selected geocentric TT/TDB model using Taiyin's four updates.
+pub fn tdb_to_tt(tdb: JulianDate, model: TdbModel) -> Result<JulianDate, Error> {
+    let mut tt = tdb;
+    for _ in 0..4 {
+        tt = tdb.add_seconds(-tdb_minus_tt(tt, model))?;
+    }
+    Ok(tt)
+}
+
+pub(crate) fn tdb_from_tt(tt: JulianDate, model: TdbModel) -> Epoch {
+    let delta = tdb_minus_tt(tt, model);
     Epoch {
         base: (tt.day - J2000) as f64 * DAY,
         offset: tt.fraction * DAY + delta,

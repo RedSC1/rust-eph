@@ -437,6 +437,87 @@ fn options_and_tides_are_independent_and_switching_does_not_alias_file_caches() 
 }
 
 #[test]
+fn historical_tidal_presets_are_reserved_and_do_not_change_file_release() {
+    let mut eph = Ephemeris::from_backend(Source::Spk(Vec::new()), JplRelease::De442);
+    for (name, expected) in [
+        ("de200", -23.8946),
+        ("de245", -25.625),
+        ("de403", -25.580),
+        ("de404", -25.580),
+        ("de405", -25.826),
+        ("de406", -25.826),
+        ("de421", -25.85),
+        ("de422", -25.85),
+        ("de430", -25.82),
+        ("de431", -25.80),
+        ("de441", -25.936),
+    ] {
+        assert!(register_tidal_acceleration(name, 0.0).is_err(), "{name}");
+        eph.set_tidal_acceleration(name).unwrap();
+        assert_eq!(eph.lunar_tidal_acceleration(), expected, "{name}");
+        assert_eq!(eph.release(), JplRelease::De442);
+    }
+    let mut legacy = Ephemeris::from_backend(Source::Spk(Vec::new()), JplRelease::De441);
+    let date = jd(2_000_000.0);
+    let adjusted = legacy.delta_t_seconds(date);
+    let unadjusted =
+        Ephemeris::from_backend(Source::Spk(Vec::new()), JplRelease::De442).delta_t_seconds(date);
+    assert_ne!(adjusted, unadjusted);
+    for alias in ["unadjusted", "de442"] {
+        assert!(register_tidal_acceleration(alias, 0.0).is_err());
+        legacy.set_tidal_acceleration(alias).unwrap();
+        assert_eq!(legacy.delta_t_seconds(date), unadjusted);
+        assert_eq!(legacy.release(), JplRelease::De441);
+    }
+    legacy.reset_tidal_acceleration();
+    assert_eq!(legacy.delta_t_seconds(date), adjusted);
+}
+
+#[test]
+fn selecting_a_tide_is_per_instance_and_survives_source_switches() {
+    let temp = Temp::new();
+    let start = 2_451_545.0;
+    let t = jd(start);
+    let file = temp.0.join("a.opm2");
+    fs::write(&file, orbit_bytes(start, 0, 10, 0, [40, 60])).unwrap();
+    let a = "test_instance_tide_a";
+    let b = "test_instance_tide_b";
+    for id in [a, b] {
+        load_with_options(&file, FileType::Opm2, LoadOptions { id: Some(id) }).unwrap();
+    }
+    set_source_tidal_acceleration(a, "de431").unwrap();
+    set_source_tidal_acceleration(b, "de441").unwrap();
+    register_tidal_acceleration("test_instance_tide_custom", -25.88).unwrap();
+    let mut first = Ephemeris::from_source(a).unwrap();
+    let mut second = Ephemeris::from_source(a).unwrap();
+    assert_eq!(first.lunar_tidal_acceleration(), -25.80);
+    first
+        .set_tidal_acceleration("test_instance_tide_custom")
+        .unwrap();
+    let date = jd(2_000_000.0);
+    let overridden = first.delta_t_seconds(date);
+    assert_ne!(overridden, second.delta_t_seconds(date));
+    assert_eq!(second.lunar_tidal_acceleration(), -25.80);
+    first.set_default(b).unwrap();
+    assert_eq!(first.delta_t_seconds(date), overridden);
+    assert_eq!(
+        first.state_tdb_jd(10, 0, t).unwrap().position_km,
+        second.state_tdb_jd(10, 0, t).unwrap().position_km,
+    );
+    assert!(matches!(
+        first.set_tidal_acceleration("test_instance_tide_missing"),
+        Err(Error::UnknownTidalAcceleration(_))
+    ));
+    assert_eq!(first.delta_t_seconds(date), overridden);
+    // Reset follows the active snapshot, not a later registry update.
+    set_source_tidal_acceleration(b, "de200").unwrap();
+    first.reset_tidal_acceleration();
+    assert_eq!(first.lunar_tidal_acceleration(), -25.936);
+    first.set_default(b).unwrap();
+    assert_eq!(first.lunar_tidal_acceleration(), -23.8946);
+}
+
+#[test]
 fn a_mapped_tsc1_mount_works_without_orbits_and_never_searches_other_catalogs() {
     let temp = Temp::new();
     let path = temp.0.join("bright.tsc1");

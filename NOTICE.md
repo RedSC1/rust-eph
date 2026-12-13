@@ -21,6 +21,11 @@ DE441 time preset and split-epoch SPK evaluation.
 - The apparent-position test oracle links to Taiyin only for verification.
   The Rust runtime does not link against Taiyin or Swiss Ephemeris.
 
+The full geocentric TT/TDB option ports Taiyin's `src/time.cpp` Fairhead
+series, adapted from ERFA's `dtdb` (NumFOCUS Foundation); the applicable
+notice is in `ERFA-LICENSE`. The optional multi-body deflection and Shapiro
+delay calculations follow Taiyin's `src/corrections.cpp`.
+
 The Rust frame rotations and tables follow Taiyin's `src/coordinates.cpp`
 and `src/internal/coordinate_model_data.cpp`. The underlying references are
 [Vondrák, Capitaine & Wallace (2011)](https://doi.org/10.1051/0004-6361/201117274),

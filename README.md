@@ -146,9 +146,10 @@ let spica = eph.star("角宿一")?;
 `load(path, format)` uses `opm2`, `spk`, or `tsc1` as its group ID. Use
 `load_with_options` to give mounts a common name, or to keep editions under
 separate names. A live instance uses a snapshot. `set_default(id)` selects the
-latest snapshot without changing this instance's orientation or UTC settings
-or discarding cached file segments. `state_from(id, target, center, tdb)` selects
-a group just for a geometric TDB query, without changing the default.
+latest snapshot without changing this instance's orientation, UTC settings
+or tidal override, or discarding cached file segments.
+`state_from(id, target, center, tdb)` selects a group just for a geometric TDB
+query, without changing the default.
 
 Use `Ephemeris::new` only if you want to set multiple options at construction:
 
@@ -163,15 +164,52 @@ let mut eph = Ephemeris::new("opm2_de442", EphemerisOptions {
 # Ok::<(), rust_eph::Error>(())
 ```
 
-The historical ΔT convention belongs to a source group, not an individual
-mount. `set_source_tidal_acceleration(id, "de441")` uses the built-in DE441
-preset; `de442` is the existing unadjusted baseline. To reuse a custom value
-across groups, first call `register_tidal_acceleration("my_tide", -25.8)` (in
-arcseconds per century squared) and assign it by name. An already open
-instance keeps its previous profile until `set_default` is called.
+The historical ΔT default belongs to a source group, not an individual
+mount. `set_source_tidal_acceleration(id, "de441")` assigns that group's
+default. Already-open instances keep their existing source snapshot until
+they reselect it with `set_default`. To override the current instance only:
+
+```rust
+use rust_eph::{register_tidal_acceleration, Ephemeris};
+
+let mut eph = Ephemeris::from_source("opm2_de442")?; // already registered
+eph.set_tidal_acceleration("de431")?;
+register_tidal_acceleration("my_tide", -25.88)?;  // register once
+eph.set_tidal_acceleration("my_tide")?;
+eph.set_default("spk_de441")?;                    // the override is still active
+eph.reset_tidal_acceleration();                   // follow the current source
+# Ok::<(), rust_eph::Error>(())
+```
+
+Built-in presets use the same reference values as Taiyin, in arcseconds per
+Julian century squared:
+
+| Preset | Reference acceleration |
+| --- | ---: |
+| `de200` | −23.8946 |
+| `de245` | −25.625 |
+| `de403`, `de404` | −25.580 |
+| `de405`, `de406` | −25.826 |
+| `de421`, `de422` | −25.85 |
+| `de430` | −25.82 |
+| `de431` | −25.80 |
+| `de441` | −25.936 |
+| `unadjusted`, `de442` (compatibility alias) | No correction |
+
+These names select a time convention only. They do not infer a file's
+release, add reader support for earlier DE releases, or change planetary
+or lunar coefficients. An unconfigured named group still uses the
+unadjusted baseline. Explicit DE441 and DE442 file constructors retain their
+previous defaults. Presets are resolved during configuration; queries do
+not consult the registry. None of these settings changes values from 1953
+onward or affects precise EOP conversion.
 
 - **OPM2 directories:** if `index.opc` exists, it is read as an OPM2 descriptor
-  index, with no directory scan. Otherwise, use `sun/full.opm2` for an
+  index, with no directory scan. The indexed Taiyin asteroid bundles can
+  be mounted at their package root alongside a major-body mount in the same
+  group. Look up an asteroid by its NAIF ID, e.g. `2_000_001` for Ceres.
+  The index only describes the existing coefficients and coverage; it does not
+  add coverage or change the group's time model. Otherwise, use `sun/full.opm2` for an
   unsharded target (or the current `sun.opm2` layout). For a sharded target
   use `sun/<bucket>.opm2`, where the signed bucket is
   `floor(TDB Julian day / 219150)`. Real file coverage wins at cuts;
@@ -295,9 +333,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   correction) and IAU 2000B nutation. The selected Earth orientation model is
   evaluated at reception TT, not at the light-time-shifted emission TDB.
   Both frame rotations are reused at the same TT within one instance.
-  The position calls do not compute rates. No Shapiro delay or refraction
-  is provided. The short Taiyin TT/TDB model is an approximation, not a
-  time ephemeris.
+  The position calls do not compute rates. The default is still the short
+  periodic TT/TDB model and solar deflection only, with no Shapiro delay or
+  atmospheric refraction.
 - `delta_t_seconds(ut1)` estimates TT−UT1. The DE441 preset adjusts the
   ancient parabola from −26.0 and the historical spline from −25.82 to
   −25.936 arcsec/century². The two adjusted pieces join smoothly at the
@@ -310,6 +348,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   fractional precision matters. The inverse may return an error at tiny jumps
   in the rounded historical spline. No alternate model is selected if a
   conversion fails, or if the reception or emission epoch is outside the BSP.
+
+### Optional time and apparent-position corrections
+
+```rust
+use rust_eph::{ApparentCorrections, ApparentFrame, Deflector, TdbModel};
+
+eph.set_tdb_model(TdbModel::SofaFull); // full geocentric Fairhead series
+let tdb = rust_eph::tt_to_tdb(tt, TdbModel::SofaFull)?;
+let recovered_tt = rust_eph::tdb_to_tt(tdb, TdbModel::SofaFull)?;
+
+let deflectors = [
+    Deflector::SUN,
+    Deflector {
+        body_id: 5, // Jupiter barycenter, as represented in the major-body bundle
+        schwarzschild_radius_km: 0.002819,
+        deflection_limit: 1e-9,
+    },
+];
+let moon = eph.apparent_tt_with_corrections(
+    301, tt, ApparentFrame::TrueEquatorOfDate,
+    ApparentCorrections { deflectors: &deflectors, shapiro_delay: true },
+)?;
+```
+
+`SofaFull` is the full geocentric series, not a numerical time ephemeris or
+a site-dependent TT/TDB model. The instance setting also applies to
+TT-to-TDB conversion inside queries. The deflector list is per call, is
+applied in order, and requires coverage for each active body; no model is
+substituted on failure. The correction-enabled calls return positions only
+and do not change the algorithms or correction settings of event searches
+or analytical rates. They also support body observers and topocentric sites.
+
+For direct horizontal positions, use
+`eph.horizontal_at_with_refraction(target, ut1, tt, site, model)?` or call
+`.with_refraction(model)?` on an unrefracted `HorizontalPosition` (including
+fixed stars and TKC1 targets). This changes altitude only. Do not apply it a
+second time to the same result. Existing rise/set functions have their own
+refraction option.
 
 ### Apparent positions from another body
 
@@ -427,8 +503,10 @@ RUST_EPH_TIME_SCALES_ORACLE=/tmp/rust-eph-time-oracle \
 Use the `all` series for this test: it covers dates from 1973. On a leap day,
 the test deliberately checks the difference caused by Taiyin's raw DUT1
 interpolation instead of treating it as the reference.
-For the estimate comparison the oracle explicitly selects Taiyin's DE441
-ΔT model for the DE441 preset and the unadjusted model for DE442.
+The UTC estimate comparison selects Taiyin's DE441 ΔT model for DE441 and
+the unadjusted model for DE442. The direct split-UT1 comparison checks all
+the named tidal presets against Taiyin, including the ancient and annual-table
+joins.
 
 ### Geocentric apparent longitude rate
 

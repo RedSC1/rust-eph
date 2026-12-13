@@ -265,7 +265,18 @@ fn four_refraction_models_match_taiyin_on_opm2() {
     let mut formula_max = 0.0_f64;
     for &(m, path, alt) in &angles {
         let cpp: f64 = lines.next().unwrap().parse().unwrap();
-        let rust = m.apparent(alt, path);
+        let rust = match path {
+            RefractionPath::ObservedCenter => crate::HorizontalPosition {
+                azimuth_rad: Some(0.0),
+                altitude_rad: alt,
+                distance_km: 1.0,
+                light_time_seconds: 0.0,
+            }
+            .with_refraction(m)
+            .unwrap()
+            .altitude_rad,
+            RefractionPath::Visibility => m.apparent(alt, path),
+        };
         let diff = (rust - cpp).abs();
         assert!(
             diff < 5e-12,

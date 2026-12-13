@@ -199,7 +199,7 @@ impl Ephemeris {
         frame: ApparentFrame,
         offset: Option<State>,
     ) -> Result<FramedApparentPosition, Error> {
-        let tdb = tdb_from_tt(tt);
+        let tdb = tdb_from_tt(tt, self.tdb_model);
         let barycentric = star.state_at_epoch(tdb)?;
         let mut observer = self.state_at_epoch(EARTH, SSB, tdb)?;
         if let Some(offset) = offset {

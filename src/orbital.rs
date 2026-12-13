@@ -548,7 +548,7 @@ impl Ephemeris {
         tt: JulianDate,
     ) -> Result<Sample, Error> {
         let (state, acc) =
-            self.state_at_epoch_with_derivatives::<true>(body, model.center, tdb_from_tt(tt))?;
+            self.state_at_epoch_with_derivatives::<true>(body, model.center, tdb_from_tt(tt, self.tdb_model))?;
         Sample::new(
             state.position_km.map(|x| x / AU_KM),
             state.velocity_km_s.map(|x| x * (DAY / AU_KM)),

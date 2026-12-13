@@ -161,7 +161,7 @@ impl Ephemeris {
         place: OccultationPlace,
     ) -> Result<[OccultationAngles; 2], Error> {
         let tt = self.ut1_to_tt(ut1)?;
-        let reception = tdb_from_tt(tt);
+        let reception = tdb_from_tt(tt, self.tdb_model);
         let (stellar, target_id) = match target {
             Target::Star(star) => (Some(star.state_at_epoch(reception)?), None),
             Target::Body { id, .. } => (None, Some(id)),

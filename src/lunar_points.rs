@@ -138,7 +138,7 @@ impl Ephemeris {
     ) -> Result<(f64, f64), Error> {
         let (longitude, latitude) = match point {
             LunarPoint::TrueAscendingNode | LunarPoint::TrueDescendingNode => {
-                let state = self.state_at_epoch(MOON, EARTH, tdb_from_tt(tt))?;
+                let state = self.state_at_epoch(MOON, EARTH, tdb_from_tt(tt, self.tdb_model))?;
                 // Rotate the physical orbital normal, not the derivative of
                 // coordinates in the moving ecliptic frame.
                 let normal = cross(state.position_km, state.velocity_km_s);

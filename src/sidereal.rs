@@ -514,7 +514,7 @@ impl Ephemeris {
         model: PrecessionModel,
         anchor: StellarAnchor,
     ) -> Result<f64, Error> {
-        let reception = tdb_from_tt(tt);
+        let reception = tdb_from_tt(tt, self.tdb_model);
         let earth = self.state_at_epoch(399, 0, reception)?;
         let sun = self.state_at_epoch(10, 0, reception)?;
         let elapsed_seconds =

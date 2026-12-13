@@ -7,12 +7,14 @@
 
 #include <iomanip>
 #include <iostream>
+#include <string>
 
 using namespace taiyin;
 using namespace taiyin::runtime;
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 1;
+    const bool corrections = argc == 3 && std::string(argv[2]) == "--relativity";
+    if (argc != 2 && !corrections) return 1;
     const char* paths[] = {argv[1]};
     EphemerisRuntimeConfig config;
     config.source_paths = paths;
@@ -34,12 +36,25 @@ int main(int argc, char** argv) {
     ctx.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
     const int frames[] = {TAIYIN_APPARENT_FRAME_ICRF, TAIYIN_APPARENT_FRAME_TRUE_EQUATOR_OF_DATE,
                          TAIYIN_APPARENT_FRAME_TRUE_ECLIPTIC_OF_DATE};
+    // NativeCalcContext borrows this array for each calculation.
+    ApparentDeflector deflectors[] = {*native_solar_deflector(), ApparentDeflector()};
+    deflectors[1].body_id = 5;
+    deflectors[1].schwarzschild_radius_au = 2.819e-3 / TAIYIN_AU_KM;
+    deflectors[1].limit = 1e-9;
+    if (corrections
+        && native_context_set_deflectors(&ctx, deflectors, 2, 0) != TAIYIN_STATUS_OK) return 9;
 
     std::cout << std::setprecision(17);
     int target, observer, frame;
     int64_t day;
     double fraction;
     while (std::cin >> target >> observer >> frame >> day >> fraction) {
+        if (corrections) {
+            int shapiro;
+            if (!(std::cin >> shapiro)) return 8;
+            if ((shapiro ? native_context_enable_shapiro_delay(&ctx, 0)
+                         : native_context_disable_shapiro_delay(&ctx)) != TAIYIN_STATUS_OK) return 9;
+        }
         if (frame < 0 || frame >= 3
             || native_context_set_geocentric_observer(&ctx, observer, TAIYIN_BODY_SSB) != TAIYIN_STATUS_OK) return 4;
         ctx.apparent_options.output_frame_id = frames[frame];
