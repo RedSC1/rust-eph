@@ -926,11 +926,13 @@ circular lunar limb and the ephemeris already loaded by the caller.
 
 For an explicitly selected eclipse, `solve_local_solar_eclipse_tt_with_limb`
 and `solve_local_solar_eclipse_ut1_with_limb` accept a `&LunarLimbModel` after
-the observer. They refine the local maximum time and contacts. Annular
+the observer. The model determines the contacts and eclipse kind. Annular
 inner contacts use the limb opposite the Sun; the outer contacts and total
-inner contacts use the limb facing the Sun. The reported magnitude,
-obscuration and kind still use smooth discs at the refined maximum, as in
-Taiyin. `search_next_local_solar_eclipse_tt_with_limb` and its UT1 variant
+inner contacts use the limb facing the Sun. The reported maximum, magnitude
+and obscuration use smooth discs. If the smooth-disc maximum falls outside
+the TLL1 contacts of a grazing eclipse, the directional-overlap maximum is
+reported instead, and the smooth-disc metrics are evaluated at that time.
+`search_next_local_solar_eclipse_tt_with_limb` and its UT1 variant
 also take a `LocalEclipseVisibilityOptions`: you can include events below
 the horizon, or keep only the visible ones. Visibility clips the corrected
 contact times; the horizon crossing itself is unchanged.
@@ -983,8 +985,8 @@ solve when it can, and a bracketed search for difficult crossings, including
 at high latitudes. If the geometric maximum is below the horizon, the visible
 maximum can be at sunrise or sunset. Hidden contacts are `None` in
 `visible_contacts`; `geometric` keeps their original times. Missing ephemeris
-data is an error, not a fallback. The local API does not apply polar-motion,
-LOD, or irregular lunar limb corrections.
+data is an error, not a fallback. These calls do not apply polar-motion or LOD
+corrections. Use the explicit `_with_limb` overloads above for TLL1 contacts.
 
 ## Tropical houses
 

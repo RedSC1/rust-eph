@@ -66,6 +66,7 @@ pub struct LunarLimbModel {
     angle: Axis,
     reference_radius_m: f64,
     offset_scale_m: f64,
+    offset_limits: [i16; 2],
 }
 
 impl LunarLimbModel {
@@ -124,6 +125,13 @@ impl LunarLimbModel {
         if u64(40) != payload_size as u64 || payload_size > bytes.len() - payload_offset {
             return Err(Error::InvalidTll1("incorrect or truncated grid size"));
         }
+        // Trilinear interpolation stays inside the extrema of its vertices.
+        // Compute these once, not for every local eclipse search.
+        let mut offset_limits = [i16::MAX, i16::MIN];
+        for bytes in bytes[payload_offset..payload_offset + payload_size].chunks_exact(2) {
+            let value = i16::from_le_bytes([bytes[0], bytes[1]]);
+            offset_limits = [offset_limits[0].min(value), offset_limits[1].max(value)];
+        }
         Ok(Self {
             bytes,
             payload_offset,
@@ -132,6 +140,7 @@ impl LunarLimbModel {
             angle,
             reference_radius_m,
             offset_scale_m,
+            offset_limits,
         })
     }
 
@@ -170,6 +179,16 @@ impl LunarLimbModel {
 
     pub(crate) fn maximum_representable_radius_m(&self) -> f64 {
         self.reference_radius_m + f64::from(i16::MAX) * self.offset_scale_m
+    }
+
+    pub(crate) fn radius_bounds_km(&self) -> [f64; 2] {
+        self.offset_limits.map(|offset| {
+            (self.reference_radius_m + f64::from(offset) * self.offset_scale_m) / 1000.0
+        })
+    }
+
+    pub(crate) fn position_angle_step_deg(&self) -> f64 {
+        self.angle.step
     }
 }
 

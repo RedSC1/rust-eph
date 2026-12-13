@@ -1,6 +1,7 @@
 //! Taiyin's local geometric eclipse solver (circular lunar limb by default).
 pub(super) mod besselian;
 mod horizon;
+mod profiled;
 mod search;
 
 pub use search::{
@@ -402,6 +403,24 @@ struct LocalPeak {
     magnitude: f64,
     obscuration: f64,
     altitude: f64,
+    profiled_contacts: Option<LocalSolarEclipseContacts>,
+}
+
+impl LocalPeak {
+    fn with_contacts(&self, contacts: LocalSolarEclipseContacts) -> LocalSolarEclipse {
+        LocalSolarEclipse {
+            kind: self.kind,
+            maximum: self.maximum,
+            magnitude: self.magnitude,
+            obscuration: self.obscuration,
+            sun_altitude_rad: self.altitude,
+            contacts,
+            central_duration_seconds: contacts
+                .c2
+                .zip(contacts.c3)
+                .map(|(a, b)| days_from(b, a) * DAY),
+        }
+    }
 }
 
 fn refine_peak(
@@ -410,11 +429,21 @@ fn refine_peak(
     seed: JulianDate,
     limb: Option<&LunarLimbModel>,
 ) -> Result<Option<LocalPeak>, Error> {
-    let maximum = refine_maximum(seed, |tt| {
-        Ok(contact_geometry(eph, site, tt, false, limb)?.overlap_magnitude())
-    })?;
-    // Taiyin uses the topographic margin for the maximum time but reports
-    // magnitude, obscuration and kind from smooth discs at that time.
+    let maximum = refine_maximum(seed, |tt| Ok(geometry(eph, site, tt)?.overlap_magnitude()))?;
+    if let Some(limb) = limb {
+        let Some((maximum, kind, contacts)) = profiled::solve(eph, site, maximum, limb)? else {
+            return Ok(None);
+        };
+        let g = geometry(eph, site, maximum)?;
+        return Ok(Some(LocalPeak {
+            kind,
+            maximum,
+            magnitude: g.magnitude().max(0.0),
+            obscuration: g.obscuration(),
+            altitude: g.altitude(site.lat),
+            profiled_contacts: Some(contacts),
+        }));
+    }
     let peak = geometry(eph, site, maximum)?;
     let magnitude = peak.magnitude();
     if magnitude <= 0.0 {
@@ -449,6 +478,7 @@ fn refine_peak(
         magnitude,
         obscuration: peak.obscuration(),
         altitude: peak.altitude(site.lat),
+        profiled_contacts: None,
     }))
 }
 
@@ -533,11 +563,10 @@ fn complete_contacts(
     site: &Site,
     peak: &LocalPeak,
     polynomial: &Polynomial,
-    limb: Option<&LunarLimbModel>,
 ) -> Result<LocalSolarEclipse, Error> {
     let mut solve_pair = |inner| {
         let (before, after) = polynomial.contact_seeds(site.besselian(), peak.maximum, inner)?;
-        let mut scalar = |tt| Ok(contact_geometry(eph, site, tt, inner, limb)?.contact(inner));
+        let mut scalar = |tt| Ok(geometry(eph, site, tt)?.contact(inner));
         let before = refine_contact(before, inner, &mut scalar)?;
         let after = refine_contact(after, inner, &mut scalar)?;
         Ok::<_, Error>((before, after))
@@ -549,20 +578,12 @@ fn complete_contacts(
         let (c2, c3) = solve_pair(true)?;
         (c3 >= c2).then_some((c2, c3))
     };
-    Ok(LocalSolarEclipse {
-        kind: peak.kind,
-        maximum: peak.maximum,
-        magnitude: peak.magnitude,
-        obscuration: peak.obscuration,
-        sun_altitude_rad: peak.altitude,
-        contacts: LocalSolarEclipseContacts {
-            c1,
-            c2: inner.map(|(c2, _)| c2),
-            c3: inner.map(|(_, c3)| c3),
-            c4,
-        },
-        central_duration_seconds: inner.map(|(c2, c3)| days_from(c3, c2) * DAY),
-    })
+    Ok(peak.with_contacts(LocalSolarEclipseContacts {
+        c1,
+        c2: inner.map(|(c2, _)| c2),
+        c3: inner.map(|(_, c3)| c3),
+        c4,
+    }))
 }
 
 impl Ephemeris {
@@ -626,6 +647,9 @@ impl Ephemeris {
         let Some(peak) = refine_peak(self, &site, local_seed, limb)? else {
             return Ok(None);
         };
+        if let Some(contacts) = peak.profiled_contacts {
+            return Ok(Some(peak.with_contacts(contacts)));
+        }
 
         // The fixed-event C++ path rebuilds this same polynomial at maximum
         // for the outer and inner pairs, using the same correction series.
@@ -635,7 +659,7 @@ impl Ephemeris {
                 Ok((series.at(tt)?, gast_at(series.eph, tt)?))
             })?
         };
-        complete_contacts(self, &site, &peak, &contacts, limb).map(Some)
+        complete_contacts(self, &site, &peak, &contacts).map(Some)
     }
 
     /// Same geometric solve as [`Self::solve_local_solar_eclipse_tt`], with
@@ -667,8 +691,11 @@ impl Ephemeris {
     }
 
     /// As [`Self::solve_local_solar_eclipse_tt`], using an explicit TLL1
-    /// model to refine the maximum time and contacts. The reported kind,
-    /// magnitude and obscuration still use smooth discs at the new maximum.
+    /// model for the contacts and eclipse kind. The maximum uses smooth
+    /// discs unless it falls outside the TLL1 eclipse, in which case the
+    /// maximum directional overlap is used. C2/C3 delimit one contiguous
+    /// central interval when the terrain causes several. Magnitude and
+    /// obscuration still use smooth discs at the reported time.
     /// Model coverage errors are not retried with a circular limb.
     pub fn solve_local_solar_eclipse_tt_with_limb(
         &mut self,

@@ -356,6 +356,7 @@ mod tests {
             magnitude: 0.9,
             altitude: -0.01,
             obscuration: 0.8,
+            profiled_contacts: None,
         };
         assert_eq!(
             visible_maximum(horizon, &peak, 0.7, 0.6),
@@ -460,13 +461,15 @@ impl Ephemeris {
             // Match the final C++ contact pass: new ±6 h correction grid
             // centered on the refined maximum, then its quadratic seed.
             let peak_tt = peak.maximum;
-            let seed_poly = {
+            let geometric = if let Some(contacts) = peak.profiled_contacts {
+                peak.with_contacts(contacts)
+            } else {
                 let mut series = CorrectionSeries::with_sample_radius(self, peak_tt, 2)?;
-                Polynomial::fit_for_search(peak_tt, |tt| {
+                let seed_poly = Polynomial::fit_for_search(peak_tt, |tt| {
                     Ok((series.at(tt)?, gast_at(series.eph, tt)?))
-                })?
+                })?;
+                complete_contacts(self, &site, &peak, &seed_poly)?
             };
-            let geometric = complete_contacts(self, &site, &peak, &seed_poly, limb)?;
             let c = geometric.contacts;
             let c1_alt = geometry(self, &site, c.c1)?.altitude(site.lat);
             let c4_alt = geometry(self, &site, c.c4)?.altitude(site.lat);
@@ -623,7 +626,8 @@ impl Ephemeris {
     }
 
     /// As [`Self::search_next_local_solar_eclipse_tt_with_options`], with an
-    /// explicit TLL1 model for the maximum and contacts. Horizon crossings
+    /// explicit TLL1 model for the contacts and eclipse kind. The maximum
+    /// follows [`Self::solve_local_solar_eclipse_tt_with_limb`]. Horizon crossings
     /// and the reported magnitude at sunrise/sunset retain the same model.
     pub fn search_next_local_solar_eclipse_tt_with_limb(
         &mut self,

@@ -343,6 +343,33 @@ fn local_solar_topographic_contacts_match_taiyin() {
         ),
         ("Exmouth", 2_460_054.68, 114.13, -21.94, 15.0, Total, true),
         (
+            "2013 penumbra edge",
+            2_456_600.03,
+            1.890748209487,
+            43.433276516731,
+            0.0,
+            Partial,
+            false,
+        ),
+        (
+            "2013 totality edge",
+            2_456_600.03,
+            -11.601539,
+            3.744735,
+            0.0,
+            Total,
+            false,
+        ),
+        (
+            "2023 totality edge",
+            2_460_054.68,
+            125.612050761211,
+            -9.422328859377,
+            0.0,
+            Total,
+            false,
+        ),
+        (
             "London",
             2_460_409.263,
             -0.1276,
@@ -394,9 +421,16 @@ fn local_solar_topographic_contacts_match_taiyin() {
         let peak_delta = date_diff(Some(e.maximum), start, r[2]);
         max_diff = max_diff.max(peak_delta);
         assert!(
-            peak_delta < 0.05,
+            peak_delta < 0.002,
             "{name}: maximum difference {peak_delta} s"
         );
+        assert!(
+            e.contacts.c1 < e.maximum && e.maximum < e.contacts.c4,
+            "{name}"
+        );
+        if e.contacts.c1 < smooth.maximum && smooth.maximum < e.contacts.c4 {
+            assert_eq!(e.maximum, smooth.maximum, "{name}");
+        }
         let mut inner_shift = 0.0_f64;
         for (i, (t, expected)) in [
             Some(e.contacts.c1),
@@ -410,7 +444,7 @@ fn local_solar_topographic_contacts_match_taiyin() {
         {
             let dt = date_diff(t, start, expected);
             contact_diff = contact_diff.max(dt);
-            assert!(dt < 0.002, "{name} C{} difference {dt} s", i + 1);
+            assert!(dt < 0.0003, "{name} C{} difference {dt} s", i + 1);
             if i == 1 || i == 2 {
                 let smooth_t = if i == 1 {
                     smooth.contacts.c2
@@ -426,6 +460,16 @@ fn local_solar_topographic_contacts_match_taiyin() {
             assert!(
                 inner_shift > 0.1,
                 "annular inner contacts must use the opposite limb"
+            );
+        }
+        if name == "2023 totality edge" {
+            let (c2, c3) = e.contacts.c2.zip(e.contacts.c3).unwrap();
+            assert!(e.contacts.c1 < c2 && c2 < c3 && c3 < e.contacts.c4);
+            assert!(c3.seconds_since(c2) < 2.0);
+            let (smooth_c2, smooth_c3) = smooth.contacts.c2.zip(smooth.contacts.c3).unwrap();
+            assert!(
+                (smooth_c3.seconds_since(smooth_c2) - c3.seconds_since(c2)).abs() > 0.1,
+                "the short central phase must use the terrain, not the smooth-disc contacts"
             );
         }
         assert!((e.magnitude - r[7]).abs() < 1e-6, "{name}");

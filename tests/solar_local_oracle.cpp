@@ -180,11 +180,11 @@ int main(int argc, char** argv) {
                     false, &possible, &cpp_seed, nullptr) != TAIYIN_STATUS_OK || !possible) return 19;
             std::cout << (cpp_seed - seed) * 86400.0;
             for (const auto& local_seed : {cpp_seed, rust_seed}) {
-                LocalSolarEclipseResult out{};
-                if (solve_local_solar_eclipse_at_tt_with_besselian_seed(&context, local_seed,
-                    lon, lat, height, flags, local_seed, nullptr, nullptr, false, &out, nullptr)
-                    != TAIYIN_STATUS_OK) return 20;
-                std::cout << ' ' << (out.maximum_jd_tt - seed) * 86400.0;
+                auto peak = local_seed;
+                if (refine_local_magnitude_maximum(&context, &peak, flags,
+                    lon * TAIYIN_PI / 180.0, lat * TAIYIN_PI / 180.0, height,
+                    1.0 / 96.0, 10, nullptr) != TAIYIN_STATUS_OK) return 20;
+                std::cout << ' ' << (peak - seed) * 86400.0;
             }
             for (int iterations = 1; iterations <= 10; ++iterations) {
                 auto peak = rust_seed;
