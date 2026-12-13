@@ -1,9 +1,11 @@
 //! OPM2 v1 reader and position/velocity evaluator.
 //! Formulae and subdivision follow Taiyin's src/opm2.cpp (Apache-2.0).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
+use crate::file_store::{next_file_id, Access, Backing};
 use crate::{Error, JplRelease, JulianDate, State};
 
 const DAY: f64 = 86_400.0;
@@ -13,6 +15,40 @@ const EARTH_MOON_MASS_RATIO: f64 = 81.300_568_221_497_22;
 const BAD: Error = Error::InvalidOpm2("invalid or truncated section");
 type Vec3 = [f64; 3];
 type Sections<'a> = BTreeMap<[u8; 4], &'a [u8]>;
+
+enum Image {
+    Mapped(Arc<Backing>),
+    Bytes(Vec<u8>),
+}
+
+impl Image {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Mapped(file) => file.mapping().expect("mapped OPM2 image"),
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SegmentCache(VecDeque<((u64, usize), Vec<f64>)>);
+
+impl SegmentCache {
+    fn coefficients(&mut self, file: &File, segment: usize) -> Result<&[f64], Error> {
+        let key = (file.id, segment);
+        if let Some(index) = self.0.iter().position(|(id, _)| *id == key) {
+            let hit = self.0.remove(index).unwrap();
+            self.0.push_back(hit);
+        } else {
+            let coefficients = file.decode_segment(segment)?;
+            if self.0.len() == 32 {
+                self.0.pop_front();
+            }
+            self.0.push_back((key, coefficients));
+        }
+        Ok(&self.0.back().unwrap().1)
+    }
+}
 
 fn bytes<const N: usize>(data: &[u8], i: usize) -> Result<[u8; N], Error> {
     data.get(i..i.checked_add(N).ok_or(BAD)?)
@@ -113,12 +149,18 @@ impl<'a> Bits<'a> {
     }
 }
 
-fn coefficients(
+struct Packed {
+    start: usize,
+    terms: Vec<(usize, u32)>,
+    steps: Vec<f64>,
+    reference: Option<Vec<f64>>,
+}
+
+fn packed_layout(
     payload: &[u8],
     steps: &[f64],
-    reference: Option<&[f64]>,
     segments: usize,
-) -> Result<Vec<f64>, Error> {
+) -> Result<Vec<(usize, u32)>, Error> {
     let count = steps.len();
     if u16_at(payload, 0)? != 3
         || u16_at(payload, 2)? as usize != count
@@ -155,31 +197,17 @@ fn coefficients(
     {
         return Err(BAD);
     }
-    let len = (3 * count).checked_mul(segments).ok_or(BAD)?;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(len)
-        .map_err(|_| Error::InvalidOpm2("coefficient allocation failed"))?;
-    output.resize(len, 0.0);
+    let mut output = Vec::with_capacity(3 * count);
     let mut start = 0;
     for axis in 0..3 {
-        let end = start + lengths[axis];
-        let mut reader = Bits::new(&packed[start..end]);
-        // Disk order is axis / coefficient / segment. Keep the same
-        // per-segment layout as the C++ evaluator after decoding. Store the
-        // doubles directly instead of reconstructing the same coefficients
-        // at every epoch. The multiply and reference addition stay separate.
-        for (term, &step) in steps.iter().enumerate() {
-            let width = widths[axis * count + term].into();
-            for segment in 0..segments {
-                let delta = reader.signed(width)? as f64 * step;
-                output[(segment * 3 + axis) * count + term] = match reference {
-                    Some(base) => base[axis * count + term] + delta,
-                    None => delta,
-                };
-            }
+        let mut bit = (packed_start + start).checked_mul(8).ok_or(BAD)?;
+        for &width in &widths[axis * count..(axis + 1) * count] {
+            output.push((bit, u32::from(width)));
+            bit = bit
+                .checked_add(usize::from(width).checked_mul(segments).ok_or(BAD)?)
+                .ok_or(BAD)?;
         }
-        start = end;
+        start += lengths[axis];
     }
     Ok(output)
 }
@@ -264,11 +292,12 @@ fn days_from(t: JulianDate, start: JulianDate) -> f64 {
     ((day - a) as f64 + frac) - b
 }
 
-struct File {
-    target: i32,
-    center: i32,
+pub(crate) struct File {
+    id: u64,
+    pub target: i32,
+    pub center: i32,
     starts: Vec<JulianDate>,
-    coverage: (JulianDate, JulianDate),
+    pub coverage: (JulianDate, JulianDate),
     first_index: i64,
     origin: JulianDate,
     origin_jd: f64,
@@ -277,23 +306,41 @@ struct File {
     domain_days: f64,
     frame_mid: (f64, f64),
     terms_per_axis: usize,
-    coefficients: Vec<f64>,
+    image: Image,
+    packed: Packed,
     model: Model,
 }
 
 impl File {
+    pub fn open(path: &Path, release: Option<JplRelease>, access: Access) -> Result<Self, Error> {
+        let backing = Backing::open(path, access)?;
+        let image = if backing.mapping().is_some() {
+            Image::Mapped(backing)
+        } else {
+            let len = usize::try_from(backing.len()).map_err(|_| BAD)?;
+            Image::Bytes(backing.bytes(0, len)?.into_owned())
+        };
+        Self::parse_image(image, release)
+    }
+
+    #[cfg(test)]
     fn parse(raw: &[u8], release: JplRelease) -> Result<Self, Error> {
+        Self::parse_image(Image::Bytes(raw.to_vec()), Some(release))
+    }
+
+    fn parse_image(image: Image, release: Option<JplRelease>) -> Result<Self, Error> {
+        let raw = image.bytes();
         let (source, sections) = read_sections(raw)?;
         match (source, release) {
             // The original DE441-derived product used an unassigned id (0).
-            (0 | 1, JplRelease::De441) | (2, JplRelease::De442) => {}
-            (0 | 1, JplRelease::De442) => {
+            (_, None) | (0 | 1, Some(JplRelease::De441)) | (2, Some(JplRelease::De442)) => {}
+            (0 | 1, Some(JplRelease::De442)) => {
                 return Err(Error::UnsupportedOpm2(
                     "DE441 source with DE442 preset",
                     source,
                 ));
             }
-            (2, JplRelease::De441) => {
+            (2, Some(JplRelease::De441)) => {
                 return Err(Error::UnsupportedOpm2(
                     "DE442 source with DE441 preset",
                     source,
@@ -364,7 +411,13 @@ impl File {
             return Err(BAD);
         }
         let (model, reference) = Model::parse(u32_at(ephe, 16)?, get(b"MODL")?, count)?;
-        let coefficients = coefficients(get(b"RCOF")?, &steps, reference.as_deref(), segments)?;
+        let rcof = get(b"RCOF")?;
+        let packed = Packed {
+            start: rcof.as_ptr() as usize - raw.as_ptr() as usize,
+            terms: packed_layout(rcof, &steps, segments)?,
+            steps,
+            reference,
+        };
         // Match the contracted GRID arithmetic of the C++ reference.
         // A separately rounded multiplication shifts the Mercury grid
         // by tens of microseconds at remote dates.
@@ -396,6 +449,7 @@ impl File {
             return Err(BAD);
         }
         Ok(Self {
+            id: next_file_id(),
             target,
             center,
             starts,
@@ -408,12 +462,13 @@ impl File {
             domain_days,
             frame_mid,
             terms_per_axis: count,
-            coefficients,
+            image,
+            packed,
             model,
         })
     }
 
-    fn covers(&self, t: JulianDate) -> bool {
+    pub fn covers(&self, t: JulianDate) -> bool {
         self.coverage.0 <= t && t <= self.coverage.1
     }
 
@@ -440,15 +495,48 @@ impl File {
         {
             Ok(candidate)
         } else {
-            Ok(self.starts.partition_point(|&start| start <= t).saturating_sub(1))
+            Ok(self
+                .starts
+                .partition_point(|&start| start <= t)
+                .saturating_sub(1))
         }
     }
 
+    fn decode_segment(&self, segment: usize) -> Result<Vec<f64>, Error> {
+        let bytes = &self.image.bytes()[self.packed.start..];
+        let mut out = Vec::with_capacity(self.packed.terms.len());
+        for (i, &(start, width)) in self.packed.terms.iter().enumerate() {
+            // Disk order is axis / degree / segment. Jump directly to the
+            // selected coefficient instead of walking preceding segments.
+            let bit = start + segment * width as usize;
+            let mut reader = Bits::new(bytes.get(bit / 8..).ok_or(BAD)?);
+            if bit % 8 != 0 {
+                reader.signed((bit % 8) as u32)?;
+            }
+            let delta = reader.signed(width)? as f64 * self.packed.steps[i % self.terms_per_axis];
+            out.push(match &self.packed.reference {
+                Some(reference) => reference[i] + delta,
+                None => delta,
+            });
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
     fn state_with_derivatives<const ACCEL: bool>(
         &self,
         t: JulianDate,
     ) -> Result<(State, Vec3), Error> {
+        self.evaluate::<ACCEL>(t, &mut SegmentCache::default())
+    }
+
+    pub fn evaluate<const ACCEL: bool>(
+        &self,
+        t: JulianDate,
+        cache: &mut SegmentCache,
+    ) -> Result<(State, Vec3), Error> {
         let segment = self.select_segment(t)?;
+        let coefficients = cache.coefficients(self, segment)?;
         let tau =
             2.0 * (days_from(t, self.starts[segment]) + self.left_pad) / self.domain_days - 1.0;
         let scale = 2.0 / self.domain_days;
@@ -457,9 +545,9 @@ impl File {
         let mut v = [0.0; 3];
         let mut a = [0.0; 3];
         for axis in 0..3 {
-            let start = (3 * segment + axis) * n;
+            let start = axis * n;
             let (pos, rate, second) =
-                cheb_derivatives::<ACCEL>(&self.coefficients[start..start + n], tau);
+                cheb_derivatives::<ACCEL>(&coefficients[start..start + n], tau);
             let (pos, rate, second) = if let Model::Shared { shapes, .. } = &self.model {
                 if axis < 2 {
                     let (base, base_rate, base_second) =
@@ -641,7 +729,7 @@ impl Set {
     ) -> Result<Self, Error> {
         let mut files = BTreeMap::<i32, Vec<File>>::new();
         for path in paths {
-            let file = File::parse(&std::fs::read(path)?, release)?;
+            let file = File::open(path.as_ref(), Some(release), Access::Read)?;
             files.entry(file.target).or_default().push(file);
         }
         if files.is_empty() {
@@ -689,22 +777,24 @@ impl Set {
         }
     }
 
-    pub(crate) fn state(&self, target: i32, center: i32, t: JulianDate) -> Result<State, Error> {
-        self.state_with_derivatives::<false>(target, center, t)
+    #[cfg(test)]
+    fn state(&self, target: i32, center: i32, t: JulianDate) -> Result<State, Error> {
+        self.state_cached::<false>(target, center, t, &mut SegmentCache::default())
             .map(|s| s.0)
     }
 
-    pub(crate) fn state_with_derivatives<const ACCEL: bool>(
+    pub(crate) fn state_cached<const ACCEL: bool>(
         &self,
         target: i32,
         center: i32,
         t: JulianDate,
+        cache: &mut SegmentCache,
     ) -> Result<(State, Vec3), Error> {
         if let Some(f) = self.direct(target, center, t) {
-            return f.state_with_derivatives::<ACCEL>(t);
+            return f.evaluate::<ACCEL>(t, cache);
         }
         if let Some(f) = self.direct(center, target, t) {
-            let (state, acc) = f.state_with_derivatives::<ACCEL>(t)?;
+            let (state, acc) = f.evaluate::<ACCEL>(t, cache)?;
             let mut out = State::default();
             out.accumulate(state, -1.0);
             return Ok((out, acc.map(|a| -a)));
@@ -716,7 +806,7 @@ impl Set {
             if let Some(j) = center_chain.iter().position(|(other, _)| id == other) {
                 for (chain, count, sign) in [(&target_chain, i, 1.0), (&center_chain, j, -1.0)] {
                     for Leg(file, factor) in chain[..count].iter().filter_map(|(_, leg)| *leg) {
-                        let (state, acc) = file.state_with_derivatives::<ACCEL>(t)?;
+                        let (state, acc) = file.evaluate::<ACCEL>(t, cache)?;
                         let scale = sign * factor;
                         out.0.accumulate(state, scale);
                         if ACCEL {
@@ -747,7 +837,7 @@ impl Set {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn parse_de441(raw: &[u8]) -> Result<File, Error> {
@@ -766,7 +856,7 @@ mod tests {
         raw_file_with_grid(source, 2_451_545.0, 1.0, start_index, body_x)
     }
 
-    fn raw_file_with_grid(
+    pub(crate) fn raw_file_with_grid(
         source: u32,
         origin: f64,
         period: f64,
@@ -778,8 +868,11 @@ mod tests {
             ephe[i..i + 4].copy_from_slice(&n.to_le_bytes());
         }
         ephe[32..40].copy_from_slice(&(start_index as f64).mul_add(period, origin).to_le_bytes());
-        ephe[40..48]
-            .copy_from_slice(&((start_index + 2) as f64).mul_add(period, origin).to_le_bytes());
+        ephe[40..48].copy_from_slice(
+            &((start_index + 2) as f64)
+                .mul_add(period, origin)
+                .to_le_bytes(),
+        );
         let mut grid = [0_u8; 56];
         grid[0..4].copy_from_slice(&1_u32.to_le_bytes());
         grid[8..16].copy_from_slice(&start_index.to_le_bytes());
@@ -841,6 +934,21 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_segments_share_one_small_ephemeris_cache() {
+        let file = parse_de441(&raw_file(1, 0, [20, 40])).unwrap();
+        let mut cache = SegmentCache::default();
+        let seam = jd(2_451_546.0).unwrap();
+        for _ in 0..16 {
+            let a = file
+                .evaluate::<false>(seam.add_seconds(-0.001).unwrap(), &mut cache)
+                .unwrap();
+            let b = file.evaluate::<false>(seam, &mut cache).unwrap();
+            assert_eq!([a.0.position_km[0], b.0.position_km[0]], [10.0, 20.0]);
+        }
+        assert_eq!(cache.0.len(), 2);
+    }
+
+    #[test]
     fn rounded_grid_quotient_at_de441_file_and_segment_seams() {
         // The EMB grid at the first DE441 v2 file transition, with simple
         // coefficients so choosing the wrong segment is immediately visible.
@@ -894,7 +1002,7 @@ mod tests {
         let early = parse_de441(&raw_file(1, 0, [20, 40])).unwrap();
         let mut late = parse_de441(&raw_file(1, 0, [60, 80])).unwrap();
         // Simulate an evaluation failure in the selected file.
-        late.coefficients[0] = f64::INFINITY;
+        late.packed.steps[0] = f64::INFINITY;
         let set = Set {
             files: BTreeMap::from([(8, vec![early, late])]),
         };

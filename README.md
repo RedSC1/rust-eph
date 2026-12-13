@@ -2,8 +2,8 @@
 
 A standalone Rust library for JPL DE441/DE442 ephemerides and astronomical
 events. It reads explicit SPK or OPM2 files and calculates apparent positions,
-rise and set, eclipses, lunar occultations, and planetary transits. It has no
-runtime dependencies and does not bundle ephemeris data.
+rise and set, eclipses, lunar occultations, and planetary transits. It does
+not bundle ephemeris data. Native file mapping uses `memmap2`.
 
 ```rust
 use rust_eph::{Ephemeris, JplRelease};
@@ -85,15 +85,95 @@ Neptune's barycenter relative to the SSB without the Earth/Moon files.
 `state` also accepts TDB seconds past J2000, with either source.
 
 This reader supports uncompressed OPM2 container version 1, including the raw
-Chebyshev, shared-shape and lunar coefficient-reference models. Coefficients
-are unpacked and dequantized once at load time; supply only the files and
-shards you need. The selected solution must match every file's source ID:
+Chebyshev, shared-shape and lunar coefficient-reference models. Only the
+selected coefficients are unpacked, in a bounded per-instance segment cache.
+The selected solution must match every explicitly listed legacy file's source ID:
 `De441` accepts the original legacy ID 0 and ID 1, while `De442` accepts ID 2.
 Unknown IDs and mixed DE441/DE442 parts are rejected. The last supplied
 covering file wins for overlapping data from the same solution.
 There is no directory discovery, SPK fallback or automatic physical-center
 substitution. Earth is reconstructed from the supplied EMB and geocentric Moon
 when a direct Earth entry is absent, as in the Taiyin major-body OPM2 products.
+
+## Shared named ephemeris sources
+
+Register paths once, then construct independent calculation instances:
+
+```rust
+use rust_eph::{load_with_options, Ephemeris, FileType, LoadOptions};
+
+let files = LoadOptions { id: Some("opm2_de442") };
+load_with_options("/data/de442-full", FileType::Opm2, files)?;
+load_with_options("/data/asteroids/eros.bsp", FileType::Spk, files)?;
+load_with_options("/data/stars-bright-v5.tsc1", FileType::Tsc1, files)?;
+let mut eph = Ephemeris::from_source("opm2_de442")?;
+let spica = eph.star("角宿一")?;
+# Ok::<(), rust_eph::Error>(())
+```
+
+`load(path, format)` uses `opm2`, `spk`, or `tsc1` as its group ID. Use
+`load_with_options` to give mounts a common name, or to keep editions under
+separate names. A live instance uses a snapshot. `set_default(id)` selects the
+latest snapshot without changing this instance's orientation or UTC settings
+or discarding cached file segments. `state_from(id, target, center, tdb)` selects
+a group just for a geometric TDB query, without changing the default.
+
+Use `Ephemeris::new` only if you want to set multiple options at construction:
+
+```rust
+use rust_eph::{Ephemeris, EphemerisOptions, NutationModel, PrecessionModel};
+
+let mut eph = Ephemeris::new("opm2_de442", EphemerisOptions {
+    precession_model: PrecessionModel::Iau2006,
+    nutation_model: NutationModel::Iau2000A,
+    ..EphemerisOptions::default()
+})?;
+# Ok::<(), rust_eph::Error>(())
+```
+
+The historical ΔT convention belongs to a source group, not an individual
+mount. `set_source_tidal_acceleration(id, "de441")` uses the built-in DE441
+preset; `de442` is the existing unadjusted baseline. To reuse a custom value
+across groups, first call `register_tidal_acceleration("my_tide", -25.8)` (in
+arcseconds per century squared) and assign it by name. An already open
+instance keeps its previous profile until `set_default` is called.
+
+- **OPM2 directories:** if `index.opc` exists, it is read as an OPM2 descriptor
+  index, with no directory scan. Otherwise, use `sun/full.opm2` for an
+  unsharded target (or the current `sun.opm2` layout). For a sharded target
+  use `sun/<bucket>.opm2`, where the signed bucket is
+  `floor(TDB Julian day / 219150)`. Real file coverage wins at cuts;
+  only the two neighboring names are checked if the nominal file does not
+  cover the epoch. Other targets use their decimal NAIF ID as the directory
+  name. A separately mounted OPM2 file can have any file name.
+- **SPK directories:** lookup opens `<NAIF target ID>.bsp` directly. A
+  multi-target kernel such as `de441.bsp` can instead be mounted as a file;
+  it doesn't need one copy per target.
+- **TSC1:** each group may mount one shared read-only catalog. `eph.star(name)`
+  returns astrometry without querying the group's orbit files; use
+  `star_apparent_tt` for the apparent place using the same group's Sun and Earth.
+- **Resolution:** mounts may supply different targets or disjoint coverage.
+  If multiple mounts cover the same target at the requested epoch, the
+  named-source query reports an ambiguity. Keep competing DE releases in
+  separate groups. Connecting the target and observer can use legs from
+  different formats within a group, but evaluation errors are not retried.
+- **Native mapping:** use `unsafe { load_mapped(path, format, options) }`
+  for files guaranteed immutable while any mount or instance may read them.
+  Mappings are shared in the process; per-instance caches retain decoded
+  SPK records and OPM2 coefficient segments. Safe loading instead uses file
+  I/O. Neither entry point decompresses a directory on registration.
+
+For a custom orbit, call
+`register_orbit(id, target, center, (start_tdb, end_tdb), position, velocity)`.
+Both callbacks are required, in J2000 equatorial axes, with km and km/s
+outputs. `position_tdb_jd` only calls the position callback; state queries
+also call velocity. If desired, explicitly use
+`central_difference(tdb, step_seconds, position)` inside your velocity
+callback. The library never runs this as a fallback. An acceleration
+request on a selected custom orbit returns an error.
+
+Run `cargo run --example custom_orbit` for a file-free demo that registers
+two named Rust functions, without closures.
 
 ## Small bodies from a TKC1 catalog
 
@@ -1084,9 +1164,10 @@ No fixed reference plane or automatic fallback is provided by these APIs.
 
 ## Fixed stars
 
-Load a TSC1 v1 catalog, such as Taiyin's `stars-bright-v5.tsc1` lite catalog,
-then look up a canonical ID or alias. RustEph neither bundles a catalog nor
-searches for one.
+Mount a TSC1 v1 catalog in a named source to use `eph.star(name)`, or load it
+directly as below. Taiyin's `stars-bright-v5.tsc1` lite catalog accepts names and
+aliases such as `Spica` and `角宿一`. RustEph neither bundles a catalog nor
+searches for one automatically.
 
 ```rust
 use rust_eph::{ApparentFrame, Ephemeris, JplRelease, JulianDate, StarCatalog};

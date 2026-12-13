@@ -1,9 +1,11 @@
 //! Explicit, read-only Taiyin TSC1 v1 catalogs (including TSC1 lite).
 
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::path::Path;
+use std::sync::Arc;
 
 use super::{StarAstrometry, JULIAN_YEAR_DAYS};
+use crate::file_store::{Access, Backing};
 use crate::{Error, JulianDate};
 
 const HEADER_BYTES: usize = 132;
@@ -13,10 +15,34 @@ const HAS_RADIAL_VELOCITY: u16 = 1 << 4;
 const HAS_PARALLAX: u16 = 1 << 5;
 const BAD: Error = Error::InvalidTsc1("invalid or truncated table");
 
+enum CatalogBytes {
+    Owned(Vec<u8>),
+    Mapped(Arc<Backing>),
+}
+
+impl Deref for CatalogBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(data) => data,
+            Self::Mapped(backing) => backing.mapping().expect("mapped catalog backing"),
+        }
+    }
+}
+
+impl std::fmt::Debug for CatalogBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogBytes")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
 /// One explicitly selected catalog. No default catalog or search path is used.
 #[derive(Debug)]
 pub struct StarCatalog {
-    data: Vec<u8>,
+    data: CatalogBytes,
     stars: Range<usize>,
     aliases: Range<usize>,
     strings: Range<usize>,
@@ -33,11 +59,22 @@ pub struct CatalogStar<'a> {
 
 impl StarCatalog {
     pub fn load_tsc1(path: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::from_tsc1_bytes(std::fs::read(path)?)
+        Self::open(path.as_ref(), Access::Read)
+    }
+
+    pub(crate) fn open(path: &Path, access: Access) -> Result<Self, Error> {
+        match access {
+            Access::Read => Self::from_tsc1_bytes(std::fs::read(path)?),
+            Access::Mapped => Self::parse(CatalogBytes::Mapped(Backing::open(path, access)?)),
+        }
     }
 
     /// Parse an owned TSC1 v1 byte buffer. TSC1 lite uses the same format.
     pub fn from_tsc1_bytes(data: Vec<u8>) -> Result<Self, Error> {
+        Self::parse(CatalogBytes::Owned(data))
+    }
+
+    fn parse(data: CatalogBytes) -> Result<Self, Error> {
         let header = data.get(..HEADER_BYTES).ok_or(BAD)?;
         if &header[..4] != b"TSC1" {
             return Err(Error::InvalidTsc1("wrong magic"));
@@ -232,10 +269,10 @@ fn f64_at(data: &[u8], at: usize) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn sample() -> Vec<u8> {
+    pub(crate) fn sample() -> Vec<u8> {
         let mut data = vec![0; HEADER_BYTES + STAR_BYTES + 2 * ALIAS_BYTES];
         let star = HEADER_BYTES;
         let alias = star + STAR_BYTES;

@@ -593,7 +593,7 @@ mod tests {
             Ok(geometry(&mut eph, &site, tt)?.overlap_magnitude())
         })
         .unwrap();
-        assert!(scout::can_scout(&eph, center));
+        assert!(scout::can_scout(&mut eph, center));
         let step = model.position_angle_step_deg();
         let mut grid = scout::Grid::new(center);
         let proposal = search(
@@ -604,7 +604,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(scout::can_scout_shells(&eph, center));
+        assert!(scout::can_scout_shells(&mut eph, center));
         let (shell, lane) = shells::propose(&mut eph, &site, &model, center, &mut grid)
             .unwrap()
             .expect("Dallas must take the short contact-window path");

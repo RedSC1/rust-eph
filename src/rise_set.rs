@@ -534,12 +534,9 @@ fn daily_moon_bracket(
     // Keep the legacy scan at coverage and file-selection boundaries. Only
     // the OPM2 provider currently opts into the predictor; the SPK provider
     // can have overlapping, independently selected descriptors.
-    let crate::Source::Opm2(set) = &eph.source else {
-        return None;
-    };
     let lo = eph.ut1_to_tt(start).ok()?.add_seconds(-3600.).ok()?;
     let hi = eph.ut1_to_tt(end).ok()?.add_seconds(3600.).ok()?;
-    if set.has_file_boundary(lo, hi) {
+    if !eph.opm_stencil_safe(lo, hi) {
         return None;
     }
     let mut probe = |t: JulianDate| {

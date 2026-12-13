@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+#[cfg(test)]
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
+use crate::file_store::{Access, Backing};
 use crate::{Epoch, Error, State};
 
 mod extra;
@@ -57,52 +59,88 @@ pub(crate) struct Segment {
 }
 
 pub(crate) struct Kernel {
-    file: File,
+    file: Arc<Backing>,
     endian: Endian,
     targets: BTreeMap<i32, Vec<Segment>>,
     epoch_tables: Vec<Box<[f64]>>,
-    records: RecordCache,
 }
 
 #[derive(Default)]
 struct CachedRecord {
-    offset: Option<u64>,
+    key: Option<(u64, u64)>,
     bytes: Vec<u8>,
+    words: Vec<f64>,
 }
 
-// One small cache per open file. Key by the exact byte range after selecting
-// the SPK segment and record normally; only the file read is skipped on a hit.
+// Small per-ephemeris cache across all shared kernel files.
 #[derive(Default)]
-struct RecordCache {
+pub(crate) struct RecordCache {
     entries: [CachedRecord; CACHE_RECORDS],
     next: usize,
 }
 
 impl RecordCache {
+    #[cfg(test)]
     fn read(
         &mut self,
         file: &mut (impl Read + Seek),
         offset: u64,
         size: usize,
     ) -> Result<&[u8], Error> {
+        Ok(&self
+            .read_with(0, offset, size, Endian::Little, |buffer| {
+                read_at(file, offset, buffer)
+            })?
+            .bytes)
+    }
+
+    fn read_from(
+        &mut self,
+        file: &Backing,
+        offset: u64,
+        size: usize,
+        endian: Endian,
+    ) -> Result<&[f64], Error> {
+        Ok(&self
+            .read_with(file.id, offset, size, endian, |buffer| {
+                file.read_exact_at(offset, buffer)?;
+                Ok(())
+            })?
+            .words)
+    }
+
+    fn read_with(
+        &mut self,
+        file: u64,
+        offset: u64,
+        size: usize,
+        endian: Endian,
+        read: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<&CachedRecord, Error> {
+        let key = Some((file, offset));
         if let Some(i) = self
             .entries
             .iter()
-            .position(|entry| entry.offset == Some(offset) && entry.bytes.len() == size)
+            .position(|entry| entry.key == key && entry.bytes.len() == size)
         {
-            return Ok(&self.entries[i].bytes);
+            return Ok(&self.entries[i]);
         }
 
         let entry = &mut self.entries[self.next];
-        entry.offset = None; // Do not serve a partially overwritten record after an I/O error.
+        entry.key = None; // Do not serve a partially overwritten record after an I/O error.
         entry.bytes.resize(size, 0);
-        read_at(file, offset, &mut entry.bytes)?;
-        entry.offset = Some(offset);
+        read(&mut entry.bytes)?;
+        entry.words.clear();
+        entry
+            .words
+            .extend((0..size / 8).map(|i| endian.f64(&entry.bytes, i * 8)));
+        entry.key = key;
         self.next = (self.next + 1) % CACHE_RECORDS;
-        Ok(&entry.bytes)
+        Ok(entry)
     }
 }
 
+#[cfg(test)]
 fn read_at(file: &mut (impl Read + Seek), offset: u64, buffer: &mut [u8]) -> Result<(), Error> {
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buffer)?;
@@ -118,9 +156,9 @@ fn record_count(value: f64) -> Result<u64, Error> {
 }
 
 fn read_type21_epochs(
-    file: &mut File,
+    file: &Backing,
     endian: Endian,
-    offset: u64,
+    mut offset: u64,
     count: u64,
 ) -> Result<Box<[f64]>, Error> {
     // The monotone epoch table is small relative to the coefficient records.
@@ -130,12 +168,12 @@ fn read_type21_epochs(
         .try_reserve_exact(count as usize)
         .map_err(|_| Error::InvalidSpk("cannot allocate Type 21 epoch table"))?;
     let mut last = f64::NEG_INFINITY;
-    file.seek(SeekFrom::Start(offset))?;
     let mut raw = [0u8; 1024];
     let mut remaining = count as usize;
     while remaining != 0 {
         let n = remaining.min(raw.len() / 8);
-        file.read_exact(&mut raw[..n * 8])?;
+        file.read_exact_at(offset, &mut raw[..n * 8])?;
+        offset += n as u64 * 8;
         for j in 0..n {
             let epoch = endian.f64(&raw, j * 8);
             if !epoch.is_finite() || epoch <= last {
@@ -151,14 +189,18 @@ fn read_type21_epochs(
 
 impl Kernel {
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
+        Self::open_with_access(path, Access::Read)
+    }
+
+    pub fn open_with_access(path: &Path, access: Access) -> Result<Self, Error> {
+        let file = Backing::open(path, access)?;
+        let len = file.len();
         let max_record = len / DAF_RECORD_BYTES as u64;
         if max_record < 2 {
             return Err(Error::InvalidSpk("incomplete DAF file"));
         }
         let mut record = [0; DAF_RECORD_BYTES];
-        read_at(&mut file, 0, &mut record)?;
+        file.read_exact_at(0, &mut record)?;
         if &record[..8] != b"DAF/SPK " {
             return Err(Error::InvalidSpk("expected a DAF/SPK file"));
         }
@@ -187,11 +229,7 @@ impl Kernel {
             if current >= max_record || !visited.insert(current) {
                 return Err(Error::InvalidSpk("invalid or cyclic DAF summary chain"));
             }
-            read_at(
-                &mut file,
-                (current - 1) * DAF_RECORD_BYTES as u64,
-                &mut record,
-            )?;
+            file.read_exact_at((current - 1) * DAF_RECORD_BYTES as u64, &mut record)?;
             let next = whole(endian.f64(&record, 0), 0, max_record)
                 .filter(|&n| n != 1)
                 .ok_or(Error::InvalidSpk("invalid next DAF summary record"))?;
@@ -241,8 +279,7 @@ impl Kernel {
                     return Err(Error::InvalidSpk("incomplete segment directory"));
                 }
                 let payload = size - footer;
-                read_at(
-                    &mut file,
+                file.read_exact_at(
                     data_byte + payload * 8,
                     &mut directory[..footer as usize * 8],
                 )?;
@@ -293,7 +330,7 @@ impl Kernel {
                         }
                         let epochs = epoch_tables.len();
                         let table = read_type21_epochs(
-                            &mut file,
+                            &file,
                             endian,
                             data_byte + words * count * 8,
                             count,
@@ -332,7 +369,6 @@ impl Kernel {
             endian,
             targets,
             epoch_tables,
-            records: RecordCache::default(),
         })
     }
 
@@ -341,18 +377,22 @@ impl Kernel {
     }
 
     pub fn segment(&self, target: i32, et: Epoch) -> Option<Segment> {
-        self.targets
-            .get(&target)?
-            .iter()
-            .rev()
-            .copied()
-            .find(|s| et.seconds_from(s.start) >= 0.0 && et.seconds_from(s.end) <= 0.0)
+        self.segment_for(target, None, et)
+    }
+
+    pub fn segment_for(&self, target: i32, center: Option<i32>, et: Epoch) -> Option<Segment> {
+        self.targets.get(&target)?.iter().rev().copied().find(|s| {
+            center.is_none_or(|c| c == s.center)
+                && et.seconds_from(s.start) >= 0.0
+                && et.seconds_from(s.end) <= 0.0
+        })
     }
 
     pub fn evaluate<const ACCEL: bool>(
-        &mut self,
+        &self,
         s: Segment,
         et: Epoch,
+        records: &mut RecordCache,
     ) -> Result<(State, [f64; 3]), Error> {
         let rec = match s.format {
             Format::Type2 { init, interval } | Format::Type3 { init, interval } => {
@@ -360,10 +400,10 @@ impl Kernel {
             }
             Format::Type20(grid) => grid.record_index(s.count, et)?,
             Format::Type21 { maxdim, epochs } => {
-                let state = self.evaluate_type21(s, maxdim, epochs, et)?;
+                let state = self.evaluate_type21(s, maxdim, epochs, et, records)?;
                 let acceleration = if ACCEL {
                     // Same 0.001-day velocity stencil as the C++ SPK reader.
-                    self.type21_acceleration(s, maxdim, epochs, et, state)?
+                    self.type21_acceleration(s, maxdim, epochs, et, state, records)?
                 } else {
                     [0.0; 3]
                 };
@@ -371,17 +411,20 @@ impl Kernel {
             }
         };
         let bytes = (s.words * 8) as usize;
-        let record = self
-            .records
-            .read(&mut self.file, s.data_byte + rec * bytes as u64, bytes)?;
-        let word = |i| self.endian.f64(record, i * 8);
+        let record = records.read_from(
+            &self.file,
+            s.data_byte + rec * bytes as u64,
+            bytes,
+            self.endian,
+        )?;
+        let word = |i| record[i];
         if let Format::Type20(grid) = s.format {
             let (state, acceleration) =
                 eval_type20::<ACCEL>(word, s.words as usize, grid, rec, et)?;
             return checked_state(state, acceleration);
         }
-        let mid = self.endian.f64(record, 0);
-        let radius = self.endian.f64(record, 8);
+        let mid = record[0];
+        let radius = record[1];
         let x = et.seconds_from(mid) / radius;
         if !radius.is_finite() || radius <= 0.0 || !x.is_finite() || x.abs() > 1.0 + 1e-12 {
             return Err(Error::InvalidSpk(
@@ -397,8 +440,8 @@ impl Kernel {
         let mut out = State::default();
         let mut acceleration = [0.0; 3];
         for (axis, acc) in acceleration.iter_mut().enumerate() {
-            let offset = 16 + axis * n * 8;
-            let coeff = |i| self.endian.f64(record, offset + i * 8);
+            let offset = 2 + axis * n;
+            let coeff = |i| record[offset + i];
             let (position, derivative, second) = chebyshev_derivatives::<ACCEL>(n, coeff, x);
             let velocity = derivative / radius;
             if ACCEL {
@@ -414,11 +457,12 @@ impl Kernel {
     }
 
     fn evaluate_type21(
-        &mut self,
+        &self,
         s: Segment,
         maxdim: usize,
         epochs: usize,
         et: Epoch,
+        records: &mut RecordCache,
     ) -> Result<State, Error> {
         // A tag is the final epoch of its record: use the first tag >= ET.
         let index = self.epoch_tables[epochs].partition_point(|&end| et.seconds_from(end) > 0.0);
@@ -426,29 +470,31 @@ impl Kernel {
         if index as u64 >= s.count {
             return Err(Error::InvalidSpk("epoch after last Type 21 record"));
         }
-        let record = self.records.read(
-            &mut self.file,
+        let record = records.read_from(
+            &self.file,
             s.data_byte + index as u64 * bytes as u64,
             bytes,
+            self.endian,
         )?;
-        eval_type21(|i| self.endian.f64(record, i * 8), maxdim, et)
+        eval_type21(|i| record[i], maxdim, et)
     }
 
     fn type21_acceleration(
-        &mut self,
+        &self,
         s: Segment,
         maxdim: usize,
         epochs: usize,
         et: Epoch,
         current: State,
+        records: &mut RecordCache,
     ) -> Result<[f64; 3], Error> {
         const STEP: f64 = 86.4;
         let before = et.seconds_from(s.start);
         let after = -et.seconds_from(s.end);
         let (left, right, span) = if before >= STEP && after >= STEP {
             (
-                self.evaluate_type21(s, maxdim, epochs, et.shifted(-STEP))?,
-                self.evaluate_type21(s, maxdim, epochs, et.shifted(STEP))?,
+                self.evaluate_type21(s, maxdim, epochs, et.shifted(-STEP), records)?,
+                self.evaluate_type21(s, maxdim, epochs, et.shifted(STEP), records)?,
                 2.0 * STEP,
             )
         } else if after > 0.0 && before <= after {
@@ -458,7 +504,11 @@ impl Kernel {
             } else {
                 et.shifted(h)
             };
-            (current, self.evaluate_type21(s, maxdim, epochs, next)?, h)
+            (
+                current,
+                self.evaluate_type21(s, maxdim, epochs, next, records)?,
+                h,
+            )
         } else if before > 0.0 {
             let h = STEP.min(before);
             let prev = if h == before {
@@ -466,7 +516,11 @@ impl Kernel {
             } else {
                 et.shifted(-h)
             };
-            (self.evaluate_type21(s, maxdim, epochs, prev)?, current, h)
+            (
+                self.evaluate_type21(s, maxdim, epochs, prev, records)?,
+                current,
+                h,
+            )
         } else {
             return Err(Error::InvalidSpk(
                 "Type 21 acceleration requires a nonzero segment interval",

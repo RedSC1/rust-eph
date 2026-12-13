@@ -1,0 +1,400 @@
+use super::*;
+use crate::file_store::Backing;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let directory = std::env::temp_dir().join(format!(
+            "rusteph-sources-{}-{}",
+            std::process::id(),
+            crate::file_store::next_file_id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        Self(directory)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn jd(t: f64) -> JulianDate {
+    JulianDate::from_jd(t).unwrap()
+}
+
+fn orbit_bytes(origin: f64, segment: i64, target: i32, center: i32, x: [u8; 2]) -> Vec<u8> {
+    let mut data = opm2::tests::raw_file_with_grid(77, origin, 1.0, segment, x);
+    let ephe = u64::from_le_bytes(data[36..44].try_into().unwrap()) as usize;
+    data[ephe..ephe + 4].copy_from_slice(&target.to_le_bytes());
+    data[ephe + 4..ephe + 8].copy_from_slice(&center.to_le_bytes());
+    data
+}
+
+fn spk_bytes(target: i32, center: i32) -> Vec<u8> {
+    // One Type 2 constant + linear record, with its DAF summary and directory.
+    let mut data = vec![0; 4096];
+    data[..8].copy_from_slice(b"DAF/SPK ");
+    data[88..96].copy_from_slice(b"LTL-IEEE");
+    for (at, value) in [
+        (8, 2_i32),
+        (12, 6),
+        (76, 2),
+        (80, 2),
+        (84, 397),
+        (1064, target),
+        (1068, center),
+        (1072, 1),
+        (1076, 2),
+        (1080, 385),
+        (1084, 396),
+    ] {
+        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (at, value) in [(1040, 1.0_f64), (1048, -30.0), (1056, 30.0)] {
+        data[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    for (i, value) in [0.0_f64, 30., 100., 30., 0., 0., 0., 0., -30., 60., 8., 1.]
+        .into_iter()
+        .enumerate()
+    {
+        data[3072 + i * 8..3080 + i * 8].copy_from_slice(&value.to_le_bytes());
+    }
+    data
+}
+
+#[test]
+fn named_group_combines_mapped_opm2_and_spk_without_switching_tidal_policy() {
+    let temp = Temp::new();
+    fs::write(
+        temp.0.join("sun.opm2"),
+        orbit_bytes(2_451_545., 0, 10, 0, [40, 60]),
+    )
+    .unwrap();
+    fs::write(temp.0.join("eros.bsp"), spk_bytes(2_000_433, 10)).unwrap();
+    let options = LoadOptions {
+        id: Some("test_mix"),
+    };
+    // These test fixtures are never modified after either mapping.
+    unsafe { load_mapped(&temp.0, FileType::Opm2, options).unwrap() };
+    unsafe { load_mapped(temp.0.join("eros.bsp"), FileType::Spk, options).unwrap() };
+    set_source_tidal_acceleration("test_mix", "de441").unwrap();
+    let mut a = Ephemeris::from_source("test_mix").unwrap();
+    let mut b = Ephemeris::from_source("test_mix").unwrap();
+    for eph in [&mut a, &mut b] {
+        let s = eph.state_tdb_jd(2_000_433, 0, jd(2_451_545.0)).unwrap();
+        assert_eq!(s.position_km, [120., 0., 0.]);
+        assert_eq!(s.velocity_km_s, [1., 0., 0.]);
+        assert_eq!(
+            eph.delta_t_seconds(jd(2_000_000.0)),
+            Ephemeris::from_backend(Source::Spk(Vec::new()), JplRelease::De441)
+                .delta_t_seconds(jd(2_000_000.0))
+        );
+    }
+    let file_a = Backing::open(&temp.0.join("eros.bsp"), Access::Mapped).unwrap();
+    let file_b = Backing::open(&temp.0.join("eros.bsp"), Access::Mapped).unwrap();
+    assert!(Arc::ptr_eq(&file_a, &file_b));
+    assert!(file_a.mapping().is_some());
+}
+
+#[test]
+fn directory_resolution_uses_real_coverage_at_a_nominal_bucket_cut() {
+    let temp = Temp::new();
+    let dir = temp.0.join("sun");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("-1.opm2"), orbit_bytes(0.25, -2, 10, 0, [20, 40])).unwrap();
+    fs::write(dir.join("0.opm2"), orbit_bytes(0.25, 0, 10, 0, [60, 80])).unwrap();
+    let options = LoadOptions {
+        id: Some("test_seam"),
+    };
+    load_with_options(&temp.0, FileType::Opm2, options).unwrap();
+    let mut eph = Ephemeris::from_source("test_seam").unwrap();
+    let cut = jd(0.25);
+    for (t, x) in [
+        (jd(0.), 20.),
+        (cut.add_seconds(-0.000001).unwrap(), 20.),
+        (cut, 30.),
+        (cut.add_seconds(0.000001).unwrap(), 30.),
+    ] {
+        assert_eq!(eph.position_tdb_jd(10, 0, t).unwrap()[0], x);
+    }
+}
+
+#[test]
+fn installed_opc_index_resolves_paths_and_prefers_the_new_file_at_a_cut() {
+    let temp = Temp::new();
+    let origin = 2_451_545.0;
+    let names = ["original-name.opm2", "next-part.opm2"];
+    fs::write(
+        temp.0.join(names[0]),
+        orbit_bytes(origin, 0, 10, 0, [20, 40]),
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join(names[1]),
+        orbit_bytes(origin, 2, 10, 0, [60, 80]),
+    )
+    .unwrap();
+
+    // Packed Taiyin OPC1 v3 header and descriptor records.
+    let mut index = vec![0; 128 + names.len() * 136];
+    let strings = index.len() as u64;
+    index[..4].copy_from_slice(b"OPC1");
+    index[4..8].copy_from_slice(&3u32.to_le_bytes());
+    index[12..16].copy_from_slice(&(names.len() as u32).to_le_bytes());
+    index[16..24].copy_from_slice(&128u64.to_le_bytes());
+    index[24..32].copy_from_slice(&strings.to_le_bytes());
+    for (i, name) in names.iter().enumerate() {
+        let offset = (index.len() as u64 - strings) as u32;
+        let at = 128 + i * 136;
+        index[at..at + 4].copy_from_slice(&10i32.to_le_bytes());
+        index[at + 12..at + 16].copy_from_slice(&1u32.to_le_bytes());
+        index[at + 16..at + 24].copy_from_slice(&(origin + 2. * i as f64).to_le_bytes());
+        index[at + 24..at + 32].copy_from_slice(&(origin + 2. * (i + 1) as f64).to_le_bytes());
+        index[at + 60..at + 64].copy_from_slice(&1u32.to_le_bytes());
+        index[at + 64..at + 68].copy_from_slice(&offset.to_le_bytes());
+        index.extend_from_slice(name.as_bytes());
+        index.push(0);
+    }
+    let length = index.len() as u64 - strings;
+    index[32..40].copy_from_slice(&length.to_le_bytes());
+    fs::write(temp.0.join("index.opc"), index).unwrap();
+    load_with_options(
+        &temp.0,
+        FileType::Opm2,
+        LoadOptions {
+            id: Some("test_indexed_cut"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut eph = Ephemeris::from_source("test_indexed_cut").unwrap();
+    let cut = jd(origin + 2.);
+    for (time, x) in [
+        (cut.add_seconds(-0.000001).unwrap(), 20.),
+        (cut, 30.),
+        (cut.add_seconds(0.000001).unwrap(), 30.),
+    ] {
+        assert_eq!(eph.position_tdb_jd(10, 0, time).unwrap()[0], x);
+    }
+}
+
+#[test]
+fn spk_directory_looks_up_numeric_targets_without_scanning() {
+    let temp = Temp::new();
+    fs::write(temp.0.join("2000433.bsp"), spk_bytes(2_000_433, 10)).unwrap();
+    fs::write(temp.0.join("2000434.bsp"), spk_bytes(2_000_433, 10)).unwrap();
+    fs::write(temp.0.join("unrelated.bsp"), b"not a BSP").unwrap();
+    load(&temp.0, FileType::Spk).unwrap();
+    let mut eph = Ephemeris::from_source("spk").unwrap();
+    let tdb = jd(2_451_545.);
+    assert_eq!(eph.position_tdb_jd(2_000_433, 10, tdb).unwrap()[0], 100.);
+    assert!(matches!(
+        eph.position_tdb_jd(2_000_434, 10, tdb),
+        Err(Error::InvalidSource(_))
+    ));
+    assert!(matches!(
+        eph.position_tdb_jd(2_000_435, 10, tdb),
+        Err(Error::MissingTarget(2_000_435))
+    ));
+}
+
+#[test]
+fn custom_position_and_velocity_are_explicit_and_ids_do_not_mix() {
+    let epoch = jd(-2_800_000.125);
+    let coverage = (
+        epoch.add_seconds(-10.).unwrap(),
+        epoch.add_seconds(10.).unwrap(),
+    );
+    let velocities = Arc::new(AtomicUsize::new(0));
+    let counter = velocities.clone();
+    let xyz = move |t: JulianDate| Ok([t.seconds_since(epoch) * 3., 0., 0.]);
+    register_orbit("test_a", 900001, 0, coverage, xyz, move |t| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        central_difference(t, 0.125, xyz)
+    })
+    .unwrap();
+    register_orbit(
+        "test_b",
+        900001,
+        0,
+        coverage,
+        |_| Ok([42., 0., 0.]),
+        |_| Ok([0.; 3]),
+    )
+    .unwrap();
+    let mut eph = Ephemeris::from_source("test_a").unwrap();
+    assert_eq!(eph.position_tdb_jd(900001, 0, epoch).unwrap(), [0.; 3]);
+    assert_eq!(velocities.load(Ordering::Relaxed), 0);
+    assert!((eph.state_tdb_jd(900001, 0, epoch).unwrap().velocity_km_s[0] - 3.).abs() < 1e-10);
+    assert_eq!(velocities.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        eph.state_at_epoch_with_derivatives::<true>(900001, 0, Epoch::from_split_jd(epoch)),
+        Err(Error::CustomOrbitNeedsAcceleration(900001))
+    ));
+    assert!(matches!(
+        eph.position_tdb_jd(900001, 0, epoch.add_seconds(20.).unwrap()),
+        Err(Error::OutOfCoverage(900001))
+    ));
+    eph.select_source("test_b").unwrap();
+    assert_eq!(
+        eph.position_tdb_jd(900001, 0, epoch).unwrap(),
+        [42., 0., 0.]
+    );
+    assert_eq!(velocities.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn overlapping_mounts_do_not_mutate_existing_snapshots_or_win_by_registration_order() {
+    let t = jd(2_451_545.);
+    register_orbit(
+        "test_snapshot",
+        900002,
+        0,
+        (t, t),
+        |_| Ok([4., 0., 0.]),
+        |_| Ok([0.; 3]),
+    )
+    .unwrap();
+    let mut previous = Ephemeris::from_source("test_snapshot").unwrap();
+    register_orbit(
+        "test_snapshot",
+        900002,
+        0,
+        (t, t),
+        |_| Err(Error::InvalidEpoch),
+        |_| Ok([0.; 3]),
+    )
+    .unwrap();
+    let mut current = Ephemeris::from_source("test_snapshot").unwrap();
+    assert_eq!(previous.position_tdb_jd(900002, 0, t).unwrap()[0], 4.);
+    assert!(matches!(
+        current.position_tdb_jd(900002, 0, t),
+        Err(Error::AmbiguousTarget(900002))
+    ));
+    register_orbit(
+        "test_invalid_orbit",
+        900002,
+        0,
+        (t, t),
+        |_| Err(Error::InvalidEpoch),
+        |_| Ok([0.; 3]),
+    )
+    .unwrap();
+    assert!(matches!(
+        previous.state_from("test_invalid_orbit", 900002, 0, t),
+        Err(Error::InvalidEpoch)
+    ));
+}
+
+#[test]
+fn options_and_tides_are_independent_and_switching_does_not_alias_file_caches() {
+    let temp = Temp::new();
+    let start = 2_451_545.;
+    let t = jd(start);
+    let a = temp.0.join("a.opm2");
+    let b = temp.0.join("b.opm2");
+    fs::write(&a, orbit_bytes(start, 0, 10, 0, [40, 60])).unwrap();
+    fs::write(&b, orbit_bytes(start, 0, 10, 0, [60, 80])).unwrap();
+    load_with_options(
+        &a,
+        FileType::Opm2,
+        LoadOptions {
+            id: Some("test_options_a"),
+        },
+    )
+    .unwrap();
+    load_with_options(
+        &b,
+        FileType::Opm2,
+        LoadOptions {
+            id: Some("test_options_b"),
+        },
+    )
+    .unwrap();
+    let mut eph = Ephemeris::new(
+        "test_options_a",
+        EphemerisOptions {
+            precession_model: PrecessionModel::Iau1976,
+            nutation_model: NutationModel::Iau2000A,
+            allow_utc_out_of_range_estimate: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(eph.state_tdb_jd(10, 0, t).unwrap().position_km[0], 20.);
+    assert_eq!(
+        eph.state_from("test_options_b", 10, 0, t)
+            .unwrap()
+            .position_km[0],
+        30.
+    );
+    assert_eq!(eph.default_source(), Some("test_options_a"));
+
+    assert!(matches!(
+        register_tidal_acceleration("invalid", f64::NAN),
+        Err(Error::InvalidSource(_))
+    ));
+    register_tidal_acceleration("test_tide", -25.8).unwrap();
+    assert!(register_tidal_acceleration("test_tide", -23.).is_err());
+    assert!(matches!(
+        set_source_tidal_acceleration("test_options_a", "missing_tide"),
+        Err(Error::UnknownTidalAcceleration(_))
+    ));
+    set_source_tidal_acceleration("test_options_a", "test_tide").unwrap();
+    set_source_tidal_acceleration("test_options_b", "test_tide").unwrap();
+    assert_eq!(
+        eph.lunar_tidal_acceleration(),
+        JplRelease::De442.lunar_tidal_acceleration()
+    );
+    assert!(matches!(
+        eph.set_default("no_such_source"),
+        Err(Error::UnknownSource(_))
+    ));
+    assert_eq!(eph.default_source(), Some("test_options_a"));
+    eph.set_default("test_options_b").unwrap();
+    assert_eq!(eph.lunar_tidal_acceleration(), -25.8);
+    assert_eq!(eph.state_tdb_jd(10, 0, t).unwrap().position_km[0], 30.);
+    eph.set_default("test_options_a").unwrap();
+    assert_eq!(eph.lunar_tidal_acceleration(), -25.8);
+    assert_eq!(eph.state_tdb_jd(10, 0, t).unwrap().position_km[0], 20.);
+    assert_eq!(eph.precession_model(), PrecessionModel::Iau1976);
+    assert_eq!(eph.nutation_model(), NutationModel::Iau2000A);
+    assert!(eph.allow_utc_out_of_range_estimate());
+    assert!(matches!(eph.star("角宿一"), Err(Error::MissingStarCatalog)));
+}
+
+#[test]
+fn a_mapped_tsc1_mount_works_without_orbits_and_never_searches_other_catalogs() {
+    let temp = Temp::new();
+    let path = temp.0.join("bright.tsc1");
+    let bytes = crate::stars::sample_catalog();
+    fs::write(&path, &bytes).unwrap();
+    let expected = StarCatalog::from_tsc1_bytes(bytes)
+        .unwrap()
+        .find("Spica")
+        .unwrap()
+        .astrometry;
+    let options = LoadOptions {
+        id: Some("test_stars_only"),
+    };
+    // The catalog is never modified after mapping.
+    unsafe { load_mapped(&path, FileType::Tsc1, options).unwrap() };
+    assert!(matches!(
+        load_with_options(&path, FileType::Tsc1, options),
+        Err(Error::InvalidSource(_))
+    ));
+    let mut eph = Ephemeris::from_source("test_stars_only").unwrap();
+    let t = jd(2_451_545.);
+    let star = eph.star("角宿一").unwrap();
+    assert_eq!(star, expected);
+    assert!(star.barycentric_state_tdb(t).is_ok());
+    assert!(matches!(eph.star("Barnard"), Err(Error::StarNotFound)));
+    assert!(matches!(
+        eph.star_apparent_tt(star, t, crate::ApparentFrame::Icrf),
+        Err(Error::MissingTarget(399))
+    ));
+}

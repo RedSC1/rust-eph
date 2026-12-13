@@ -14,24 +14,21 @@ pub(super) const SHELL_STEP: f64 = 480.0;
 const RELATIVE_ERROR: f64 = 5e-11;
 const SHELL_RELATIVE_ERROR: f64 = 2e-8;
 
-pub(super) fn can_scout(eph: &Ephemeris, anchor: JulianDate) -> bool {
+pub(super) fn can_scout(eph: &mut Ephemeris, anchor: JulianDate) -> bool {
     stays_in_source(eph, anchor, ((SIZE - 1) / 2) as f64 * STEP)
 }
 
-pub(super) fn can_scout_shells(eph: &Ephemeris, anchor: JulianDate) -> bool {
+pub(super) fn can_scout_shells(eph: &mut Ephemeris, anchor: JulianDate) -> bool {
     stays_in_source(eph, anchor, ((SHELL_SIZE - 1) / 2) as f64 * SHELL_STEP)
 }
 
-fn stays_in_source(eph: &Ephemeris, anchor: JulianDate, half_span: f64) -> bool {
+fn stays_in_source(eph: &mut Ephemeris, anchor: JulianDate, half_span: f64) -> bool {
     // SPK descriptors can overlap and are selected independently. Until the
     // predictor can check those transitions, keep them on the full search.
-    let crate::Source::Opm2(set) = &eph.source else {
-        return false;
-    };
     // Allow for the cubic stencil and the light time of the Sun.
     let guard = half_span + 600.0;
     matches!((offset(anchor, -guard), offset(anchor, guard)),
-        (Ok(lo), Ok(hi)) if !set.has_file_boundary(lo, hi))
+        (Ok(lo), Ok(hi)) if eph.opm_stencil_safe(lo, hi))
 }
 
 #[derive(Clone, Copy)]

@@ -4,7 +4,7 @@ use crate::{JplRelease, Source};
 const LEAPS: &str = "#@ 3723753600\n3644697600 36\n3692217600 37\n";
 
 fn eph(release: JplRelease) -> Ephemeris {
-    Ephemeris::new(Source::Spk(Vec::new()), release)
+    Ephemeris::from_backend(Source::Spk(Vec::new()), release)
 }
 
 fn utc(y: i32, m: u8, d: u8, h: u8, min: u8, s: f64) -> UtcDateTime {

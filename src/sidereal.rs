@@ -446,7 +446,7 @@ mod tests {
     use crate::{JplRelease, NutationModel};
 
     fn without_spk() -> Ephemeris {
-        Ephemeris::new(crate::Source::Spk(Vec::new()), JplRelease::De441)
+        Ephemeris::from_backend(crate::Source::Spk(Vec::new()), JplRelease::De441)
     }
 
     #[test]

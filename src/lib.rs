@@ -3,9 +3,10 @@
 mod angular_events;
 mod apparent;
 mod delta_t_data;
-mod eclipse_search;
 mod earth_orientation;
+mod eclipse_search;
 mod event_root;
+mod file_store;
 mod frame_data;
 mod frames;
 mod heliacal;
@@ -31,12 +32,15 @@ mod solar_eclipse;
 mod solar_horizon_seed;
 mod solar_time;
 mod solar_transit;
+mod sources;
 mod spk;
 mod stars;
 mod time;
 mod tkc1;
 
-pub use angular_events::{AngularSeparationMinimum, ElongationDirection, GreatestElongation, InnerPlanet};
+pub use angular_events::{
+    AngularSeparationMinimum, ElongationDirection, GreatestElongation, InnerPlanet,
+};
 pub use apparent::{ApparentPosition, FramedApparentPosition};
 pub use eclipse_search::EclipseSearchDirection;
 pub use frames::{ApparentFrame, NutationModel, PrecessionModel};
@@ -81,26 +85,29 @@ pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosit
 pub use solar_eclipse::{
     LocalSolarEclipse, LocalSolarEclipseBoundary, LocalSolarEclipseCircumstances,
     LocalSolarEclipseContacts, LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult,
-    LocalSolarVisibleMaximum,
-    SolarBesselianCoefficients, SolarBesselianElements, SolarBesselianFitOptions,
-    SolarBesselianPolynomial, SolarBesselianResiduals,
-    SolarEclipse, SolarEclipseCentrality, SolarEclipseContacts, SolarEclipseFilter,
-    SolarEclipseHorizonCurves, SolarEclipseKind,
-    SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapVertex,
-    SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseWhere,
-    VisibleLocalSolarContacts,
+    LocalSolarVisibleMaximum, SolarBesselianCoefficients, SolarBesselianElements,
+    SolarBesselianFitOptions, SolarBesselianPolynomial, SolarBesselianResiduals, SolarEclipse,
+    SolarEclipseCentrality, SolarEclipseContacts, SolarEclipseFilter, SolarEclipseHorizonCurves,
+    SolarEclipseKind, SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge,
+    SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon,
+    SolarEclipseWhere, VisibleLocalSolarContacts,
 };
 pub use solar_time::EquationOfTime;
 pub use solar_transit::{
-    SolarTransit, SolarTransitContacts, SolarTransitDirection, SolarTransitKind, SolarTransitOptions,
-    SolarTransitRadiusTarget,
+    SolarTransit, SolarTransitContacts, SolarTransitDirection, SolarTransitKind,
+    SolarTransitOptions, SolarTransitRadiusTarget,
+};
+pub use sources::{
+    central_difference, load, load_mapped, load_with_options, register_orbit,
+    register_tidal_acceleration, set_source_tidal_acceleration, EphemerisOptions, FileType,
+    LoadOptions,
 };
 pub use stars::{CatalogStar, StarAstrometry, StarCatalog};
-pub use tkc1::{CatalogSmallBody, SmallBodyCatalog};
 pub use time::{
-    tai_to_tt, tt_to_tai, Dut1Sample, EopTable, JulianDate, LeapSeconds, UtcConversion, UtcDateTime,
-    UtcEstimateReason, UtcTimeScales, UtcTimeSource,
+    tai_to_tt, tt_to_tai, Dut1Sample, EopTable, JulianDate, LeapSeconds, UtcConversion,
+    UtcDateTime, UtcEstimateReason, UtcTimeScales, UtcTimeSource,
 };
+pub use tkc1::{CatalogSmallBody, SmallBodyCatalog};
 
 /// Horizon filter shared by the explicit local solar and lunar searches.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -175,6 +182,13 @@ impl State {
 pub enum Error {
     Io(io::Error),
     NoFiles,
+    InvalidSource(&'static str),
+    UnknownSource(String),
+    UnknownTidalAcceleration(String),
+    MissingStarCatalog,
+    AmbiguousTarget(i32),
+    CustomOrbitNeedsAcceleration(i32),
+    InvalidCustomOrbit(i32),
     InvalidSpk(&'static str),
     InvalidOpm2(&'static str),
     InvalidTsc1(&'static str),
@@ -242,6 +256,13 @@ impl fmt::Display for Error {
         match self {
             Self::Io(err) => write!(f, "ephemeris I/O: {err}"),
             Self::NoFiles => f.write_str("no ephemeris files were specified"),
+            Self::InvalidSource(reason) => write!(f, "invalid ephemeris source: {reason}"),
+            Self::UnknownSource(id) => write!(f, "unknown ephemeris source: {id}"),
+            Self::UnknownTidalAcceleration(id) => write!(f, "unknown tidal acceleration profile: {id}"),
+            Self::MissingStarCatalog => f.write_str("no fixed-star catalog is mounted in this source"),
+            Self::AmbiguousTarget(id) => write!(f, "multiple mounts cover target {id}; select an unambiguous source ID"),
+            Self::CustomOrbitNeedsAcceleration(id) => write!(f, "custom target {id} does not provide acceleration"),
+            Self::InvalidCustomOrbit(id) => write!(f, "custom target {id} returned a non-finite state"),
             Self::InvalidSpk(reason) => write!(f, "invalid SPK: {reason}"),
             Self::InvalidOpm2(reason) => write!(f, "invalid OPM2: {reason}"),
             Self::InvalidTsc1(reason) => write!(f, "invalid TSC1: {reason}"),
@@ -382,11 +403,16 @@ pub struct Ephemeris {
     of_date_cache: Option<OfDateRotations>,
     origin_cache: earth_orientation::OriginCache,
     utc_policy: time::UtcPolicy,
+    tidal_override: Option<f64>,
+    opm_segments: opm2::SegmentCache,
+    spk_records: spk::RecordCache,
+    mounted_files: sources::SelectionCache,
 }
 
 enum Source {
     Spk(Vec<Kernel>),
     Opm2(opm2::Set),
+    Named(std::sync::Arc<sources::Group>),
 }
 
 #[derive(Clone, Copy)]
@@ -417,7 +443,7 @@ impl Ephemeris {
         if kernels.is_empty() {
             return Err(Error::NoFiles);
         }
-        Ok(Self::new(Source::Spk(kernels), release))
+        Ok(Self::from_backend(Source::Spk(kernels), release))
     }
 
     /// Open one uncompressed OPM2 file. It provides only the bodies encoded
@@ -434,10 +460,10 @@ impl Ephemeris {
         release: JplRelease,
     ) -> Result<Self, Error> {
         let source = Source::Opm2(opm2::Set::open(paths, release)?);
-        Ok(Self::new(source, release))
+        Ok(Self::from_backend(source, release))
     }
 
-    fn new(source: Source, release: JplRelease) -> Self {
+    fn from_backend(source: Source, release: JplRelease) -> Self {
         Self {
             release,
             source,
@@ -446,11 +472,26 @@ impl Ephemeris {
             of_date_cache: None,
             origin_cache: earth_orientation::OriginCache::default(),
             utc_policy: time::UtcPolicy::default(),
+            tidal_override: None,
+            opm_segments: Default::default(),
+            spk_records: Default::default(),
+            mounted_files: Default::default(),
         }
     }
 
+    /// The DE release preset used by legacy constructors. For named mounts
+    /// this reports the baseline preset (DE442), not file provenance;
+    /// the group's explicit tidal acceleration, if any, overrides the preset.
     pub fn release(&self) -> JplRelease {
         self.release
+    }
+
+    pub(crate) fn opm_stencil_safe(&mut self, lo: JulianDate, hi: JulianDate) -> bool {
+        match &self.source {
+            Source::Opm2(set) => !set.has_file_boundary(lo, hi),
+            Source::Named(group) => group.opm_continuous(&mut self.mounted_files, lo, hi),
+            Source::Spk(_) => false,
+        }
     }
 
     /// Returns `target` relative to `center`, both NAIF IDs (`0` = SSB), at TDB
@@ -475,7 +516,21 @@ impl Ephemeris {
             return Ok(State::default());
         }
         match &self.source {
-            Source::Opm2(opm) => opm.state(target, center, tdb),
+            Source::Opm2(opm) => opm
+                .state_cached::<false>(target, center, tdb, &mut self.opm_segments)
+                .map(|s| s.0),
+            Source::Named(group) => sources::state::<false>(
+                group,
+                &mut self.mounted_files,
+                &mut self.opm_segments,
+                &mut self.spk_records,
+                target,
+                center,
+                Epoch::from_split_jd(tdb),
+                tdb,
+                true,
+            )
+            .map(|s| s.0),
             Source::Spk(_) => self.state_at_epoch(target, center, Epoch::from_split_jd(tdb)),
         }
     }
@@ -496,7 +551,25 @@ impl Ephemeris {
         }
         let kernels = match &mut self.source {
             Source::Opm2(opm) => {
-                return opm.state_with_derivatives::<ACCEL>(target, center, et.split_jd()?)
+                return opm.state_cached::<ACCEL>(
+                    target,
+                    center,
+                    et.split_jd()?,
+                    &mut self.opm_segments,
+                )
+            }
+            Source::Named(group) => {
+                return sources::state::<ACCEL>(
+                    group,
+                    &mut self.mounted_files,
+                    &mut self.opm_segments,
+                    &mut self.spk_records,
+                    target,
+                    center,
+                    et,
+                    et.split_jd()?,
+                    true,
+                )
             }
             Source::Spk(kernels) => kernels,
         };
@@ -507,8 +580,11 @@ impl Ephemeris {
             if let Some(j) = center_chain.iter().position(|(other, _)| id == other) {
                 for (chain, count, sign) in [(&target_chain, i, 1.0), (&center_chain, j, -1.0)] {
                     for leg in chain[..count].iter().filter_map(|(_, leg)| *leg) {
-                        let (state, acc) =
-                            kernels[leg.kernel].evaluate::<ACCEL>(leg.segment, et)?;
+                        let (state, acc) = kernels[leg.kernel].evaluate::<ACCEL>(
+                            leg.segment,
+                            et,
+                            &mut self.spk_records,
+                        )?;
                         out.0.accumulate(state, sign);
                         if ACCEL {
                             for (out, a) in out.1.iter_mut().zip(acc) {

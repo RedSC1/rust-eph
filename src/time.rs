@@ -129,11 +129,20 @@ impl JplRelease {
 }
 
 impl Ephemeris {
+    /// Effective historical lunar tidal acceleration, in arcseconds per
+    /// century squared. A named group's explicit setting takes precedence
+    /// over the legacy solution preset.
+    pub fn lunar_tidal_acceleration(&self) -> f64 {
+        self.tidal_override
+            .unwrap_or_else(|| self.release().lunar_tidal_acceleration())
+    }
+
     /// Estimated TT minus UT1 in seconds, evaluated at the supplied UT1 date.
     /// This uses the loaded solution's historical preset, not UTC or EOP.
     pub fn delta_t_seconds(&self, ut1: JulianDate) -> f64 {
         let year = decimal_year(ut1);
-        base_delta_t(year) + tidal_correction(year, self.release())
+        base_delta_t(year)
+            + tidal_correction_for_acceleration(year, self.lunar_tidal_acceleration())
     }
 
     pub fn ut1_to_tt(&self, ut1: JulianDate) -> Result<JulianDate, Error> {
@@ -205,10 +214,15 @@ fn decimal_year(jd: JulianDate) -> f64 {
         + ((jd.day - start) as f64 + (jd.fraction + 0.5)) / (january_first(year + 1) - start) as f64
 }
 
+#[cfg(test)]
 fn tidal_correction(year: f64, release: JplRelease) -> f64 {
+    tidal_correction_for_acceleration(year, release.lunar_tidal_acceleration())
+}
+
+fn tidal_correction_for_acceleration(year: f64, acceleration: f64) -> f64 {
     // Historical occultation-based estimates, not the modern measured dates.
     let centuries = ((year - TIDAL_REFERENCE_YEAR) / 100.0).min(0.0);
-    -0.91072 * (release.lunar_tidal_acceleration() - S15_TIDAL_ACCELERATION) * centuries * centuries
+    -0.91072 * (acceleration - S15_TIDAL_ACCELERATION) * centuries * centuries
 }
 
 fn parabola(year: f64) -> f64 {

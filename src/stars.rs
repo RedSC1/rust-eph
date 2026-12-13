@@ -2,6 +2,8 @@
 
 mod catalog;
 mod visibility;
+#[cfg(test)]
+pub(crate) use catalog::tests::sample as sample_catalog;
 pub use catalog::{CatalogStar, StarCatalog};
 
 use std::f64::consts::TAU;
