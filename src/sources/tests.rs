@@ -159,6 +159,14 @@ fn named_group_combines_mapped_opm2_and_spk_without_switching_tidal_policy() {
     let file_b = Backing::open(&temp.0.join("eros.bsp"), Access::Mapped).unwrap();
     assert!(Arc::ptr_eq(&file_a, &file_b));
     assert!(file_a.mapping().is_some());
+    set_source_tidal_acceleration("test_mix", "de442").unwrap();
+    let unadjusted = Ephemeris::from_source("test_mix").unwrap();
+    let past = jd(2_000_000.0);
+    assert_eq!(
+        unadjusted.delta_t_seconds(past),
+        Ephemeris::from_backend(Source::Spk(Vec::new()), JplRelease::De442).delta_t_seconds(past)
+    );
+    assert_ne!(a.delta_t_seconds(past), unadjusted.delta_t_seconds(past));
 }
 
 #[test]

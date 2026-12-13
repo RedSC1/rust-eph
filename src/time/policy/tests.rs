@@ -179,7 +179,9 @@ fn utc_estimate_matches_taiyin_delta_t_path() {
     let mut cases = Vec::new();
     let mut input = String::new();
     // Both libraries use Gregorian civil labels after the 1582 reform.
-    for year in [1600, 1800, 1953, 1969, 1972, 2000, 2051] {
+    for year in [
+        1600, 1800, 1949, 1950, 1952, 1953, 1969, 1972, 2000, 2050, 2051,
+    ] {
         for (m, d, h, min, s) in [
             (1, 1, 0, 0, 0.0),
             (6, 18, 12, 24, 2.75),
@@ -231,4 +233,56 @@ fn utc_estimate_matches_taiyin_delta_t_path() {
         "{} estimates, max UT1/TT/TDB difference {max:.3e} s",
         cases.len()
     );
+}
+
+#[test]
+#[ignore = "requires the separately built Taiyin time-scales oracle"]
+fn historical_delta_t_matches_taiyin_for_split_ut1() {
+    use crate::time::january_first;
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let de441 = eph(JplRelease::De441);
+    let de442 = eph(JplRelease::De442);
+    let mut input = String::new();
+    let mut cases = Vec::new();
+    let years = [
+        -13000, -4000, -1000, -821, -820, -800, -770, -721, -720, -719, 0, 400, 1000, 1582, 1700,
+        1800, 1900, 1949, 1950, 1951, 1952, 1953, 1954, 1962, 2000, 2050, 2051, 2200,
+    ];
+    for year in years {
+        let jan1 = JulianDate::from_parts(january_first(year) - 1, 0.5).unwrap();
+        for seconds in [-86400.0, -1.0, 0.0, 1.0, 60.0 * 86400.0, 180.0 * 86400.0] {
+            let ut1 = jan1.add_seconds(seconds).unwrap();
+            let (day, fraction) = ut1.parts();
+            for (family, eph) in [(441, &de441), (0, &de442)] {
+                writeln!(input, "{family} {day} {fraction:.17}").unwrap();
+                cases.push((ut1, family, eph.delta_t_seconds(ut1)));
+            }
+        }
+    }
+    let mut child = Command::new(
+        std::env::var_os("RUST_EPH_TIME_SCALES_ORACLE").expect("set RUST_EPH_TIME_SCALES_ORACLE"),
+    )
+    .arg("--delta-t-ut1")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let send = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = child.wait_with_output().unwrap();
+    send.join().unwrap().unwrap();
+    assert!(output.status.success(), "{}", output.status);
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(out.lines().count(), cases.len());
+    let mut max = 0.0_f64;
+    for ((ut1, family, rust), row) in cases.iter().zip(out.lines()) {
+        let cpp: f64 = row.parse().unwrap();
+        let difference = (cpp - rust).abs();
+        assert!(difference < 1e-8, "{ut1:?}, {family}: {cpp} vs {rust}");
+        max = max.max(difference);
+    }
+    println!("{} estimates, max ΔT difference {max:.3e} s", cases.len());
 }

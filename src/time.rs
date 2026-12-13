@@ -14,7 +14,10 @@ const J2000: i64 = 2_451_545;
 const DAY: f64 = 86_400.0;
 const MIN_JD_DAY: i64 = -10_000_000;
 const MAX_JD_DAY: i64 = 10_000_000;
-const S15_TIDAL_ACCELERATION: f64 = -25.85;
+// Morrison & Stephenson (2004) extrapolation and Morrison et al. (2021), table S5.
+const PARABOLA_TIDAL_ACCELERATION: f64 = -26.0;
+const HISTORICAL_SPLINE_TIDAL_ACCELERATION: f64 = -25.82;
+const DE441_TIDAL_ACCELERATION: f64 = -25.936;
 const TIDAL_REFERENCE_YEAR: f64 = 1955.5;
 
 /// A split Julian date. The method taking the date specifies its time scale.
@@ -117,21 +120,25 @@ impl Epoch {
 }
 
 impl JplRelease {
-    /// Lunar secular tidal acceleration used by the historical time model,
-    /// in arcseconds per century squared.
+    /// Target acceleration for the DE441 historical profile, or the observed
+    /// historical spline's reference value for the unadjusted DE442 profile.
+    /// The latter is not a DE442-specific tidal constant. Units: arcsec/century².
     pub fn lunar_tidal_acceleration(self) -> f64 {
+        self.tidal_profile()
+            .unwrap_or(HISTORICAL_SPLINE_TIDAL_ACCELERATION)
+    }
+
+    pub(crate) fn tidal_profile(self) -> Option<f64> {
         match self {
-            Self::De441 => -25.936,
-            // No DE442-specific adjustment: retain Taiyin's S15 baseline.
-            Self::De442 => S15_TIDAL_ACCELERATION,
+            Self::De441 => Some(DE441_TIDAL_ACCELERATION),
+            Self::De442 => None,
         }
     }
 }
 
 impl Ephemeris {
-    /// Effective historical lunar tidal acceleration, in arcseconds per
-    /// century squared. A named group's explicit setting takes precedence
-    /// over the legacy solution preset.
+    /// Explicit target acceleration in arcsec/century², or the historical
+    /// spline's reference value if the source uses the unadjusted baseline.
     pub fn lunar_tidal_acceleration(&self) -> f64 {
         self.tidal_override
             .unwrap_or_else(|| self.release().lunar_tidal_acceleration())
@@ -141,8 +148,13 @@ impl Ephemeris {
     /// This uses the loaded solution's historical preset, not UTC or EOP.
     pub fn delta_t_seconds(&self, ut1: JulianDate) -> f64 {
         let year = decimal_year(ut1);
-        base_delta_t(year)
-            + tidal_correction_for_acceleration(year, self.lunar_tidal_acceleration())
+        match self
+            .tidal_override
+            .or_else(|| self.release().tidal_profile())
+        {
+            Some(acceleration) => adjusted_delta_t(year, acceleration),
+            None => base_delta_t(year),
+        }
     }
 
     pub fn ut1_to_tt(&self, ut1: JulianDate) -> Result<JulianDate, Error> {
@@ -214,20 +226,38 @@ fn decimal_year(jd: JulianDate) -> f64 {
         + ((jd.day - start) as f64 + (jd.fraction + 0.5)) / (january_first(year + 1) - start) as f64
 }
 
-#[cfg(test)]
-fn tidal_correction(year: f64, release: JplRelease) -> f64 {
-    tidal_correction_for_acceleration(year, release.lunar_tidal_acceleration())
+fn tidal_coefficient(acceleration: f64, baseline: f64) -> f64 {
+    -0.91072 * (acceleration - baseline)
 }
 
-fn tidal_correction_for_acceleration(year: f64, acceleration: f64) -> f64 {
-    // Historical occultation-based estimates, not the modern measured dates.
-    let centuries = ((year - TIDAL_REFERENCE_YEAR) / 100.0).min(0.0);
-    -0.91072 * (acceleration - S15_TIDAL_ACCELERATION) * centuries * centuries
+fn tidal_correction(year: f64, acceleration: f64, baseline: f64) -> f64 {
+    let u = (year - TIDAL_REFERENCE_YEAR) / 100.0;
+    tidal_coefficient(acceleration, baseline) * u * u
+}
+
+fn tidal_correction_rate(year: f64, acceleration: f64, baseline: f64) -> f64 {
+    let u = (year - TIDAL_REFERENCE_YEAR) / 100.0;
+    tidal_coefficient(acceleration, baseline) * 2.0 * u / 100.0
 }
 
 fn parabola(year: f64) -> f64 {
     let u = (year - 1820.0) / 100.0;
     -20.0 + 32.0 * u * u
+}
+
+fn parabola_rate(year: f64) -> f64 {
+    64.0 * (year - 1820.0) / 10_000.0
+}
+
+fn historical_spline(year: f64) -> (f64, f64) {
+    let i = HISTORICAL.partition_point(|row| year >= row[1]);
+    let [start, end, a3, a2, a1, a0] = HISTORICAL[i];
+    let span = end - start;
+    let u = (year - start) / span;
+    (
+        ((a3 * u + a2) * u + a1) * u + a0,
+        (3.0 * a3 * u * u + 2.0 * a2 * u + a1) / span,
+    )
 }
 
 fn hermite(x: f64, p0: f64, p1: f64, m0: f64, m1: f64) -> f64 {
@@ -254,10 +284,7 @@ fn base_delta_t(year: f64) -> f64 {
         );
     }
     if year < ANNUAL_START as f64 {
-        let i = HISTORICAL.partition_point(|row| year >= row[1]);
-        let [start, end, a3, a2, a1, a0] = HISTORICAL[i];
-        let u = (year - start) / (end - start);
-        return ((a3 * u + a2) * u + a1) * u + a0;
+        return historical_spline(year).0;
     }
     let last = ANNUAL.len() - 1;
     let last_year = (ANNUAL_START + last as i64) as f64;
@@ -279,6 +306,65 @@ fn base_delta_t(year: f64) -> f64 {
     )
 }
 
+fn adjusted_delta_t(year: f64, acceleration: f64) -> f64 {
+    let annual_start = ANNUAL_START as f64;
+    if year >= annual_start {
+        return base_delta_t(year);
+    }
+    const EARLY: f64 = -820.0;
+    let spline_start = HISTORICAL[0][0];
+    if year < EARLY {
+        return parabola(year) + tidal_correction(year, acceleration, PARABOLA_TIDAL_ACCELERATION);
+    }
+    let corrected_spline = |y| {
+        let (value, rate) = historical_spline(y);
+        (
+            value + tidal_correction(y, acceleration, HISTORICAL_SPLINE_TIDAL_ACCELERATION),
+            rate + tidal_correction_rate(y, acceleration, HISTORICAL_SPLINE_TIDAL_ACCELERATION),
+        )
+    };
+    if year < spline_start {
+        let span = spline_start - EARLY;
+        let (right, right_rate) = corrected_spline(spline_start);
+        return hermite(
+            (year - EARLY) / span,
+            parabola(EARLY) + tidal_correction(EARLY, acceleration, PARABOLA_TIDAL_ACCELERATION),
+            right,
+            (parabola_rate(EARLY)
+                + tidal_correction_rate(EARLY, acceleration, PARABOLA_TIDAL_ACCELERATION))
+                * span,
+            right_rate * span,
+        );
+    }
+    let [start, last_knot, a3, a2, a1, a0] = HISTORICAL[HISTORICAL.len() - 2];
+    if year < last_knot {
+        return corrected_spline(year).0;
+    }
+    // Use the left limits at the final knot even if the published rounded
+    // coefficients do not give exactly the same result from the right.
+    let left = ((a3 + a2) + a1)
+        + a0
+        + tidal_correction(
+            last_knot,
+            acceleration,
+            HISTORICAL_SPLINE_TIDAL_ACCELERATION,
+        );
+    let left_rate = (3.0 * a3 + 2.0 * a2 + a1) / (last_knot - start)
+        + tidal_correction_rate(
+            last_knot,
+            acceleration,
+            HISTORICAL_SPLINE_TIDAL_ACCELERATION,
+        );
+    let span = annual_start - last_knot;
+    hermite(
+        (year - last_knot) / span,
+        left,
+        ANNUAL[0],
+        left_rate * span,
+        (ANNUAL[1] - ANNUAL[0]) * span,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,17 +377,44 @@ mod tests {
         );
         assert_eq!(january_first(1583) - january_first(1582), 355);
         assert_eq!(decimal_year(JulianDate::from_jd(-0.5).unwrap()), -4712.0);
-        assert!((tidal_correction(-720.0, JplRelease::De441) - 56.065181951648).abs() < 1e-8);
-        assert_eq!(tidal_correction(1962.0, JplRelease::De441), 0.0);
         assert_eq!(base_delta_t(1972.0), 42.2294859);
     }
 
     #[test]
-    fn de442_uses_the_unadjusted_historical_baseline() {
-        for year in [-720.0, 1800.0, 1955.5, 2000.0] {
-            assert_eq!(tidal_correction(year, JplRelease::De442), 0.0);
+    fn de441_adjusts_each_historical_source_and_preserves_annual_values() {
+        let de441 = |year| adjusted_delta_t(year, DE441_TIDAL_ACCELERATION);
+        for (year, expected) in [
+            (-1000.0, 25_376.76722423501),
+            (-820.0, 22_237.81989967564),
+            (-720.0, 20_447.47080356269),
+            (0.0, 10_481.71044940205),
+            (1800.0, 18.622448672448),
+        ] {
+            assert!((de441(year) - expected).abs() < 1e-9, "{year}");
         }
-        assert!(tidal_correction(1800.0, JplRelease::De441) > 0.0);
+        for year in [-820.0, -720.0, 1950.0, 1953.0] {
+            let value = de441(year);
+            assert!((de441(year - 1e-8) - value).abs() < 1e-6, "{year}");
+            assert!((de441(year + 1e-8) - value).abs() < 1e-6, "{year}");
+            let h = 1e-4;
+            let left = (3.0 * value - 4.0 * de441(year - h) + de441(year - 2.0 * h)) / (2.0 * h);
+            let right = (-3.0 * value + 4.0 * de441(year + h) - de441(year + 2.0 * h)) / (2.0 * h);
+            assert!((left - right).abs() < 1e-6, "{year}: {left} vs {right}");
+        }
+        assert_eq!(de441(1953.0), 30.0);
+        for quarter in (1953 * 4)..=(2200 * 4) {
+            let year = f64::from(quarter) / 4.0;
+            assert_eq!(de441(year), base_delta_t(year), "{year}");
+        }
+    }
+
+    #[test]
+    fn de442_uses_the_unadjusted_historical_baseline() {
+        let eph = Ephemeris::from_backend(crate::Source::Spk(Vec::new()), JplRelease::De442);
+        for year in [-1000, -720, 1800, 1950, 1953, 2000] {
+            let jd = JulianDate::from_parts(january_first(year), 0.0).unwrap();
+            assert_eq!(eph.delta_t_seconds(jd), base_delta_t(decimal_year(jd)));
+        }
     }
 
     #[test]

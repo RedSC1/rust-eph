@@ -84,7 +84,8 @@ pub(crate) struct Group {
 
 struct Registry {
     groups: BTreeMap<String, Arc<Group>>,
-    tides: BTreeMap<String, f64>,
+    // None is the built-in unadjusted baseline, not a lunar acceleration.
+    tides: BTreeMap<String, Option<f64>>,
 }
 
 impl Registry {
@@ -104,14 +105,8 @@ fn registry() -> &'static RwLock<Registry> {
         RwLock::new(Registry {
             groups: BTreeMap::new(),
             tides: BTreeMap::from([
-                (
-                    "de441".to_owned(),
-                    JplRelease::De441.lunar_tidal_acceleration(),
-                ),
-                (
-                    "de442".to_owned(),
-                    JplRelease::De442.lunar_tidal_acceleration(),
-                ),
+                ("de441".to_owned(), JplRelease::De441.tidal_profile()),
+                ("de442".to_owned(), JplRelease::De442.tidal_profile()),
             ]),
         })
     })
@@ -147,7 +142,7 @@ pub fn register_tidal_acceleration(id: &str, value: f64) -> Result<(), Error> {
             "tidal acceleration ID is already registered",
         ));
     }
-    registry.tides.insert(id.to_owned(), value);
+    registry.tides.insert(id.to_owned(), Some(value));
     Ok(())
 }
 
@@ -163,7 +158,7 @@ pub fn set_source_tidal_acceleration(source: &str, profile: &str) -> Result<(), 
         .groups
         .get_mut(source)
         .ok_or_else(|| Error::UnknownSource(source.to_owned()))?;
-    Arc::make_mut(group).tidal_acceleration = Some(value);
+    Arc::make_mut(group).tidal_acceleration = value;
     Ok(())
 }
 

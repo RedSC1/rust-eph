@@ -96,16 +96,9 @@ static CompiledEphemerisBlock block_for(const ObserverSource& source) {
 }
 
 static bool delta_t_at(const SplitJulianDate& jd, double& base, double& corrected) {
-    CalendarDateTime calendar;
-    if (!reverse_julian_day_split(jd, &calendar)) return false;
-    SplitJulianDate start, next;
-    if (!julian_day_split({calendar.year, 1, 1, 0, 0, 0.0}, &start)
-        || !julian_day_split({calendar.year + 1, 1, 1, 0, 0, 0.0}, &next)) return false;
-    const double year = calendar.year + (jd - start) / (next - start);
     base = estimated_delta_t_seconds_from_ut1_jd(jd);
-    const double centuries = std::min(0.0, (year - 1955.5) / 100.0);
-    corrected = base - 0.91072 * (-25.936 + 25.85) * centuries * centuries;
-    return true;
+    corrected = estimated_delta_t_de441_seconds_for_decimal_year(decimal_year_from_jd(jd));
+    return std::isfinite(corrected);
 }
 
 static int compare_apparent(const SpkKernel& kernel, bool longitude_rate) {

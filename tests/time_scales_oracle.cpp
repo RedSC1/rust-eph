@@ -5,7 +5,6 @@
 #include "taiyin/internal/gzip.h"
 #include "taiyin/time.h"
 
-#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -15,14 +14,23 @@
 using namespace taiyin;
 using namespace taiyin::internal;
 
-// RustEph's existing DE441 preset has this correction; Taiyin's default
-// registration is intentionally a no-op. Match the models in this oracle only.
-static double de441_tidal_correction(const SplitJulianDate& ut1, int, int, const void*) {
-    const double centuries = std::min(0.0, (decimal_year_from_jd(ut1) - 1955.5) / 100.0);
-    return -0.91072 * (-25.936 + 25.85) * centuries * centuries;
-}
-
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--delta-t-ut1") {
+        int family;
+        long long day;
+        double fraction;
+        std::cout << std::setprecision(17);
+        while (std::cin >> family >> day >> fraction) {
+            const SplitJulianDate ut1(day, fraction);
+            const int model = family == dispatch::EPHEMERIS_FAMILY_DE441
+                ? dispatch::DELTA_T_ESTIMATED_DE441 : dispatch::DELTA_T_ESTIMATED_DEFAULT;
+            const double delta_t = dispatch::eval_delta_t_with_ephemeris_correction(
+                model, family, ut1, nullptr, nullptr);
+            if (!std::isfinite(delta_t)) return 7;
+            std::cout << delta_t << '\n';
+        }
+        return std::cin.eof() ? 0 : 8;
+    }
     if (argc == 3 && std::string(argv[1]) == "--dump-builtin-eop") {
         std::vector<uint8_t> raw;
         if (!gzip_decompress(builtin_finals2000a_all_gz(), builtin_finals2000a_all_gz_size(), &raw)) return 1;
@@ -33,14 +41,12 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--estimate") {
         TimeScaleOptions options = default_time_scale_options();
         options.allow_utc_out_of_range_estimate = true;
-        constexpr int tide_id = 1701;
-        dispatch::register_delta_t_ephemeris_correction(tide_id, de441_tidal_correction);
-        if (!dispatch::bind_delta_t_ephemeris_correction(options.delta_t_model_id,
-                dispatch::EPHEMERIS_FAMILY_DE441, tide_id)) return 5;
         CalendarDateTime clock;
         std::cout << std::setprecision(17);
         while (std::cin >> options.ephemeris_family_id >> clock.year >> clock.month
                         >> clock.day >> clock.hour >> clock.minute >> clock.second) {
+            options.delta_t_model_id = options.ephemeris_family_id == dispatch::EPHEMERIS_FAMILY_DE441
+                ? dispatch::DELTA_T_ESTIMATED_DE441 : dispatch::DELTA_T_ESTIMATED_DEFAULT;
             PreciseTimeScales value;
             TimeScaleDiagnostic diagnostic;
             if (!make_time_scales_from_utc(clock, nullptr, &options, &value, &diagnostic)

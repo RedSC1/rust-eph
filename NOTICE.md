@@ -6,9 +6,9 @@ RedSC1, at revision `e2821d5`. The applicable Apache-2.0 license text is in
 `TAIYIN-LICENSE`. Luna ports the calculations to Rust and adds an explicit
 DE441 time preset and split-epoch SPK evaluation.
 
-- The historical spline represents Stephenson, Morrison & Hohenkerk,
-  *Measurement of the Earth's rotation: 720 BC to AD 2015*,
-  [DOI 10.1098/rspa.2016.0404](https://doi.org/10.1098/rspa.2016.0404).
+- The historical spline follows Table S5 of Morrison et al., *Addendum
+  2020*, [DOI 10.1098/rspa.2020.0776](https://doi.org/10.1098/rspa.2020.0776),
+  which updates the original Stephenson, Morrison & Hohenkerk 2016 series.
 - Taiyin's 1962–2025 January control points are derived from the
   [IERS 20 C04 series](https://hpiers.obspm.fr/eop-pc/products/combined/C04.html)
   and [published TAI−UTC history](https://hpiers.obspm.fr/iers/bul/bulc/UTC-TAI.history).

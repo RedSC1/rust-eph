@@ -298,13 +298,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   The position calls do not compute rates. No Shapiro delay or refraction
   is provided. The short Taiyin TT/TDB model is an approximation, not a
   time ephemeris.
-- `delta_t_seconds(ut1)` estimates TT−UT1. The DE441 preset adjusts Taiyin's
-  historical baseline from −25.85 to −25.936 arcsec/century² with the
-  secular correction −0.91072 × (difference in acceleration) × ((year−1955.5)/100)²
-  before 1955.5. DE442 uses Taiyin's unadjusted baseline; it does not apply the
-  DE441-specific correction or assume a separate DE442 tidal constant. Neither
-  preset changes modern table values or the BSP's Moon position. The UT1
-  path uses this model, not UTC or EOP.
+- `delta_t_seconds(ut1)` estimates TT−UT1. The DE441 preset adjusts the
+  ancient parabola from −26.0 and the historical spline from −25.82 to
+  −25.936 arcsec/century². The two adjusted pieces join smoothly at the
+  ends of the −820 to −720 bridge; a short bridge from 1950 joins the
+  unchanged annual values at 1953. DE442 uses Taiyin's unadjusted baseline,
+  without assuming a separate DE442 tidal constant. Neither preset changes
+  values from 1953 onward or the BSP's Moon position. The UT1 path uses this
+  model, not UTC or EOP.
 - `ut1_to_tt` and `tt_to_ut1` use split Julian dates; use `from_parts` when
   fractional precision matters. The inverse may return an error at tiny jumps
   in the rounded historical spline. No alternate model is selected if a
@@ -419,14 +420,15 @@ IERS_LEAP_SECONDS=/path/to/leap-seconds.list IERS_FINALS2000A=/path/to/finals200
     cargo test --release --locked --test time_scales -- --include-ignored --nocapture
 RUST_EPH_TIME_SCALES_ORACLE=/tmp/rust-eph-time-oracle \
     cargo test --release --locked --lib utc_estimate_matches_taiyin_delta_t_path -- --ignored --nocapture
+RUST_EPH_TIME_SCALES_ORACLE=/tmp/rust-eph-time-oracle \
+    cargo test --release --locked --lib historical_delta_t_matches_taiyin_for_split_ut1 -- --ignored --nocapture
 ```
 
 Use the `all` series for this test: it covers dates from 1973. On a leap day,
 the test deliberately checks the difference caused by Taiyin's raw DUT1
 interpolation instead of treating it as the reference.
-For the estimate comparison the oracle explicitly enables the RustEph
-DE441 tidal correction in Taiyin for matching inputs; neither library's
-default historical model is altered by the test.
+For the estimate comparison the oracle explicitly selects Taiyin's DE441
+ΔT model for the DE441 preset and the unadjusted model for DE442.
 
 ### Geocentric apparent longitude rate
 
@@ -1860,8 +1862,8 @@ DE441_BSP=/absolute/path/to/de441.bsp LUNA_EVENT_ORACLE=/tmp/luna-event-oracle \
 
 The C++ oracle calls Taiyin's longitude and lunar-phase search functions.
 For apparent lunar nodes it separately brackets zero latitude using Taiyin's
-apparent positions. The test oracle explicitly applies RustEph's DE441 tidal
-ΔT correction for UT1 comparisons; neither library's default is changed.
+apparent positions. The test oracle explicitly selects Taiyin's DE441 ΔT
+model for UT1 comparisons.
 Coverage errors at the two ends of the BSP are compared against raw Taiyin
 positions, since Taiyin's bounded event API can report those as no event.
 Across 145 interior TT/UT1 queries, the largest event-time difference among
@@ -1918,8 +1920,7 @@ DE441_BSP=/absolute/path/to/de441.bsp TAIYIN_ORACLE=/tmp/luna-taiyin-oracle \
 The geometric oracle uses the exact same TDB seconds in both readers. The
 apparent oracle uses Taiyin's correction pipeline with the same light-time,
 deflection and aberration options and Taiyin's two true-of-date matrices.
-Its UT1 comparison applies the published
-DE441 tidal adjustment separately to Taiyin's baseline so a model difference
+Its UT1 comparison selects Taiyin's DE441 ΔT model so a model difference
 is not counted as a position error. These tests compare implementations, not
 the physical accuracy of the ephemeris or historical ΔT, precession and nutation models.
 

@@ -23,18 +23,6 @@
 using namespace taiyin;
 using namespace taiyin::runtime;
 
-static double luna_de441_tidal_correction(const SplitJulianDate& ut, int, int, const void*) {
-    CalendarDateTime calendar;
-    SplitJulianDate start, next;
-    if (!reverse_julian_day_split(ut, &calendar)
-        || !julian_day_split({calendar.year, 1, 1, 0, 0, 0.0}, &start)
-        || !julian_day_split({calendar.year + 1, 1, 1, 0, 0, 0.0}, &next))
-        return std::numeric_limits<double>::quiet_NaN();
-    const double year = calendar.year + (ut - start) / (next - start);
-    const double centuries = std::min(0.0, (year - 1955.5) / 100.0);
-    return -0.91072 * (-25.936 + 25.85) * centuries * centuries;
-}
-
 static double offset_seconds(const SplitJulianDate& jd, const SplitJulianDate& start) {
     return split_julian_date_is_finite(jd) ? (jd - start) * 86400.0
         : std::numeric_limits<double>::quiet_NaN();
@@ -174,13 +162,8 @@ int main(int argc, char** argv) {
         || native_context_use_solar_deflector(&ctx) != TAIYIN_STATUS_OK
         || native_context_set_route_rule(&ctx, opm2 ? TAIYIN_EPHEMERIS_ROUTE_OPM2
                                                     : TAIYIN_EPHEMERIS_ROUTE_SPK) != TAIYIN_STATUS_OK
-        || native_context_set_delta_t_model(&ctx, dispatch::DELTA_T_ESTIMATED_DEFAULT,
+        || native_context_set_delta_t_model(&ctx, dispatch::DELTA_T_ESTIMATED_DE441,
             dispatch::EPHEMERIS_FAMILY_DE441) != TAIYIN_STATUS_OK) return 3;
-    constexpr int tide_id = 1701;
-    // Match RustEph's historical ΔT only in this reference process.
-    dispatch::register_delta_t_ephemeris_correction(tide_id, luna_de441_tidal_correction);
-    if (!dispatch::bind_delta_t_ephemeris_correction(dispatch::DELTA_T_ESTIMATED_DEFAULT,
-            dispatch::EPHEMERIS_FAMILY_DE441, tide_id)) return 3;
     ctx.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
     ctx.eclipse_shadow_model_id = dispatch::ECLIPSE_SHADOW_NASA_DANJON;
     ctx.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
