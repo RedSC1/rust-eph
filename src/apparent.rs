@@ -5,6 +5,7 @@ mod eclipse_state;
 mod kinematics;
 mod longitude_rate;
 mod occultation;
+mod small_body;
 
 pub(crate) use kinematics::Motion;
 
@@ -155,6 +156,27 @@ fn short_arc([x0, y0]: [f64; 2], [x1, y1]: [f64; 2]) -> f64 {
     (x0 * y1 - y0 * x1).atan2(x0 * x1 + y0 * y1)
 }
 
+fn solve_light_time(
+    reception: Epoch,
+    observer: Vector,
+    geometric: Vector,
+    mut position_ssb: impl FnMut(Epoch) -> Result<Vector, Error>,
+) -> Result<(Vector, Vector, f64, f64), Error> {
+    let (_, initial_distance) = direction(geometric)?;
+    let mut delay = initial_distance * LIGHT_SECONDS_PER_KM;
+    for _ in 0..8 {
+        let emitted = position_ssb(reception.shifted(-delay))?;
+        let source = sub(emitted, observer);
+        let (p, distance) = direction(source)?;
+        let next_delay = distance * LIGHT_SECONDS_PER_KM;
+        if (next_delay - delay).abs() <= LIGHT_TIME_TOLERANCE {
+            return Ok((source, p, distance, next_delay));
+        }
+        delay = next_delay;
+    }
+    Err(Error::LightTimeDidNotConverge)
+}
+
 impl Ephemeris {
     fn astrometric_direction(
         &mut self,
@@ -163,19 +185,9 @@ impl Ephemeris {
         observer: Vector,
         geometric: Vector,
     ) -> Result<(Vector, Vector, f64, f64), Error> {
-        let (_, initial_distance) = direction(geometric)?;
-        let mut delay = initial_distance * LIGHT_SECONDS_PER_KM;
-        for _ in 0..8 {
-            let emitted = self.state_at_epoch(target, SSB, reception.shifted(-delay))?;
-            let source = sub(emitted.position_km, observer);
-            let (p, distance) = direction(source)?;
-            let next_delay = distance * LIGHT_SECONDS_PER_KM;
-            if (next_delay - delay).abs() <= LIGHT_TIME_TOLERANCE {
-                return Ok((source, p, distance, next_delay));
-            }
-            delay = next_delay;
-        }
-        Err(Error::LightTimeDidNotConverge)
+        solve_light_time(reception, observer, geometric, |et| {
+            Ok(self.state_at_epoch(target, SSB, et)?.position_km)
+        })
     }
 
     // Position-only pair used by Taiyin's lunar-shadow sampler. Both bodies
@@ -309,7 +321,9 @@ impl Ephemeris {
         frame: ApparentFrame,
         offset: Option<State>,
     ) -> Result<FramedApparentPosition, Error> {
-        Ok(self.apparent_cartesian_at_offset(target, tt, frame, offset)?.framed(frame))
+        Ok(self
+            .apparent_cartesian_at_offset(target, tt, frame, offset)?
+            .framed(frame))
     }
 
     /// The Cartesian part of the apparent solve. A reception ICRF offset is
@@ -324,6 +338,19 @@ impl Ephemeris {
         if target == EARTH {
             return Err(Error::UndefinedDirection);
         }
+        self.apparent_cartesian_from(tt, frame, offset, target == SUN, |eph, et| {
+            Ok(eph.state_at_epoch(target, SSB, et)?.position_km)
+        })
+    }
+
+    fn apparent_cartesian_from(
+        &mut self,
+        tt: JulianDate,
+        frame: ApparentFrame,
+        offset: Option<State>,
+        is_sun: bool,
+        mut position_ssb: impl FnMut(&mut Self, Epoch) -> Result<Vector, Error>,
+    ) -> Result<ApparentCartesian, Error> {
         let reception = tdb_from_tt(tt);
         let earth = self.state_at_epoch(EARTH, SSB, reception)?;
         let observer = match offset {
@@ -333,25 +360,25 @@ impl Ephemeris {
                 velocity_km_s: add(earth.velocity_km_s, o.velocity_km_s),
             },
         };
-        let target_pos = self.state_at_epoch(target, SSB, reception)?.position_km;
-        let sun_pos = if target == SUN {
+        let target_pos = position_ssb(self, reception)?;
+        let sun_pos = if is_sun {
             target_pos
         } else {
             self.state_at_epoch(SUN, SSB, reception)?.position_km
         };
         let observer_from_sun = sub(observer.position_km, sun_pos);
-        let (source, p, distance, delay) = self.astrometric_direction(
-            target,
+        let (source, p, distance, delay) = solve_light_time(
             reception,
             observer.position_km,
             sub(target_pos, observer.position_km),
+            |et| position_ssb(self, et),
         )?;
         let icrf = correct_apparent_direction(
             p,
             source,
             observer_from_sun,
             observer.velocity_km_s,
-            target != SUN,
+            !is_sun,
         )?;
         let direction = if frame == ApparentFrame::Icrf {
             icrf

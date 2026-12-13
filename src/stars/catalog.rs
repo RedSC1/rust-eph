@@ -1,11 +1,10 @@
 //! Explicit, read-only Taiyin TSC1 v1 catalogs (including TSC1 lite).
 
-use std::ops::{Deref, Range};
+use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
 
 use super::{StarAstrometry, JULIAN_YEAR_DAYS};
-use crate::file_store::{Access, Backing};
+use crate::file_store::{Access, CatalogBytes};
 use crate::{Error, JulianDate};
 
 const HEADER_BYTES: usize = 132;
@@ -14,30 +13,6 @@ const ALIAS_BYTES: usize = 16;
 const HAS_RADIAL_VELOCITY: u16 = 1 << 4;
 const HAS_PARALLAX: u16 = 1 << 5;
 const BAD: Error = Error::InvalidTsc1("invalid or truncated table");
-
-enum CatalogBytes {
-    Owned(Vec<u8>),
-    Mapped(Arc<Backing>),
-}
-
-impl Deref for CatalogBytes {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Owned(data) => data,
-            Self::Mapped(backing) => backing.mapping().expect("mapped catalog backing"),
-        }
-    }
-}
-
-impl std::fmt::Debug for CatalogBytes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CatalogBytes")
-            .field("len", &self.len())
-            .finish()
-    }
-}
 
 /// One explicitly selected catalog. No default catalog or search path is used.
 #[derive(Debug)]
@@ -63,10 +38,7 @@ impl StarCatalog {
     }
 
     pub(crate) fn open(path: &Path, access: Access) -> Result<Self, Error> {
-        match access {
-            Access::Read => Self::from_tsc1_bytes(std::fs::read(path)?),
-            Access::Mapped => Self::parse(CatalogBytes::Mapped(Backing::open(path, access)?)),
-        }
+        Self::parse(CatalogBytes::open(path, access)?)
     }
 
     /// Parse an owned TSC1 v1 byte buffer. TSC1 lite uses the same format.

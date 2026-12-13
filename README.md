@@ -5,6 +5,21 @@ events. It reads explicit SPK or OPM2 files and calculates apparent positions,
 rise and set, eclipses, lunar occultations, and planetary transits. It does
 not bundle ephemeris data. Native file mapping uses `memmap2`.
 
+## Quick start: one source for planets, stars, and eclipses
+
+Point the example at a DE442 OPM2 bundle and Taiyin's TSC1 lite catalog
+(`stars-bright-v5.tsc1`). It prints apparent RA/Dec for Mars's system
+barycenter and Spica, then finds the next global solar eclipse after the
+example's fixed TT date. Optionally pass a TKC1 catalog containing Ceres.
+
+```sh
+cargo run --release --example observing -- /path/to/de442-full /path/to/stars-bright-v5.tsc1
+```
+
+The example registers both files under the same ID and creates the ephemeris
+once with `Ephemeris::from_source("de442")`. It doesn't download or discover
+other data. For a single BSP file and a geometric position instead:
+
 ```rust
 use rust_eph::{Ephemeris, JplRelease};
 
@@ -192,12 +207,29 @@ SPK/OPM2 selection, and missing targets, uncovered epochs and gaps never fall
 back to another source. RustEph does not bundle the files; the Taiyin repository
 provides three catalogs under `data/kepler/sbdb/`.
 
+`find()` and `get()` borrow a record from the catalog. Keep that record around
+if you will query it at multiple epochs; there is no separate per-object cache.
+For an immutable file, `unsafe { SmallBodyCatalog::load_tkc1_mapped(path) }`
+shares one read-only mapping across open catalogs in the process. The safe
+`load_tkc1()` reads into its own buffer instead.
+
 The results are geometric, in ICRF/J2000 equatorial axes, relative to the
 record's center (the Sun for the bundled Taiyin catalogs). This propagates
 elliptic osculating elements with the same two-body model as Taiyin; it does
 not include perturbations, light time or aberration. `state_tdb_jd` returns
 km and km/s, and `state_with_acceleration_tdb_jd` also returns km/s². The
 Taiyin target ID returned by `target_id()` can differ from `sbdb_spkid()`.
+
+For an apparent place, pass the catalog object to
+`eph.small_body_apparent_tt(ceres, tt, ApparentFrame::TrueEquatorOfDate)`.
+`small_body_apparent_ut1` uses the instance's UT1-to-TT policy;
+`small_body_topocentric_at` and `small_body_horizontal_at` take an explicit
+UT1/TT pair and an observer. None of these APIs applies atmospheric refraction.
+They use the instance's Earth and Sun states and evaluate both the object
+and its orbit center at the retarded epoch. The TKC1 orbit is still a
+two-body model: apparent corrections do not make it equivalent to a numerical
+SPK integration. Missing coverage at reception or during the light-time
+iteration is an error, never a reason to switch the object's source.
 
 To reproduce the comparison against the C++ implementation with Taiyin's own
 catalogs and a built static library:
@@ -206,7 +238,17 @@ catalogs and a built static library:
 c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/tkc1_oracle.cpp \
     "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rust-eph-tkc1-oracle
 TKC1_CATALOG_DIR="$TAIYIN_SRC/data/kepler/sbdb" TKC1_TAIYIN_ORACLE=/tmp/rust-eph-tkc1-oracle \
-    cargo test --release --test tkc1 -- --ignored --nocapture
+    cargo test --release --test tkc1 bundled_tkc1_catalogs_match_taiyin -- --ignored --nocapture
+```
+
+To compare apparent places on the same catalog and DE442 OPM2 data:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/tkc1_apparent_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rust-eph-tkc1-apparent
+DE442_OPM2_BUNDLE="$TAIYIN_SRC/data/ephemerides/opm2/major-bodies/de442-full" \
+    TKC1_CATALOG_DIR="$TAIYIN_SRC/data/kepler/sbdb" TKC1_APPARENT_ORACLE=/tmp/rust-eph-tkc1-apparent \
+    cargo test --release --test tkc1 tkc1_apparent_places_match -- --ignored --nocapture
 ```
 
 ## TT, UT1 and geocentric apparent position

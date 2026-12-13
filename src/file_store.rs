@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -27,6 +28,40 @@ pub(crate) struct Backing {
     pub id: u64,
     len: u64,
     storage: Storage,
+}
+
+/// Complete read-only catalog bytes, shared when file-backed.
+pub(crate) enum CatalogBytes {
+    Owned(Vec<u8>),
+    Mapped(Arc<Backing>),
+}
+
+impl CatalogBytes {
+    pub fn open(path: &Path, access: Access) -> io::Result<Self> {
+        Ok(match access {
+            Access::Read => Self::Owned(std::fs::read(path)?),
+            Access::Mapped => Self::Mapped(Backing::open(path, access)?),
+        })
+    }
+}
+
+impl Deref for CatalogBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(data) => data,
+            Self::Mapped(backing) => backing.mapping().expect("mapped catalog backing"),
+        }
+    }
+}
+
+impl std::fmt::Debug for CatalogBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogBytes")
+            .field("len", &self.len())
+            .finish()
+    }
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -87,8 +122,8 @@ impl Backing {
         let storage = match access {
             Access::Read => Storage::Reader(Mutex::new(file)),
             Access::Mapped => {
-                // SAFETY: access=Mapped is only selected by load_mapped's
-                // caller, who guarantees the file is immutable while in use.
+                // SAFETY: the caller of the public mmap entry point
+                // guarantees the backing file is immutable while in use.
                 Storage::Map(unsafe { MmapOptions::new().map(&file)? })
             }
         };

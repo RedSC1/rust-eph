@@ -5,6 +5,7 @@ mod orbit;
 use std::ops::Range;
 use std::path::Path;
 
+use crate::file_store::{Access, CatalogBytes};
 use crate::{Error, JulianDate, State};
 use orbit::Elements;
 
@@ -18,7 +19,7 @@ const BAD_TABLE: Error = Error::InvalidTkc1("invalid or truncated table");
 /// `Ephemeris` and its SPK/OPM2 sources.
 #[derive(Debug)]
 pub struct SmallBodyCatalog {
-    data: Vec<u8>,
+    data: CatalogBytes,
     objects: Range<usize>,
     elements: Range<usize>,
     aliases: Range<usize>,
@@ -40,12 +41,29 @@ pub struct CatalogSmallBody<'a> {
 }
 
 impl SmallBodyCatalog {
+    /// Read the catalog into an owned buffer.
     pub fn load_tkc1(path: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::from_tkc1_bytes(std::fs::read(path)?)
+        Self::parse(CatalogBytes::open(path.as_ref(), Access::Read)?)
+    }
+
+    /// Open a TKC1 catalog using a shared, read-only file mapping. Catalog
+    /// objects borrow records directly from it; no per-object cache is kept.
+    ///
+    /// # Safety
+    ///
+    /// The mapped file must not be modified or truncated, including by
+    /// another process, while any catalog uses that mapping. If the file
+    /// may be edited in place, use [`Self::load_tkc1`] instead.
+    pub unsafe fn load_tkc1_mapped(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::parse(CatalogBytes::open(path.as_ref(), Access::Mapped)?)
     }
 
     /// Parse a little-endian TKC1 v1 buffer with ICRF/J2000 elliptic elements.
     pub fn from_tkc1_bytes(data: Vec<u8>) -> Result<Self, Error> {
+        Self::parse(CatalogBytes::Owned(data))
+    }
+
+    fn parse(data: CatalogBytes) -> Result<Self, Error> {
         let header = data.get(..HEADER).ok_or(BAD_TABLE)?;
         if &header[..4] != b"TKC1" || u32_at(header, 4) != 1 {
             return Err(Error::InvalidTkc1("expected TKC1 version 1"));

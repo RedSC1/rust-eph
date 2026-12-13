@@ -1,7 +1,12 @@
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use rust_eph::{Error, JulianDate, SmallBodyCatalog};
+use rust_eph::{
+    register_orbit, ApparentFrame, Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate,
+    NutationModel, PrecessionModel, SmallBodyCatalog,
+};
 
 const JD0: f64 = 2_451_545.0;
 const ID: i32 = 2_000_001;
@@ -114,6 +119,49 @@ fn explicit_aliases_and_elliptic_state() {
 }
 
 #[test]
+fn repeated_tkc1_opens_share_one_mapping_and_lookup_borrows_the_record() {
+    struct TestFile(PathBuf);
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let file = TestFile(
+        std::env::temp_dir().join(format!("rust-eph-{}-{stamp}.tkc1", std::process::id())),
+    );
+    std::fs::write(&file.0, fixture(&[(0.0, 30.0, 2.0)])).unwrap();
+    // The fixture is immutable from here until both mappings are gone.
+    let a = unsafe { SmallBodyCatalog::load_tkc1_mapped(&file.0).unwrap() };
+    let b = unsafe { SmallBodyCatalog::load_tkc1_mapped(&file.0).unwrap() };
+    let owned = SmallBodyCatalog::load_tkc1(&file.0).unwrap();
+    let a_ceres = a.find("(1) Ceres").unwrap();
+    let b_ceres = b.get(ID).unwrap();
+    let owned_ceres = owned.get(ID).unwrap();
+    assert!(std::ptr::eq(
+        a_ceres.canonical_name(),
+        b_ceres.canonical_name()
+    ));
+    assert!(!std::ptr::eq(
+        a_ceres.canonical_name(),
+        owned_ceres.canonical_name()
+    ));
+    let t = jd(11.0);
+    assert_eq!(
+        a_ceres.state_tdb_jd(t).unwrap(),
+        owned_ceres.state_tdb_jd(t).unwrap()
+    );
+    drop(a);
+    assert_eq!(
+        b_ceres.state_tdb_jd(t).unwrap(),
+        owned_ceres.state_tdb_jd(t).unwrap()
+    );
+}
+
+#[test]
 fn segment_order_split_boundary_and_gaps_match_the_contract() {
     let catalog = SmallBodyCatalog::from_tkc1_bytes(fixture(&[
         (12.0, 17.0, 3.0),
@@ -171,6 +219,203 @@ fn rejects_invalid_catalogs() {
             "field {at}"
         );
     }
+}
+
+#[test]
+fn explicit_small_body_matches_the_normal_light_time_and_observer_pipeline() {
+    const GROUP: &str = "tkc1_apparent_fixture";
+    let span = (jd(-1.0), jd(31.0));
+    let epoch = jd(10.0);
+    for (target, offset, speed) in [
+        (10, [1.0e6, -2.0e6, 1.0e5], [0.012, -0.01, 0.003]),
+        (399, [1.4e8, 3.0e7, -1.0e7], [-8.0, 29.0, 4.0]),
+    ] {
+        register_orbit(
+            GROUP,
+            target,
+            0,
+            span,
+            move |t| {
+                let dt = t.seconds_since(epoch);
+                Ok(std::array::from_fn(|i| offset[i] + speed[i] * dt))
+            },
+            move |_| Ok(speed),
+        )
+        .unwrap();
+    }
+    let catalog = std::sync::Arc::new(
+        SmallBodyCatalog::from_tkc1_bytes(fixture(&[(0.0, 30.0, 2.0)])).unwrap(),
+    );
+    let body = catalog.get(ID).unwrap();
+    let mut explicit = Ephemeris::from_source(GROUP).unwrap();
+    assert!(matches!(
+        explicit.apparent_tt(ID, epoch),
+        Err(Error::MissingTarget(ID))
+    ));
+    // Register the very same orbit in a different snapshot for comparison.
+    // The explicit TKC1 API must also work in the snapshot without that ID.
+    let orbit = catalog.clone();
+    let orbit_speed = catalog.clone();
+    register_orbit(
+        GROUP,
+        ID,
+        10,
+        span,
+        move |tdb| Ok(orbit.get(ID)?.state_tdb_jd(tdb)?.position_km),
+        move |tdb| Ok(orbit_speed.get(ID)?.state_tdb_jd(tdb)?.velocity_km_s),
+    )
+    .unwrap();
+    let mut standard = Ephemeris::from_source(GROUP).unwrap();
+    let site = GeodeticObserver::wgs84(1.4, 0.52, 500.0);
+    for tt in [jd(1.0), epoch, jd(29.5)] {
+        let ut1 = explicit.tt_to_ut1(tt).unwrap();
+        for frame in [
+            ApparentFrame::Icrf,
+            ApparentFrame::TrueEquatorOfDate,
+            ApparentFrame::TrueEclipticOfDate,
+        ] {
+            let actual = explicit.small_body_apparent_tt(body, tt, frame).unwrap();
+            assert_eq!(
+                actual,
+                standard.apparent_tt_in_frame(ID, tt, frame).unwrap()
+            );
+            assert!(actual.light_time_seconds > 100.0);
+            assert_eq!(
+                explicit.small_body_apparent_ut1(body, ut1, frame).unwrap(),
+                standard.apparent_ut1_in_frame(ID, ut1, frame).unwrap()
+            );
+            assert_eq!(
+                explicit
+                    .small_body_topocentric_at(body, ut1, tt, site, frame)
+                    .unwrap(),
+                standard.topocentric_at(ID, ut1, tt, site, frame).unwrap()
+            );
+        }
+        assert_eq!(
+            explicit
+                .small_body_horizontal_at(body, ut1, tt, site)
+                .unwrap(),
+            standard.horizontal_at(ID, ut1, tt, site).unwrap()
+        );
+    }
+    // Reception is within this catalog interval, but emission is not. A
+    // valid orbit for the same ID is available in `standard` and must not
+    // be substituted for the explicitly named TKC1 record.
+    let short = SmallBodyCatalog::from_tkc1_bytes(fixture(&[(10.0, 30.0, 2.0)])).unwrap();
+    let near_start = epoch.add_seconds(10.0).unwrap();
+    assert!(standard.apparent_tt(ID, near_start).is_ok());
+    assert!(matches!(
+        standard.small_body_apparent_tt(short.get(ID).unwrap(), near_start, ApparentFrame::Icrf),
+        Err(Error::OutOfCoverage(ID))
+    ));
+
+    let mut needs_center = fixture(&[(0.0, 30.0, 2.0)]);
+    needs_center[OBJECT + 4..OBJECT + 8].copy_from_slice(&699_i32.to_le_bytes());
+    let needs_center = SmallBodyCatalog::from_tkc1_bytes(needs_center).unwrap();
+    assert!(matches!(
+        explicit.small_body_apparent_tt(needs_center.get(ID).unwrap(), epoch, ApparentFrame::Icrf),
+        Err(Error::MissingTarget(699))
+    ));
+}
+
+#[test]
+#[ignore = "requires the Taiyin apparent TKC1 oracle, DE442 OPM2 and the bundled catalog"]
+fn tkc1_apparent_places_match_taiyin_on_the_same_de442() {
+    let bundle =
+        PathBuf::from(std::env::var_os("DE442_OPM2_BUNDLE").expect("set DE442_OPM2_BUNDLE"));
+    let catalog_path =
+        PathBuf::from(std::env::var_os("TKC1_CATALOG_DIR").expect("set TKC1_CATALOG_DIR"))
+            .join("sbdb-tier0-core.tkc1");
+    let oracle = std::env::var_os("TKC1_APPARENT_ORACLE").expect("set TKC1_APPARENT_ORACLE");
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["emb", "moon", "sun"].map(|s| bundle.join(format!("{s}.opm2"))),
+        JplRelease::De442,
+    )
+    .unwrap();
+    eph.set_precession_model(PrecessionModel::Iau2006);
+    eph.set_nutation_model(NutationModel::Iau2000A);
+    // The same read-only catalog is used by both implementations.
+    let catalog = unsafe { SmallBodyCatalog::load_tkc1_mapped(&catalog_path).unwrap() };
+    let mut cases = Vec::new();
+    let mut requests = String::new();
+    for target in [2_000_001, 2_000_002, 2_000_003, 2_000_004] {
+        for (day, fraction) in [
+            (2_457_450, 0.125),
+            (2_458_999, 0.37),
+            (2_460_400, 0.5),
+            (2_464_500, 0.375),
+        ] {
+            let tt = JulianDate::from_parts(day, fraction).unwrap();
+            for (index, frame) in [
+                ApparentFrame::Icrf,
+                ApparentFrame::TrueEquatorOfDate,
+                ApparentFrame::TrueEclipticOfDate,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                writeln!(requests, "{target} {index} {day} {fraction:.17e}").unwrap();
+                cases.push((target, tt, frame));
+            }
+        }
+    }
+    let mut child = Command::new(oracle)
+        .arg(&bundle)
+        .arg(&catalog_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(requests.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "Taiyin reference: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let transcript = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(transcript.lines().count(), cases.len());
+    let norm = |[x, y, z]: [f64; 3]| x.hypot(y).hypot(z);
+    let mut maxima = [0_f64; 3];
+    for ((target, tt, frame), line) in cases.into_iter().zip(transcript.lines()) {
+        let row: Vec<f64> = line
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(row.len(), 4);
+        let reference = [row[0], row[1], row[2]];
+        let actual = eph
+            .small_body_apparent_tt(catalog.get(target).unwrap(), tt, frame)
+            .unwrap();
+        let position_km = norm(std::array::from_fn(|i| {
+            actual.position_km[i] - reference[i]
+        }));
+        let chord = norm(std::array::from_fn(|i| {
+            actual.position_km[i] / norm(actual.position_km) - reference[i] / norm(reference)
+        }));
+        let angle_mas = (2.0 * (chord * 0.5).asin()).to_degrees() * 3_600_000.0;
+        let light_seconds = (actual.light_time_seconds - row[3]).abs();
+        for (max, error) in maxima
+            .iter_mut()
+            .zip([position_km, angle_mas, light_seconds])
+        {
+            *max = max.max(error);
+        }
+        assert!(
+            position_km < 1e-5 && angle_mas < 1e-3 && light_seconds < 1e-8,
+            "{target} {tt:?} {frame:?}: {position_km:e} km, {angle_mas:e} mas, {light_seconds:e} s"
+        );
+    }
+    println!(
+        "maximum TKC1 apparent errors: {:.3e} km, {:.3e} mas, {:.3e} s",
+        maxima[0], maxima[1], maxima[2]
+    );
 }
 
 #[test]
