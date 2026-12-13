@@ -67,6 +67,67 @@ fn spk_bytes(target: i32, center: i32) -> Vec<u8> {
 }
 
 #[test]
+fn native_apparent_rate_works_without_an_earth_orbit_or_target_acceleration() {
+    use crate::{body_id, ApparentFrame};
+
+    const GROUP: &str = "rate_without_earth";
+    const OBSERVER: i32 = body_id::MARS_BARYCENTER;
+    const TARGET: i32 = 900_044;
+    let temp = Temp::new();
+    let file = temp.0.join("observer.bsp");
+    fs::write(&file, spk_bytes(OBSERVER, body_id::SSB)).unwrap();
+    load_with_options(file, FileType::Spk, LoadOptions { id: Some(GROUP) }).unwrap();
+    let tt = jd(2_451_545.0);
+    let coverage = (
+        tt.add_seconds(-3_600.0).unwrap(),
+        tt.add_seconds(3_600.0).unwrap(),
+    );
+    register_orbit(
+        GROUP,
+        body_id::SUN,
+        body_id::SSB,
+        coverage,
+        |_| Ok([1.5e8, -1.0e8, 1.0e7]),
+        |_| Ok([0.0; 3]),
+    )
+    .unwrap();
+    register_orbit(
+        GROUP,
+        TARGET,
+        body_id::SSB,
+        coverage,
+        move |t| Ok([2.0e8, 2.0e8 + 23.0 * t.seconds_since(tt), 2.0e7]),
+        |_| Ok([0.0, 23.0, 0.0]),
+    )
+    .unwrap();
+
+    let mut eph = Ephemeris::from_source(GROUP).unwrap();
+    let rate = eph
+        .apparent_longitude_rate_from_body_tt(TARGET, OBSERVER, tt)
+        .unwrap();
+    let mut longitude = |seconds| {
+        eph.apparent_from_body_tt(
+            TARGET,
+            OBSERVER,
+            tt.add_seconds(seconds).unwrap(),
+            ApparentFrame::TrueEclipticOfDate,
+        )
+        .unwrap()
+        .longitude_rad
+    };
+    let delta = longitude(1.0) - longitude(-1.0);
+    let reference = delta.sin().atan2(delta.cos()) * 43_200.0;
+    assert!(
+        rate > 1e-3 && (reference - rate).abs() < 1e-9,
+        "{rate} vs {reference} rad/day"
+    );
+    assert!(matches!(
+        eph.apparent_longitude_rate_tt(TARGET, tt),
+        Err(Error::MissingTarget(body_id::EARTH))
+    ));
+}
+
+#[test]
 fn named_group_combines_mapped_opm2_and_spk_without_switching_tidal_policy() {
     let temp = Temp::new();
     fs::write(

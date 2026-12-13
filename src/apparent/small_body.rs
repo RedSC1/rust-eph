@@ -1,5 +1,6 @@
 //! Apparent places for an explicitly selected, non-dispatched TKC1 object.
 
+use crate::body_id::{EARTH, SSB};
 use crate::frames::dot;
 use crate::observer::{horizontal_angles, ObserverAtEpoch};
 use crate::{
@@ -7,7 +8,7 @@ use crate::{
     HorizontalPosition, JulianDate, State,
 };
 
-use super::{add, ApparentCartesian, SSB};
+use super::{add, ApparentCartesian};
 
 impl Ephemeris {
     /// Geocentric apparent place of an explicitly selected TKC1 object.
@@ -81,7 +82,7 @@ impl Ephemeris {
         frame: ApparentFrame,
         offset: Option<State>,
     ) -> Result<ApparentCartesian, Error> {
-        self.apparent_cartesian_from(tt, frame, offset, false, |eph, et| {
+        self.apparent_cartesian_from(EARTH, tt, frame, offset, false, |eph, et| {
             let relative = body.state_tdb_jd(et.split_jd()?)?.position_km;
             let center = body.center_id();
             if center == SSB {

@@ -1,7 +1,7 @@
-use rust_eph::{register_orbit, Ephemeris, Error, JulianDate};
+use rust_eph::{body_id, register_orbit, Ephemeris, Error, JulianDate};
 
 const BODY: i32 = 900_001;
-const CENTER: i32 = 0; // Solar-system barycenter.
+const CENTER: i32 = body_id::SSB;
 
 fn position(tdb: JulianDate) -> Result<[f64; 3], Error> {
     let start = JulianDate::from_jd(2_451_545.0)?;

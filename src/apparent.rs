@@ -1,3 +1,4 @@
+use crate::body_id::{EARTH, MOON, SSB};
 use crate::time::{tdb_from_tt, Epoch};
 use crate::{ApparentFrame, Ephemeris, Error, JulianDate, State};
 
@@ -7,11 +8,9 @@ mod longitude_rate;
 mod occultation;
 mod small_body;
 
+pub(crate) use crate::body_id::SUN;
 pub(crate) use kinematics::Motion;
 
-const SSB: i32 = 0;
-const EARTH: i32 = 399;
-pub(crate) const SUN: i32 = 10;
 pub(crate) const AU_KM: f64 = 149_597_870.7;
 const LIGHT_SECONDS_PER_KM: f64 = (0.00577551833109 * 86_400.0) / AU_KM;
 const SOLAR_SCHWARZSCHILD_KM: f64 = 1.97412574336e-8 * AU_KM;
@@ -26,7 +25,7 @@ type Vector = [f64; 3];
 /// solve their corrections at the requested instant.
 pub(crate) type ApparentDeltas = [Vector; 3];
 
-pub(crate) const ECLIPSE_TARGETS: [i32; 2] = [301, SUN];
+pub(crate) const ECLIPSE_TARGETS: [i32; 2] = [MOON, SUN];
 
 /// Geocentric apparent position in ICRF axes, not the true equator of date.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,10 +113,10 @@ fn solar_deflection(p: Vector, source: Vector, observer_from_sun: Vector) -> Res
 
 fn annual_aberration(
     u: Vector,
-    earth_velocity: Vector,
+    observer_velocity: Vector,
     sun_distance: f64,
 ) -> Result<Vector, Error> {
-    let beta = scale(earth_velocity, LIGHT_SECONDS_PER_KM);
+    let beta = scale(observer_velocity, LIGHT_SECONDS_PER_KM);
     let inv_gamma = (1.0 - dot(beta, beta)).sqrt();
     let ub = dot(u, beta);
     let boost = scale(beta, 1.0 + ub / (1.0 + inv_gamma));
@@ -131,17 +130,17 @@ fn annual_aberration(
 pub(crate) fn correct_apparent_direction(
     p: Vector,
     source: Vector,
-    earth_from_sun: Vector,
-    earth_velocity: Vector,
+    observer_from_sun: Vector,
+    observer_velocity: Vector,
     deflect: bool,
 ) -> Result<Vector, Error> {
     let deflected = if deflect {
-        solar_deflection(p, source, earth_from_sun)?
+        solar_deflection(p, source, observer_from_sun)?
     } else {
         p
     };
-    let (_, sun_distance) = direction(earth_from_sun)?;
-    annual_aberration(deflected, earth_velocity, sun_distance)
+    let (_, sun_distance) = direction(observer_from_sun)?;
+    annual_aberration(deflected, observer_velocity, sun_distance)
 }
 
 pub(crate) fn longitude_direction([x, y, _]: Vector) -> Result<[f64; 2], Error> {
@@ -154,6 +153,18 @@ pub(crate) fn longitude_direction([x, y, _]: Vector) -> Result<[f64; 2], Error> 
 
 fn short_arc([x0, y0]: [f64; 2], [x1, y1]: [f64; 2]) -> f64 {
     (x0 * y1 - y0 * x1).atan2(x0 * x1 + y0 * y1)
+}
+
+fn validate_apparent_body_observer(target: i32, observer: i32) -> Result<(), Error> {
+    if target == observer {
+        return Err(Error::UndefinedDirection);
+    }
+    if observer == SUN {
+        // The correction terms use separation from the solar deflector.
+        // Do not silently turn them off at the singular center.
+        return Err(Error::UnsupportedApparentObserver(observer));
+    }
+    Ok(())
 }
 
 fn solve_light_time(
@@ -314,6 +325,37 @@ impl Ephemeris {
         self.apparent_at_offset(target, tt, frame, None)
     }
 
+    /// Apparent place as seen from a body or system barycenter, by exact
+    /// NAIF ID. The observer's state is taken at reception; the target is
+    /// evaluated iteratively at emission. No observer-center substitution,
+    /// local horizon, atmospheric refraction or Shapiro delay is applied.
+    /// Frames of date still use the configured Earth-based axes, not the
+    /// observer body's equator. The Sun's center is not a supported observer
+    /// for the solar-deflection and relativistic-aberration model.
+    pub fn apparent_from_body_tt(
+        &mut self,
+        target: i32,
+        observer: i32,
+        tt: JulianDate,
+        frame: ApparentFrame,
+    ) -> Result<FramedApparentPosition, Error> {
+        Ok(self
+            .apparent_cartesian_for_body(target, observer, tt, frame, None)?
+            .framed(frame))
+    }
+
+    /// Same apparent place, with reception UT1 converted to TT by the
+    /// instance's time model. UT1 remains the Earth's time scale.
+    pub fn apparent_from_body_ut1(
+        &mut self,
+        target: i32,
+        observer: i32,
+        ut1: JulianDate,
+        frame: ApparentFrame,
+    ) -> Result<FramedApparentPosition, Error> {
+        self.apparent_from_body_tt(target, observer, self.ut1_to_tt(ut1)?, frame)
+    }
+
     pub(crate) fn apparent_at_offset(
         &mut self,
         target: i32,
@@ -335,16 +377,26 @@ impl Ephemeris {
         frame: ApparentFrame,
         offset: Option<State>,
     ) -> Result<ApparentCartesian, Error> {
-        if target == EARTH {
-            return Err(Error::UndefinedDirection);
-        }
-        self.apparent_cartesian_from(tt, frame, offset, target == SUN, |eph, et| {
+        self.apparent_cartesian_for_body(target, EARTH, tt, frame, offset)
+    }
+
+    fn apparent_cartesian_for_body(
+        &mut self,
+        target: i32,
+        observer: i32,
+        tt: JulianDate,
+        frame: ApparentFrame,
+        offset: Option<State>,
+    ) -> Result<ApparentCartesian, Error> {
+        validate_apparent_body_observer(target, observer)?;
+        self.apparent_cartesian_from(observer, tt, frame, offset, target == SUN, |eph, et| {
             Ok(eph.state_at_epoch(target, SSB, et)?.position_km)
         })
     }
 
     fn apparent_cartesian_from(
         &mut self,
+        observer_id: i32,
         tt: JulianDate,
         frame: ApparentFrame,
         offset: Option<State>,
@@ -352,12 +404,12 @@ impl Ephemeris {
         mut position_ssb: impl FnMut(&mut Self, Epoch) -> Result<Vector, Error>,
     ) -> Result<ApparentCartesian, Error> {
         let reception = tdb_from_tt(tt);
-        let earth = self.state_at_epoch(EARTH, SSB, reception)?;
+        let body = self.state_at_epoch(observer_id, SSB, reception)?;
         let observer = match offset {
-            None => earth,
+            None => body,
             Some(o) => State {
-                position_km: add(earth.position_km, o.position_km),
-                velocity_km_s: add(earth.velocity_km_s, o.velocity_km_s),
+                position_km: add(body.position_km, o.position_km),
+                velocity_km_s: add(body.velocity_km_s, o.velocity_km_s),
             },
         };
         let target_pos = position_ssb(self, reception)?;

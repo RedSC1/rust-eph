@@ -25,7 +25,7 @@ pub enum LunarPoint {
     MeanApogee,
 }
 
-/// Longitude zero point on the requested ecliptic of date.
+/// Output ecliptic and longitude zero point.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum LunarPointFrame {
     MeanEclipticOfDate,
@@ -159,6 +159,17 @@ impl Ephemeris {
             }
             _ => mean_point(tt, point),
         };
+        if let LunarPointFrame::Sidereal(model) = frame {
+            if let Some(fixed) = model.fixed_frame(self.precession_model())? {
+                let (sin_lon, cos_lon) = longitude.sin_cos();
+                let (sin_lat, cos_lat) = latitude.sin_cos();
+                let direction = [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat];
+                let mean = mean_ecliptic(tt, self.precession_model());
+                let icrf =
+                    std::array::from_fn(|i| dot(direction, [mean[0][i], mean[1][i], mean[2][i]]));
+                return crate::sidereal::ecliptic_angles(fixed.map(|row| dot(row, icrf)));
+            }
+        }
         let shift = match frame {
             LunarPointFrame::MeanEclipticOfDate => 0.0,
             LunarPointFrame::TrueEclipticOfDate => {

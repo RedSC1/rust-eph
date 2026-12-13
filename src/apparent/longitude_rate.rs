@@ -1,4 +1,4 @@
-//! Geocentric apparent position and first derivative, following Taiyin's
+//! Apparent position and first derivative, following Taiyin's
 //! apparent_position.cpp, corrections.cpp and output-matrix derivative.
 
 use super::eclipse_state::unit_rate;
@@ -52,13 +52,27 @@ impl Ephemeris {
         target: i32,
         tt: JulianDate,
     ) -> Result<(FramedApparentPosition, f64), Error> {
+        self.apparent_ecliptic_from_body_tt_with_longitude_rate(target, EARTH, tt)
+    }
+
+    /// Apparent place in the true ecliptic of date and its native longitude
+    /// rate (radians per TT day), as seen from the specified NAIF observer.
+    /// The observer ephemeris must supply acceleration for the aberration
+    /// derivative. Like the geocentric version, this does not approximate the
+    /// rate by resampling apparent positions. Of-date axes remain Earth-based.
+    pub fn apparent_ecliptic_from_body_tt_with_longitude_rate(
+        &mut self,
+        target: i32,
+        observer: i32,
+        tt: JulianDate,
+    ) -> Result<(FramedApparentPosition, f64), Error> {
         let ApparentMotion {
             unit: u,
             unit_rate: du,
             distance,
             delay,
             ..
-        } = self.apparent_first_derivative(target, tt)?;
+        } = self.apparent_first_derivative_from_body(target, observer, tt)?;
         let (rotation, rotation_rate, _) = self.true_ecliptic_rotation_with_derivatives(tt)?;
         let (direction, rate) = rotate_longitude(u, du, rotation, rotation_rate)?;
         let place = ApparentCartesian {
@@ -90,6 +104,28 @@ impl Ephemeris {
     ) -> Result<f64, Error> {
         self.apparent_ecliptic_tt_with_longitude_rate(target, tt)
             .map(|(_, rate)| rate)
+    }
+
+    /// Native apparent longitude rate as seen from the specified NAIF body,
+    /// at reception TT, in radians per TT day. Negative means retrograde.
+    pub fn apparent_longitude_rate_from_body_tt(
+        &mut self,
+        target: i32,
+        observer: i32,
+        tt: JulianDate,
+    ) -> Result<f64, Error> {
+        self.apparent_ecliptic_from_body_tt_with_longitude_rate(target, observer, tt)
+            .map(|(_, rate)| rate)
+    }
+
+    /// Same rate with reception UT1 converted by the instance's time model.
+    pub fn apparent_longitude_rate_from_body_ut1(
+        &mut self,
+        target: i32,
+        observer: i32,
+        ut1: JulianDate,
+    ) -> Result<f64, Error> {
+        self.apparent_longitude_rate_from_body_tt(target, observer, self.ut1_to_tt(ut1)?)
     }
 }
 

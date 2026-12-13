@@ -2,6 +2,7 @@
 
 mod angular_events;
 mod apparent;
+pub mod body_id;
 mod delta_t_data;
 mod earth_orientation;
 mod eclipse_search;
@@ -19,6 +20,7 @@ mod lunar_events;
 mod lunar_limb;
 mod lunar_points;
 mod magnitude;
+mod model_ids;
 mod observer;
 mod occultation;
 mod opm2;
@@ -81,7 +83,7 @@ pub use rise_set::{
     Disc, HorizonEvent, HorizonOptions, MeridianTransit, Refraction, RiseSet, RiseSetOutcome,
     SolarRiseSet, TransitKind, MOON_MEAN_RADIUS_KM, SUN_MEAN_RADIUS_KM,
 };
-pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition};
+pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition, SiderealProjection};
 pub use solar_eclipse::{
     LocalSolarEclipse, LocalSolarEclipseBoundary, LocalSolarEclipseCircumstances,
     LocalSolarEclipseContacts, LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult,
@@ -217,6 +219,7 @@ pub enum Error {
     SolarTimeDidNotConverge,
     LightTimeDidNotConverge,
     UndefinedDirection,
+    UnsupportedApparentObserver(i32),
     InvalidAyanamsha,
     InvalidHouseInput,
     InvalidObserver,
@@ -300,6 +303,7 @@ impl fmt::Display for Error {
             Self::SolarTimeDidNotConverge => f.write_str("apparent to mean solar time did not converge"),
             Self::LightTimeDidNotConverge => f.write_str("light time did not converge"),
             Self::UndefinedDirection => f.write_str("apparent direction is undefined"),
+            Self::UnsupportedApparentObserver(id) => write!(f, "NAIF body {id} is not supported as an apparent-position observer"),
             Self::InvalidAyanamsha => f.write_str("ayanamsha offset is not finite"),
             Self::InvalidHouseInput => f.write_str("invalid house geometry input"),
             Self::InvalidObserver => {

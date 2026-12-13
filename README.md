@@ -21,12 +21,12 @@ once with `Ephemeris::from_source("de442")`. It doesn't download or discover
 other data. For a single BSP file and a geometric position instead:
 
 ```rust
-use rust_eph::{Ephemeris, JplRelease};
+use rust_eph::{body_id, Ephemeris, JplRelease};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut eph = Ephemeris::load_spk("de441.bsp", JplRelease::De441)?;
     // Mars system barycenter (4) relative to Earth (399), at J2000 TDB.
-    let mars = eph.state(4, 399, 0.0)?;
+    let mars = eph.state(body_id::MARS_BARYCENTER, body_id::EARTH, 0.0)?;
     println!("{:?} km; {:?} km/s", mars.position_km, mars.velocity_km_s);
     Ok(())
 }
@@ -58,6 +58,23 @@ cargo run --release --example state -- /path/to/de441.bsp 4 399 0
   Choose `JplRelease::De441` or `JplRelease::De442` explicitly; the solution is
   not inferred from a filename or verified by the generic SPK header. Do not
   mix different solutions as parts.
+
+Use `rust_eph::body_id` for Taiyin-compatible names for common bodies. A
+center such as `body_id::MARS` (499) is distinct from `MARS_BARYCENTER` (4).
+The constants do not promise that a loaded file covers the body, and the
+APIs still accept raw `i32` IDs for other bodies.
+
+Rust code normally selects a model by enum variant, for example
+`PrecessionModel::Iau2006`. When exchanging settings with Taiyin C++, use
+`PrecessionModel::Iau2006.taiyin_id()` or `PrecessionModel::from_taiyin_id(id)`.
+The same conversions cover nutation, apparent frames, houses, built-in
+ayanamsha presets, and heliacal visibility profiles. Refraction and heliacal
+extinction expose their model IDs separately from the caller-supplied input
+parameters. Unsupported IDs are not aliases for default models.
+
+`JplRelease::De441` and `JplRelease::De442` remain explicit solution presets;
+`de_number()` returns 441 or 442. Those release numbers are neither OPM2
+header codes nor the user-chosen names passed to `from_source()`.
 
 The optional SPK conformance test compares against CSPICE (via Python
 SpiceyPy) using Type 3/20 files written by CSPICE and a Horizons Chiron
@@ -292,6 +309,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   fractional precision matters. The inverse may return an error at tiny jumps
   in the rounded historical spline. No alternate model is selected if a
   conversion fails, or if the reception or emission epoch is outside the BSP.
+
+### Apparent positions from another body
+
+```rust
+use rust_eph::body_id::{MARS_BARYCENTER, VENUS_BARYCENTER};
+
+let venus = eph.apparent_from_body_tt(VENUS_BARYCENTER, MARS_BARYCENTER, tt, ApparentFrame::Icrf)?;
+```
+
+`apparent_from_body_tt` uses the observer's position and velocity at
+reception and the target's position at the iterated emission epoch. The
+observer is an exact NAIF ID: `4` requires the Mars system barycenter,
+while `499` requires the physical center. If the requested data is missing,
+no substitute is used. Observer `399` gives the same result as
+`apparent_tt_in_frame`. `apparent_from_body_ut1` accepts Earth UT1 and
+converts it using the ephemeris's time model.
+
+The of-date frames still refer to the Earth's equator and ecliptic; there is
+no planet-fixed horizon model. The current solar-deflection and aberration
+model does not support an observer at the Sun's center (`10`).
+
+Use `apparent_longitude_rate_from_body_tt(target, observer, tt)` (or its
+`_ut1` variant) for the true-ecliptic longitude rate, in radians per TT day.
+`apparent_ecliptic_from_body_tt_with_longitude_rate` returns both the place
+and rate together. The rate differentiates light time, deflection and
+aberration rather than resampling apparent positions; the frame derivative
+is unchanged from the geocentric API. The observer needs an acceleration
+state for the aberration derivative. An observer that supplies only a
+position and velocity cannot use this rate API.
+
+To reproduce the comparison against Taiyin on the same files:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/apparent_observer_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rust-eph-apparent-observer
+DE442_OPM2_BUNDLE="$TAIYIN_SRC/data/ephemerides/opm2/major-bodies/de442-full" \
+    APPARENT_OBSERVER_ORACLE=/tmp/rust-eph-apparent-observer \
+    cargo test --release --test apparent_observers -- --include-ignored --nocapture
+```
 
 ### UTC, TAI, TT and UT1 from Earth orientation data
 
@@ -1202,6 +1258,58 @@ corresponding `_tt` methods when the instant is already in TT.
 These methods return `Result<T, Error>`, not numeric status flags. A failed
 position, unavailable stellar anchor sample, or invalid reference offset
 returns an error.
+
+### Explicit reference-epoch projection
+
+Use `ProjectedReferenceEpoch` for the equivalents of Swiss Ephemeris's
+optional `SE_SIDM_USER` projections. Existing `ReferenceEpoch` values still
+use the traditional convention. The reference epoch is always TT, and the
+reference offset is the mean tropical minus sidereal longitude, in radians.
+
+```rust
+use rust_eph::{Ayanamsha, HouseSystem, JulianDate, SiderealProjection};
+
+let zodiac = Ayanamsha::ProjectedReferenceEpoch {
+    reference_tt: JulianDate::from_jd(2_451_545.0)?,
+    mean_offset_rad: 23.75_f64.to_radians(),
+    projection: SiderealProjection::ReferenceEcliptic,
+};
+let moon = eph.sidereal_position_ut1(301, ut1, zodiac)?;
+let moon_rate = eph.sidereal_longitude_rate_ut1(301, ut1, zodiac)?;
+let houses = eph.sidereal_houses_ut1(ut1, longitude, latitude, HouseSystem::Placidus, zodiac)?;
+```
+
+| Projection | Swiss option | What changes |
+| --- | --- | --- |
+| `EclipticOfDate` | `ECL_DATE` | Measures the offset on the observation date's ecliptic; retains that plane. |
+| `ReferenceEcliptic` | `ECL_T0` | Positions, rates and house angles use the mean ecliptic of the reference epoch. |
+| `SolarSystemPlane` | `SSY_PLANE` | Positions, rates and house angles use the conventional solar-system invariable plane. |
+
+The last two are full three-dimensional transforms: latitude may change,
+including the latitude of a lunar node projected from the ecliptic of date.
+The offsets returned by `ayanamsha_tt` remain ecliptic-of-date diagnostics,
+not a recipe for applying either fixed-plane transform. Fixed-plane houses use
+the selected plane's intersection with the true equator and return the auxiliary
+geometry used for the calculation. Like Swiss, their Whole Sign cusps are
+snapped in that auxiliary geometry *before* the shift of the zodiac zero;
+they need not be multiples of 30° in the returned coordinates. Of-date Whole
+Sign cusps still snap in the output zodiac. Undefined houses still return an
+error rather than switching to another system.
+At the reference epoch the fixed-plane house geometry uses a signed angle
+from the plane intersection, without switching its sign at the anchor date.
+It does not reproduce the Swiss 3.00.01 cusp discontinuity around `ECL_T0`.
+
+For the optional comparison against Swiss 3, the C adapter links to Swiss
+only in the test executable. `DE441_OPM2_SHARDS` is the `opm2/shards` directory
+from the full DE441 OPM2 package.
+
+```sh
+cc -std=c11 -O2 -I "$SWISS_SRC" tests/sidereal_projection_oracle.c \
+    "$SWISS_LIB" -lm -o /tmp/sidereal-projection-oracle
+SIDEREAL_PROJECTION_ORACLE=/tmp/sidereal-projection-oracle \
+    SWISS_EPHE_PATH=/path/to/se3 DE441_OPM2_SHARDS=/path/to/opm2/shards \
+    cargo test --lib projected_ayanamsha_against_swiss3 -- --ignored --nocapture
+```
 No fixed reference plane or automatic fallback is provided by these APIs.
 
 ## Fixed stars

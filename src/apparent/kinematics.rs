@@ -1,4 +1,4 @@
-//! Position, velocity and acceleration for the geocentric apparent pipeline.
+//! Position, velocity and acceleration for the apparent pipeline.
 //! Acceleration follows the light-time and local correction derivatives in
 //! Taiyin's corrections.cpp. The propagation uses km and seconds.
 
@@ -56,8 +56,9 @@ impl Motion {
 
 #[derive(Clone, Copy)]
 struct ApparentObserver {
+    id: i32,
     reception: Epoch,
-    earth: Motion,
+    motion: Motion,
     sun: Motion,
 }
 
@@ -126,8 +127,8 @@ fn rotate_ecliptic_motion<const ACCEL: bool>(
 
 fn apparent_star_motion(star: StarAstrometry, obs: ApparentObserver) -> Result<Motion, Error> {
     let barycentric = Motion::from_state(star.state_at_epoch(obs.reception)?, [0.0; 3]);
-    let source = barycentric.difference(obs.earth);
-    let from_sun = obs.earth.difference(obs.sun);
+    let source = barycentric.difference(obs.motion);
+    let from_sun = obs.motion.difference(obs.sun);
     let (p, dp, distance, radial) = unit_rate(source.position, source.velocity)?;
     let (p, dp) = deflect(p, dp, source.as_state(), from_sun.as_state())?;
     let (p, dp, distance, radial) = unit_rate(
@@ -138,8 +139,8 @@ fn apparent_star_motion(star: StarAstrometry, obs: ApparentObserver) -> Result<M
     let (u, du) = aberrate_state(
         p,
         dp,
-        obs.earth.velocity,
-        obs.earth.acceleration,
+        obs.motion.velocity,
+        obs.motion.acceleration,
         sun_distance,
         sun_rate,
     )?;
@@ -153,14 +154,18 @@ fn apparent_star_motion(star: StarAstrometry, obs: ApparentObserver) -> Result<M
 impl Ephemeris {
     fn apparent_motion_observer<const ACCEL: bool>(
         &mut self,
+        id: i32,
         reception: Epoch,
     ) -> Result<ApparentObserver, Error> {
-        let (earth, earth_acc) =
-            self.state_at_epoch_with_derivatives::<true>(EARTH, SSB, reception)?;
+        // The derivative of aberration needs the observer's acceleration
+        // even for a first-derivative request.
+        let (state, acceleration) =
+            self.state_at_epoch_with_derivatives::<true>(id, SSB, reception)?;
         let (sun, sun_acc) = self.state_at_epoch_with_derivatives::<ACCEL>(SUN, SSB, reception)?;
         Ok(ApparentObserver {
+            id,
             reception,
-            earth: Motion::from_state(earth, earth_acc),
+            motion: Motion::from_state(state, acceleration),
             sun: Motion::from_state(sun, sun_acc),
         })
     }
@@ -170,20 +175,18 @@ impl Ephemeris {
         target: i32,
         obs: ApparentObserver,
     ) -> Result<ApparentMotion, Error> {
-        if target == EARTH {
-            return Err(Error::UndefinedDirection);
-        }
+        validate_apparent_body_observer(target, obs.id)?;
         let target_now = if target == SUN {
             obs.sun.position
         } else {
             self.state_at_epoch(target, SSB, obs.reception)?.position_km
         };
-        let from_sun = obs.earth.difference(obs.sun);
+        let from_sun = obs.motion.difference(obs.sun);
         let (position, p, distance, delay) = self.astrometric_direction(
             target,
             obs.reception,
-            obs.earth.position,
-            sub(target_now, obs.earth.position),
+            obs.motion.position,
+            sub(target_now, obs.motion.position),
         )?;
         let (emitted, emitted_acc) = self.state_at_epoch_with_derivatives::<ACCEL>(
             target,
@@ -192,25 +195,25 @@ impl Ephemeris {
         )?;
         let v = emitted.velocity_km_s;
         let target_radial = dot(p, v);
-        let observer_radial = dot(p, obs.earth.velocity);
+        let observer_radial = dot(p, obs.motion.velocity);
         let denom = 1.0 + LIGHT_SECONDS_PER_KM * target_radial;
         if !denom.is_finite() || denom.abs() <= 1e-15 {
             return Err(Error::UndefinedDirection);
         }
         let delay_rate = LIGHT_SECONDS_PER_KM * (target_radial - observer_radial) / denom;
         let alpha = 1.0 - delay_rate;
-        let velocity = sub(scale(v, alpha), obs.earth.velocity);
+        let velocity = sub(scale(v, alpha), obs.motion.velocity);
         let radial = dot(p, velocity);
         let dp = scale(sub(velocity, scale(p, radial)), distance.recip());
         let acceleration = if ACCEL {
             let transverse = (dot(velocity, velocity) - radial * radial) / distance;
             let scaled = scale(emitted_acc, alpha * alpha);
             let delay_acceleration = LIGHT_SECONDS_PER_KM
-                * (dot(p, sub(scaled, obs.earth.acceleration)) + transverse)
+                * (dot(p, sub(scaled, obs.motion.acceleration)) + transverse)
                 / denom;
             sub(
                 sub(scaled, scale(v, delay_acceleration)),
-                obs.earth.acceleration,
+                obs.motion.acceleration,
             )
         } else {
             [0.0; 3]
@@ -252,8 +255,8 @@ impl Ephemeris {
         let (u, du) = aberrate_state(
             p,
             dp,
-            obs.earth.velocity,
-            obs.earth.acceleration,
+            obs.motion.velocity,
+            obs.motion.acceleration,
             sun_distance,
             sun_rate,
         )?;
@@ -264,7 +267,7 @@ impl Ephemeris {
                 acceleration: correction_acceleration(|h| {
                     aberrated_velocity(
                         deflected.shifted(h),
-                        obs.earth.shifted(h),
+                        obs.motion.shifted(h),
                         from_sun.shifted(h),
                     )
                 })?,
@@ -286,10 +289,17 @@ impl Ephemeris {
         target: i32,
         tt: JulianDate,
     ) -> Result<ApparentMotion, Error> {
-        if target == EARTH {
-            return Err(Error::UndefinedDirection);
-        }
-        let observer = self.apparent_motion_observer::<false>(tdb_from_tt(tt))?;
+        self.apparent_first_derivative_from_body(target, EARTH, tt)
+    }
+
+    pub(super) fn apparent_first_derivative_from_body(
+        &mut self,
+        target: i32,
+        observer: i32,
+        tt: JulianDate,
+    ) -> Result<ApparentMotion, Error> {
+        validate_apparent_body_observer(target, observer)?;
+        let observer = self.apparent_motion_observer::<false>(observer, tdb_from_tt(tt))?;
         self.apparent_motion_from_observer::<false>(target, observer)
     }
 
@@ -300,7 +310,7 @@ impl Ephemeris {
         b: i32,
         tt: JulianDate,
     ) -> Result<[Motion; 2], Error> {
-        let observer = self.apparent_motion_observer::<true>(tdb_from_tt(tt))?;
+        let observer = self.apparent_motion_observer::<true>(EARTH, tdb_from_tt(tt))?;
         let a = self
             .apparent_motion_from_observer::<true>(a, observer)?
             .state;
@@ -318,7 +328,7 @@ impl Ephemeris {
         star: StarAstrometry,
         tt: JulianDate,
     ) -> Result<[Motion; 2], Error> {
-        let observer = self.apparent_motion_observer::<true>(tdb_from_tt(tt))?;
+        let observer = self.apparent_motion_observer::<true>(EARTH, tdb_from_tt(tt))?;
         let body = self
             .apparent_motion_from_observer::<true>(body, observer)?
             .state;

@@ -1,5 +1,5 @@
 use rust_eph::{
-    load_with_options, ApparentFrame, Ephemeris, FileType, JulianDate, LoadOptions,
+    body_id, load_with_options, ApparentFrame, Ephemeris, FileType, JulianDate, LoadOptions,
     SmallBodyCatalog,
 };
 
@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A fixed TT date, so results do not depend on the system clock or EOP.
     let tt = JulianDate::from_parts(2_460_400, 0.5)?;
     let frame = ApparentFrame::TrueEquatorOfDate;
-    let mars = eph.apparent_tt_in_frame(4, tt, frame)?;
+    let mars = eph.apparent_tt_in_frame(body_id::MARS_BARYCENTER, tt, frame)?;
     let spica = eph.star("角宿一")?;
     let spica = eph.star_apparent_tt(spica, tt, frame)?;
     for (name, place) in [("Mars system barycenter", mars), ("Spica", spica)] {

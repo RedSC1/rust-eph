@@ -1,9 +1,9 @@
-//! Ecliptic-of-date ayanamshas, apparent positions and traditional sidereal cusps.
+//! Sidereal zero points, output planes, apparent positions and house cusps.
 
 use std::f64::consts::FRAC_PI_6;
 
 use crate::apparent::{correct_apparent_direction, direction, longitude_direction, AU_KM};
-use crate::frames::{dot, mean_ecliptic, multiply, rz, Matrix};
+use crate::frames::{cross, dot, mean_ecliptic, multiply, rx, rz, Matrix, Vector};
 use crate::houses::unsigned;
 use crate::time::tdb_from_tt;
 use crate::{
@@ -30,28 +30,52 @@ pub enum Ayanamsha {
         reference_tt: JulianDate,
         mean_offset_rad: f64,
     },
+    /// Reference epoch and mean offset in radians, with an explicit projection.
+    /// The epoch is TT, regardless of which observation-time entry point is used.
+    ProjectedReferenceEpoch {
+        reference_tt: JulianDate,
+        mean_offset_rad: f64,
+        projection: SiderealProjection,
+    },
+}
+
+/// Optional projection for a caller-supplied sidereal zero point. Use
+/// [`Ayanamsha::ReferenceEpoch`] for the default traditional convention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiderealProjection {
+    /// Project the reference zero onto the mean ecliptic of the observation
+    /// date, then use that offset on the ecliptic of date (Swiss ECL_DATE).
+    EclipticOfDate,
+    /// Express the output on the mean ecliptic at the reference epoch
+    /// (Swiss ECL_T0).
+    ReferenceEcliptic,
+    /// Express the output on the conventional solar-system invariable plane
+    /// (Swiss SSY_PLANE).
+    SolarSystemPlane,
 }
 
 /// Ecliptic-of-date offsets, in radians. The true offset includes longitude
 /// nutation; the mean offset does not. Stellar modes are apparent in both.
+/// In fixed-plane modes these are conventional offsets for comparison only:
+/// they do not describe the three-dimensional transformation to that plane.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AyanamshaOffset {
     pub mean_rad: f64,
     pub true_rad: f64,
 }
 
-/// Geocentric apparent position in the traditional sidereal ecliptic of date.
+/// Geocentric apparent position in the selected sidereal output plane.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SiderealPosition {
     pub longitude_rad: f64,
     pub latitude_rad: f64,
     pub distance_km: f64,
     pub light_time_seconds: f64,
-    /// The same offset that would be used for sidereal houses at this instant.
+    /// Ecliptic-of-date offsets, not the full transform in fixed-plane modes.
     pub ayanamsha: AyanamshaOffset,
 }
 
-/// Traditional sidereal cusps and ecliptic angles, all in radians.
+/// Sidereal cusps and angles in the selected output plane, all in radians.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SiderealHouseChart {
     pub system: HouseSystem,
@@ -61,7 +85,8 @@ pub struct SiderealHouseChart {
     pub vertex_rad: f64,
     pub east_point_rad: f64,
     pub ayanamsha: AyanamshaOffset,
-    /// Unshifted geometry: ARMC is equatorial, not a zodiac longitude.
+    /// Geometry before the zodiac-zero shift. For a fixed plane this is
+    /// the auxiliary ARMC and obliquity used to calculate the cusps.
     pub geometry: HouseGeometry,
 }
 
@@ -178,12 +203,52 @@ impl Ayanamsha {
             Self::ReferenceEpoch {
                 reference_tt,
                 mean_offset_rad,
+            }
+            | Self::ProjectedReferenceEpoch {
+                reference_tt,
+                mean_offset_rad,
+                ..
             } => Anchor::Epoch(EpochAnchor {
                 tt: reference_tt,
                 offset: mean_offset_rad,
                 historical_model: None,
             }),
         }
+    }
+
+    /// ICRF to fixed sidereal output frame, if this mode selects one.
+    pub(crate) fn fixed_frame(self, precession: PrecessionModel) -> Result<Option<Matrix>, Error> {
+        let Self::ProjectedReferenceEpoch {
+            reference_tt,
+            mean_offset_rad,
+            projection,
+        } = self
+        else {
+            return Ok(None);
+        };
+        if !mean_offset_rad.is_finite() {
+            return Err(Error::InvalidAyanamsha);
+        }
+        let mean_offset_rad = unsigned(mean_offset_rad);
+        let frame = match projection {
+            SiderealProjection::EclipticOfDate => return Ok(None),
+            SiderealProjection::ReferenceEcliptic => {
+                multiply(rz(mean_offset_rad), mean_ecliptic(reference_tt, precession))
+            }
+            SiderealProjection::SolarSystemPlane => {
+                // Conventional node and inclination relative to the mean J2000 ecliptic.
+                const NODE: f64 = 107.582569_f64.to_radians();
+                const INCLINATION: f64 = 1.578701_f64.to_radians();
+                let j2000 = JulianDate::from_parts(2_451_545, 0.0).expect("J2000 is valid");
+                let plane = multiply(
+                    rx(INCLINATION),
+                    multiply(rz(NODE), mean_ecliptic(j2000, precession)),
+                );
+                let origin = longitude_in_frame(mean_ecliptic(reference_tt, precession)[0], plane);
+                multiply(rz(origin + mean_offset_rad), plane)
+            }
+        };
+        Ok(Some(frame))
     }
 }
 
@@ -192,6 +257,15 @@ fn longitude_in_frame(vector: [f64; 3], frame: [[f64; 3]; 3]) -> f64 {
 }
 
 impl EpochAnchor {
+    fn offset_on_date_ecliptic(&self, tt: JulianDate, model: PrecessionModel) -> f64 {
+        if tt == self.tt {
+            return unsigned(self.offset);
+        }
+        let reference = mean_ecliptic(self.tt, model);
+        let origin = multiply(rz(unsigned(self.offset)), reference)[0];
+        longitude_in_frame(origin, mean_ecliptic(tt, model))
+    }
+
     fn mean_offset(&self, tt: JulianDate, model: PrecessionModel) -> f64 {
         // Row 0 is the date's mean equinox in ICRF. Project it onto the
         // reference ecliptic for the traditional reference-epoch convention.
@@ -231,10 +305,15 @@ impl StellarAnchor {
 }
 
 impl SiderealHouseChart {
-    fn from_tropical(chart: HouseChart, ayanamsha: AyanamshaOffset) -> Self {
-        let shift = |tropical| unsigned(tropical - ayanamsha.true_rad);
+    fn from_geometry(
+        chart: HouseChart,
+        ayanamsha: AyanamshaOffset,
+        zero_shift: f64,
+        snap_whole_sign: bool,
+    ) -> Self {
+        let shift = |longitude| unsigned(longitude + zero_shift);
         let ascendant_rad = shift(chart.ascendant_rad);
-        let cusps_rad = if chart.system == HouseSystem::WholeSign {
+        let cusps_rad = if snap_whole_sign && chart.system == HouseSystem::WholeSign {
             let sign = (ascendant_rad.to_degrees() / 30.0).floor();
             std::array::from_fn(|i| ((sign + i as f64) % 12.0) * FRAC_PI_6)
         } else {
@@ -251,6 +330,36 @@ impl SiderealHouseChart {
             geometry: chart.geometry,
         }
     }
+}
+
+fn fixed_plane_house_geometry(
+    geometry: HouseGeometry,
+    true_equator: Matrix,
+    output_frame: Matrix,
+) -> Result<(HouseGeometry, f64), Error> {
+    let equator_pole = true_equator[2];
+    let zodiac_pole = output_frame[2];
+    // The ascending intersection points along the auxiliary x-axis. Use signed
+    // longitudes on both planes, not an unsigned separation with a date-based sign.
+    let node = cross(equator_pole, zodiac_pole);
+    let sine = node[0].hypot(node[1]).hypot(node[2]);
+    if sine < 1e-14 {
+        return Err(Error::InvalidHouseInput);
+    }
+    let eps = sine.atan2(dot(equator_pole, zodiac_pole));
+    let armc = geometry.armc_rad() - longitude_in_frame(node, true_equator);
+    Ok((
+        HouseGeometry::from_armc(armc, geometry.latitude_rad(), eps)?,
+        longitude_in_frame(node, output_frame),
+    ))
+}
+
+pub(crate) fn ecliptic_angles(vector: Vector) -> Result<(f64, f64), Error> {
+    longitude_direction(vector)?;
+    Ok((
+        unsigned(vector[1].atan2(vector[0])),
+        vector[2].atan2(vector[0].hypot(vector[1])),
+    ))
 }
 
 impl Ephemeris {
@@ -272,6 +381,17 @@ impl Ephemeris {
     fn mean_ayanamsha(&mut self, tt: JulianDate, model: Ayanamsha) -> Result<f64, Error> {
         let precession = self.precession_model();
         let mean = match model.anchor() {
+            Anchor::Epoch(anchor)
+                if matches!(
+                    model,
+                    Ayanamsha::ProjectedReferenceEpoch {
+                        projection: SiderealProjection::EclipticOfDate,
+                        ..
+                    }
+                ) =>
+            {
+                anchor.offset_on_date_ecliptic(tt, precession)
+            }
             Anchor::Epoch(anchor) => anchor.mean_offset(tt, precession),
             Anchor::Star(anchor) => self.stellar_ayanamsha(tt, precession, anchor)?,
         };
@@ -290,15 +410,27 @@ impl Ephemeris {
         self.ayanamsha_tt(self.ut1_to_tt(ut1)?, model)
     }
 
-    /// Geocentric apparent position in the sidereal ecliptic of date.
-    /// Applies the normal apparent-position corrections and subtracts the
-    /// same true ayanamsha as the house API. Does not set an instance-wide zodiac.
+    /// Geocentric apparent position in the selected sidereal output plane.
+    /// Uses the usual apparent-position corrections before the output rotation.
+    /// Does not set an instance-wide zodiac.
     pub fn sidereal_position_tt(
         &mut self,
         target: i32,
         tt: JulianDate,
         model: Ayanamsha,
     ) -> Result<SiderealPosition, Error> {
+        if let Some(frame) = model.fixed_frame(self.precession_model())? {
+            let place = self.apparent_tt_in_frame(target, tt, ApparentFrame::Icrf)?;
+            let (longitude_rad, latitude_rad) =
+                ecliptic_angles(frame.map(|row| dot(row, place.position_km)))?;
+            return Ok(SiderealPosition {
+                longitude_rad,
+                latitude_rad,
+                distance_km: place.distance_km,
+                light_time_seconds: place.light_time_seconds,
+                ayanamsha: self.ayanamsha_tt(tt, model)?,
+            });
+        }
         let (tropical, ayanamsha) = self.sidereal_place(target, tt, model)?;
         longitude_direction(tropical.position_km)?;
         Ok(SiderealPosition {
@@ -322,7 +454,7 @@ impl Ephemeris {
 
     /// Native longitude rate in radians per TT day, including the change in
     /// ayanamsha. As in Taiyin, the apparent velocity is evaluated at TT;
-    /// only the sidereal frame matrix uses a centered derivative at TT ±0.001
+    /// only a moving sidereal frame uses a centered derivative at TT ±0.001
     /// day. A stellar anchor also needs Earth/Sun coverage at those samples.
     pub fn sidereal_longitude_rate_tt(
         &mut self,
@@ -330,6 +462,9 @@ impl Ephemeris {
         tt: JulianDate,
         model: Ayanamsha,
     ) -> Result<f64, Error> {
+        if let Some(frame) = model.fixed_frame(self.precession_model())? {
+            return self.apparent_longitude_rate_in_frame_tt(target, tt, frame, [[0.0; 3]; 3]);
+        }
         const STEP_DAYS: f64 = 0.001;
         let step = STEP_DAYS * 86_400.0;
         let matrix = self.sidereal_frame(tt, model)?;
@@ -396,7 +531,7 @@ impl Ephemeris {
             - anchor.fixed_longitude_deg.to_radians())
     }
 
-    /// Traditional sidereal house cusps, with the instant supplied in UT1.
+    /// Sidereal house cusps, with the instant supplied in UT1.
     /// Longitude is east-positive. Geographic and zodiac angles are radians.
     pub fn sidereal_houses_ut1(
         &mut self,
@@ -432,13 +567,34 @@ impl Ephemeris {
         system: HouseSystem,
         model: Ayanamsha,
     ) -> Result<SiderealHouseChart, Error> {
-        let chart = self
-            .house_geometry_at(ut1, tt, longitude_rad, latitude_rad)?
-            .houses(system)?;
+        let geometry = self.house_geometry_at(ut1, tt, longitude_rad, latitude_rad)?;
+        if let Some(frame) = model.fixed_frame(self.precession_model())? {
+            let equator = self
+                .of_date_rotations(tt)
+                .rotation_matrix(ApparentFrame::TrueEquatorOfDate);
+            let (geometry, shift) = fixed_plane_house_geometry(geometry, equator, frame)?;
+            let chart = geometry.houses(system)?;
+            let offset = self.ayanamsha_tt(tt, model)?;
+            // Like Swiss's fixed-plane W, snap in the auxiliary geometry first
+            // and then shift all twelve cusps; do not resnap in the output plane.
+            return Ok(SiderealHouseChart::from_geometry(
+                chart, offset, shift, false,
+            ));
+        }
+        let chart = geometry.houses(system)?;
         let offset = self.ayanamsha_tt(tt, model)?;
-        Ok(SiderealHouseChart::from_tropical(chart, offset))
+        Ok(SiderealHouseChart::from_geometry(
+            chart,
+            offset,
+            -offset.true_rad,
+            true,
+        ))
     }
 }
+
+#[cfg(test)]
+#[path = "sidereal_projection_tests.rs"]
+mod projection_tests;
 
 #[cfg(test)]
 mod tests {
