@@ -413,6 +413,24 @@ the same moving-frame matrix derivative as the existing rate API. Use
 `observed_motion_at` or `observed_motion_utc` for a site. The default rate
 and event-search APIs retain their original algorithms and corrections.
 
+Use `PositionOptions` for Taiyin's geometric, astrometric, and apparent
+position choices. `Geometric` has no light time; `Astrometric` has light
+time but no Shapiro delay, aberration, or deflection. `Apparent` independently
+selects aberration and deflection, with Shapiro delay controlled by
+`corrections.shapiro_delay`. The output axes remain a separate choice.
+
+```rust
+use rust_eph::{ApparentFrame, PositionMode, PositionOptions};
+
+let opts = PositionOptions { mode: PositionMode::Astrometric, ..Default::default() };
+let state = eph.state_tt_with_position_options(301, tt, ApparentFrame::Icrf, opts)?;
+let ra_rate = state.spherical()?.longitude_rad_per_day;
+```
+
+Use `position_tt_with_options` for position only. The explicit site variants
+use Taiyin's simple WGS84 observer, without observed polar motion; as with
+Taiyin's native planetary `TRUEPOS` flag, geometric mode omits the site offset.
+
 Opt in to Taiyin's solar-disc deflection with
 `corrections.with_deflection_model(DeflectionModel::SolarDisk)`. The
 default `Erfa` model remains point-mass. Solar-disc deflection uses the
@@ -1294,6 +1312,12 @@ Use `solar_eclipse_partial_contacts_tt(near_tt, samples, models)` or its
 curves. An uninterrupted intersection occupies only `begin_a/b`, as in
 Taiyin. Ordinary path and map calls do not compute these extra curves.
 
+Use `solar_eclipse_map_product_tt(near_tt, samples, models)` (or `_ut1`)
+when the renderer needs both open layers and closed rings. One eclipse
+solution, one Besselian fit, and the same route scan produce `map.path`, the
+three rings in `map`, the four `partial_contacts`, two raw central horizon
+caps, and the open `half_magnitude` edges and sunrise/sunset branches.
+
 A partial eclipse returns the available penumbral curves, with all three
 central curves empty. A north or south limit is empty if that side of the
 shadow does not intersect Earth. `None` means no eclipse in the selected
@@ -1580,6 +1604,32 @@ These methods return `Result<T, Error>`, not numeric status flags. A failed
 position, unavailable stellar anchor sample, or invalid reference offset
 returns an error.
 
+### Advanced sidereal state output
+
+`SiderealDefinition` selects an ayanamsha, output plane, and historical
+precession policy for one query. For example, this uses Lahiri's original
+precession convention on the fixed J2000 ecliptic:
+
+```rust
+use rust_eph::{Ayanamsha, SiderealAxes, SiderealDefinition, SiderealPlane, SiderealPrecessionPolicy};
+
+let zodiac = SiderealDefinition {
+    ayanamsha: Ayanamsha::Lahiri,
+    plane: SiderealPlane::J2000Ecliptic,
+    precession: SiderealPrecessionPolicy::ReferencePrecession,
+};
+let state = eph.sidereal_coordinates_tt(301, tt, zodiac, SiderealAxes::Zodiac, Default::default())?;
+let coordinates = state.spherical()?;
+```
+
+The advanced API follows Taiyin's generic coordinate output: of-date
+sidereal coordinates are on its **mean** ecliptic. `TrueEquator` and
+`MeanEquator` return **tropical** equatorial coordinates, just like Taiyin's
+equatorial selector. `State` holds Cartesian position and velocity, and
+`spherical()` gives longitude, latitude, distance and all three rates.
+`sidereal_houses_at_with_definition` accepts the same zodiac definition.
+These calls do not change the instance's models or the simpler sidereal APIs.
+
 ### Explicit reference-epoch projection
 
 Use `ProjectedReferenceEpoch` for the equivalents of Swiss Ephemeris's
@@ -1631,7 +1681,8 @@ SIDEREAL_PROJECTION_ORACLE=/tmp/sidereal-projection-oracle \
     SWISS_EPHE_PATH=/path/to/se3 DE441_OPM2_SHARDS=/path/to/opm2/shards \
     cargo test --lib projected_ayanamsha_against_swiss3 -- --ignored --nocapture
 ```
-No fixed reference plane or automatic fallback is provided by these APIs.
+Neither the projection APIs nor the advanced state API substitutes another
+reference plane on failure.
 
 ## Fixed stars
 
@@ -1677,6 +1728,13 @@ or `star_horizontal_at` with explicit UT1 and TT; their `_ut1` variants use
 the selected ΔT model. Horizontal altitudes are unrefracted. An unknown alias
 or missing Earth/Sun coverage is an error. Barnard's Star is not in the lite
 catalog; pass its astrometry or opt in to a catalog containing HIP 87937.
+
+Use `star_apparent_state_tt` (or `_ut1`) for Cartesian apparent velocity
+and `state.spherical()` for angular and radial rates. For the fixed-star
+counterpart of Taiyin's observed UT1 API, use `star_observed_motion_ut1`,
+which returns the horizon and refracted rates for a simple WGS84 site.
+`StarMotionOptions` selects the stellar corrections independently; unlike
+planets, no mode applies another light-time delay to a catalogue star.
 
 Use `search_star_rise_set_ut1` for the first rise or set in a UT1 window.
 It accepts the same `HorizonOptions` as the body search, with `Disc::Center`:
@@ -1964,6 +2022,20 @@ the ΔT policy, or apply observed EOP corrections.
 GitHub Actions runs the self-contained `cargo test --locked` suite on Linux,
 macOS and Windows. The external data and C++ oracles are opt-in and are not
 downloaded by that workflow.
+
+To verify explicit position options, stellar velocity, advanced sidereal
+output, and the complete eclipse map product using Taiyin's public APIs:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/position_map_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_astrology_extension.a" \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rusteph-position-map
+DE441_OPM2_SHARD=/path/to/600y TAIYIN_LITE_TSC1=/path/to/stars-bright-v5.tsc1 \
+    RUSTEPH_POSITION_MAP_ORACLE=/tmp/rusteph-position-map \
+    cargo test --release --locked --test position_map_opm2 -- --include-ignored --nocapture
+```
+
+Set `TLL1_PATH` to the Kaguya profile to add the profiled hybrid map case.
 
 To compare cusp and axis rates, lunar phase batches, fast solar meridian
 transits, partial solar eclipse contact curves, historical calendar dates,

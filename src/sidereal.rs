@@ -1,5 +1,11 @@
 //! Sidereal zero points, output planes, apparent positions and house cusps.
 
+mod advanced;
+pub use advanced::{
+    SiderealAxes, SiderealCoordinates, SiderealDefinition, SiderealEpoch, SiderealFrame,
+    SiderealPlane, SiderealPrecessionPolicy,
+};
+
 use std::f64::consts::FRAC_PI_6;
 
 use crate::apparent::{correct_apparent_direction, direction, longitude_direction, AU_KM};
@@ -267,6 +273,15 @@ impl EpochAnchor {
     }
 
     fn mean_offset(&self, tt: JulianDate, model: PrecessionModel) -> f64 {
+        self.mean_offset_with_policy(tt, model, true)
+    }
+
+    fn mean_offset_with_policy(
+        &self,
+        tt: JulianDate,
+        model: PrecessionModel,
+        compensate: bool,
+    ) -> f64 {
         // Row 0 is the date's mean equinox in ICRF. Project it onto the
         // reference ecliptic for the traditional reference-epoch convention.
         let reference = mean_ecliptic(self.tt, model);
@@ -279,7 +294,7 @@ impl EpochAnchor {
         // a different precession frame; never switch the caller's model.
         let compensation = self
             .historical_model
-            .filter(|&other| other != model)
+            .filter(|&other| compensate && other != model)
             .map_or(0.0, |other| {
                 -longitude_in_frame(reference[0], mean_ecliptic(self.tt, other))
             });
@@ -309,8 +324,11 @@ impl SiderealHouseChart {
         (
             self.cusps_rad,
             [
-                self.geometry.armc_rad(), self.ascendant_rad, self.midheaven_rad,
-                self.vertex_rad, self.east_point_rad,
+                self.geometry.armc_rad(),
+                self.ascendant_rad,
+                self.midheaven_rad,
+                self.vertex_rad,
+                self.east_point_rad,
             ],
         )
     }
@@ -596,7 +614,8 @@ impl Ephemeris {
         model: Ayanamsha,
     ) -> Result<(SiderealHouseChart, Option<crate::HouseRates>), Error> {
         let moving_zero = model.fixed_frame(self.precession_model())?.is_some();
-        let mut sample = |t| self.sidereal_houses_ut1(t, longitude_rad, latitude_rad, system, model);
+        let mut sample =
+            |t| self.sidereal_houses_ut1(t, longitude_rad, latitude_rad, system, model);
         let chart = sample(ut1)?;
         let rates = crate::houses::house_rates(ut1, system, moving_zero, |t| {
             sample(t).map(SiderealHouseChart::rate_sample)

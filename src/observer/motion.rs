@@ -6,7 +6,7 @@ use crate::frames::{cross, Matrix};
 use crate::time::EarthOrientationMotion;
 use crate::{
     iers, ApparentCorrections, EarthOrientationSample, NutationModel, PrecessionModel, Refraction,
-    UtcDateTime,
+    StarAstrometry, StarMotionOptions, UtcDateTime,
 };
 
 const H: f64 = 0.001; // Taiyin's coordinate transform derivative step, in days.
@@ -53,6 +53,72 @@ impl Default for ObservedOptions<'_> {
 }
 
 impl Ephemeris {
+    /// Fixed-star horizontal directions and rates, with the same simple
+    /// WGS84 station and sidereal-rate convention as `calc_observed_star_ut`.
+    /// Explicit polar-motion/LOD corrections are not part of this mode.
+    pub fn star_observed_motion_at(
+        &mut self,
+        star: StarAstrometry,
+        ut1: JulianDate,
+        tt: JulianDate,
+        site: GeodeticObserver,
+        options: StarMotionOptions,
+        refraction: Refraction,
+    ) -> Result<ObservedMotion, Error> {
+        refraction.validate()?;
+        let offset = self.simple_observer_station(ut1, tt, site)?;
+        let state = self.star_icrf_motion(star, tt, Some(offset), options)?;
+        self.project_observed_motion((ut1, tt), site, state, 0.0, refraction, None)
+    }
+
+    pub fn star_observed_motion_ut1(
+        &mut self,
+        star: StarAstrometry,
+        ut1: JulianDate,
+        site: GeodeticObserver,
+        options: StarMotionOptions,
+        refraction: Refraction,
+    ) -> Result<ObservedMotion, Error> {
+        self.star_observed_motion_at(star, ut1, self.ut1_to_tt(ut1)?, site, options, refraction)
+    }
+
+    pub(crate) fn simple_observer_station(
+        &mut self,
+        ut1: JulianDate,
+        tt: JulianDate,
+        site: GeodeticObserver,
+    ) -> Result<StationMotion, Error> {
+        site.validate()?;
+        if site.earth_rotation != EarthRotationCorrections::default() {
+            return Err(Error::InvalidObserver);
+        }
+        // C++ differentiates only the slow mean-frame transform. The ERA
+        // rotation and both of its derivatives are analytic.
+        let model = self.precession_model();
+        let mut slow = |t: JulianDate| {
+            let precession = self.apparent_frame_matrix_tt(t, ApparentFrame::MeanEquatorOfDate);
+            let eo = crate::earth_orientation::mean_equation_of_origins(
+                &mut self.origin_cache,
+                model,
+                t,
+            );
+            multiply(transpose(precession), rz(eo))
+        };
+        let before = slow(tt.add_seconds(-H * DAY_SECONDS)?);
+        let after = slow(tt.add_seconds(H * DAY_SECONDS)?);
+        let at = slow(tt);
+        let (m1, m2) = matrix_derivatives(before, at, after);
+        let p = apply(rz(-iers::era(ut1)), ecef_km(site));
+        let w = ERA_RATE_RAD_S * DAY_SECONDS;
+        let v = [-w * p[1], w * p[0], 0.0];
+        let a = [-w * v[1], w * v[0], 0.0];
+        Ok(per_second(
+            apply(at, p),
+            plus(apply(at, v), apply(m1, p)),
+            plus(plus(apply(at, a), times(apply(m1, v), 2.0)), apply(m2, p)),
+        ))
+    }
+
     /// ICRF station motion at explicit UT1 and TT. Any manually supplied
     /// polar motion and LOD are held fixed across the local derivative.
     pub fn station_motion_at(
@@ -263,6 +329,18 @@ impl Ephemeris {
             Some((icrf, acceleration_km_s2)),
             opts.apparent,
         )?;
+        self.project_observed_motion((ut1, tt), site, apparent, delay, opts.refraction, eop)
+    }
+
+    fn project_observed_motion(
+        &mut self,
+        (ut1, tt): (JulianDate, JulianDate),
+        site: GeodeticObserver,
+        apparent: State,
+        delay: f64,
+        refraction: Refraction,
+        eop: Option<&EarthOrientationMotion>,
+    ) -> Result<ObservedMotion, Error> {
         let mut equator = |dt: f64| -> Result<(Matrix, f64), Error> {
             let r = self.of_date_rotations(tt.add_seconds(dt * DAY_SECONDS)?);
             Ok((
@@ -291,13 +369,11 @@ impl Ephemeris {
             site.latitude_rad,
             delay,
         )?;
-        let refracted_horizontal = horizontal.with_refraction(opts.refraction)?;
+        let refracted_horizontal = horizontal.with_refraction(refraction)?;
         let refracted_rates = HorizontalRates {
-            altitude_rad_per_day: rates.altitude_rad_per_day.map(|rate| {
-                rate * opts
-                    .refraction
-                    .observed_altitude_slope(horizontal.altitude_rad)
-            }),
+            altitude_rad_per_day: rates
+                .altitude_rad_per_day
+                .map(|rate| rate * refraction.observed_altitude_slope(horizontal.altitude_rad)),
             ..rates
         };
         Ok(ObservedMotion {

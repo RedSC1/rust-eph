@@ -56,11 +56,32 @@ pub struct SolarEclipseMap {
     pub bounds: Option<SolarEclipseMapBounds>,
 }
 
+/// The open 0.5-magnitude curves before any reversal or closure into a ring.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolarEclipseMagnitudeCurves {
+    pub north_limit: Vec<SolarEclipsePathPoint>,
+    pub south_limit: Vec<SolarEclipsePathPoint>,
+    pub horizon: super::SolarEclipseHorizonCurves,
+}
+
+/// All populated Taiyin route-curve layers and the three closed map rings.
+/// The center and the main shadow limits are in `map.path`. The remaining
+/// open layers retain their scan order, independently of polygon assembly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolarEclipseMapProduct {
+    pub map: SolarEclipseMap,
+    pub partial_contacts: super::SolarEclipsePartialContactCurves,
+    pub core_begin_horizon: Vec<SolarEclipsePathPoint>,
+    pub core_end_horizon: Vec<SolarEclipsePathPoint>,
+    pub half_magnitude: SolarEclipseMagnitudeCurves,
+}
+
 #[derive(Default)]
 pub(super) struct MapLayers {
     pub(super) core_begin: Vec<SolarEclipsePathPoint>,
     pub(super) core_end: Vec<SolarEclipsePathPoint>,
     pub(super) half: WideBoundary,
+    pub(super) partial: Option<super::contacts::PartialContactSweep>,
 }
 
 pub(super) fn signed_degrees(degrees: f64) -> f64 {
@@ -149,6 +170,46 @@ fn map_bounds(rings: [&Option<SolarEclipsePolygon>; 3]) -> Option<SolarEclipseMa
 }
 
 impl Ephemeris {
+    /// Return all raw route layers and closed rings from a single fit and scan.
+    pub fn solar_eclipse_map_product_tt(
+        &mut self,
+        near_tt: JulianDate,
+        samples: usize,
+        models: crate::EclipseModels<'_>,
+    ) -> Result<Option<SolarEclipseMapProduct>, Error> {
+        let Some(eclipse) = self.solar_route_event(near_tt, samples, models)? else {
+            return Ok(None);
+        };
+        let mut layers = MapLayers {
+            partial: Some(Default::default()),
+            ..MapLayers::default()
+        };
+        let path = self.solar_route_layers(eclipse, samples, Some(&mut layers), models)?;
+        Ok(Some(SolarEclipseMapProduct {
+            map: map_from_layers(path, &layers),
+            partial_contacts: layers
+                .partial
+                .expect("product enables the partial sweep")
+                .curves,
+            core_begin_horizon: layers.core_begin,
+            core_end_horizon: layers.core_end,
+            half_magnitude: SolarEclipseMagnitudeCurves {
+                north_limit: layers.half.north,
+                south_limit: layers.half.south,
+                horizon: layers.half.horizon,
+            },
+        }))
+    }
+
+    pub fn solar_eclipse_map_product_ut1(
+        &mut self,
+        near_ut1: JulianDate,
+        samples: usize,
+        models: crate::EclipseModels<'_>,
+    ) -> Result<Option<SolarEclipseMapProduct>, Error> {
+        self.solar_eclipse_map_product_tt(self.ut1_to_tt(near_ut1)?, samples, models)
+    }
+
     /// Closed central, penumbral and half-magnitude rings for the lunation
     /// near a TT epoch. Each ring retains normalized and unwrapped longitude;
     /// this does not split polygons at the antimeridian. Uses the same circular
@@ -222,40 +283,43 @@ impl Ephemeris {
         samples: usize,
         models: crate::EclipseModels<'_>,
     ) -> Result<SolarEclipseMap, Error> {
-        use SolarEclipseMapEdge::*;
         let mut layers = MapLayers::default();
         let path = self.solar_route_layers(eclipse, samples, Some(&mut layers), models)?;
-        let core_parts: [RingPart<'_>; 4] = [
-            (&path.north_limit, NorthLimit, false),
-            (&layers.core_end, EndHorizon, false),
-            (&path.south_limit, SouthLimit, true),
-            (&layers.core_begin, BeginHorizon, false),
-        ];
-        let core = if core_parts.iter().all(|p| {
-            p.0.iter()
-                .filter(|v| v.latitude_deg.is_finite() && v.longitude_deg.is_finite())
-                .count()
-                >= 2
-        }) {
-            ring(&core_parts)
-        } else {
-            None
-        };
-        let penumbral = wide_ring(
-            &path.penumbral_north_limit,
-            &path.penumbral_south_limit,
-            &path.penumbral_horizon,
-        );
-        let half_magnitude =
-            wide_ring(&layers.half.north, &layers.half.south, &layers.half.horizon);
-        let bounds = map_bounds([&core, &penumbral, &half_magnitude]);
-        Ok(SolarEclipseMap {
-            path,
-            core,
-            penumbral,
-            half_magnitude,
-            bounds,
-        })
+        Ok(map_from_layers(path, &layers))
+    }
+}
+
+fn map_from_layers(path: SolarEclipsePath, layers: &MapLayers) -> SolarEclipseMap {
+    use SolarEclipseMapEdge::*;
+    let core_parts: [RingPart<'_>; 4] = [
+        (&path.north_limit, NorthLimit, false),
+        (&layers.core_end, EndHorizon, false),
+        (&path.south_limit, SouthLimit, true),
+        (&layers.core_begin, BeginHorizon, false),
+    ];
+    let core = if core_parts.iter().all(|p| {
+        p.0.iter()
+            .filter(|v| v.latitude_deg.is_finite() && v.longitude_deg.is_finite())
+            .count()
+            >= 2
+    }) {
+        ring(&core_parts)
+    } else {
+        None
+    };
+    let penumbral = wide_ring(
+        &path.penumbral_north_limit,
+        &path.penumbral_south_limit,
+        &path.penumbral_horizon,
+    );
+    let half_magnitude = wide_ring(&layers.half.north, &layers.half.south, &layers.half.horizon);
+    let bounds = map_bounds([&core, &penumbral, &half_magnitude]);
+    SolarEclipseMap {
+        path,
+        core,
+        penumbral,
+        half_magnitude,
+        bounds,
     }
 }
 

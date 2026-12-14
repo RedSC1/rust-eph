@@ -2,10 +2,11 @@
 //! Acceleration follows the light-time and local correction derivatives in
 //! Taiyin's corrections.cpp. The propagation uses km and seconds.
 
-use super::eclipse_state::{deflect, unit_rate};
+use super::eclipse_state::{deflect, deflect_from_body, unit_rate};
 use super::longitude_rate::aberrate_state;
 use super::*;
 use crate::frames::Matrix;
+use crate::stars::StarMotionOptions;
 use crate::StarAstrometry;
 
 const DAY_SECONDS: f64 = 86_400.0;
@@ -130,15 +131,34 @@ fn rotate_ecliptic_motion<const ACCEL: bool>(
 }
 
 fn apparent_star_motion(star: StarAstrometry, obs: ApparentObserver) -> Result<Motion, Error> {
+    star_motion_with_optics(star, obs, StarMotionOptions::default())
+}
+
+fn star_motion_with_optics(
+    star: StarAstrometry,
+    obs: ApparentObserver,
+    options: StarMotionOptions,
+) -> Result<Motion, Error> {
     let barycentric = Motion::from_state(star.state_at_epoch(obs.reception)?, [0.0; 3]);
-    let source = barycentric.difference(obs.motion);
+    let mut source = barycentric.difference(obs.motion);
     let from_sun = obs.motion.difference(obs.sun);
+    if options.mode.deflection() {
+        let (p, dp, distance, radial) = unit_rate(source.position, source.velocity)?;
+        let (p, dp) = deflect_from_body(
+            p,
+            dp,
+            source.as_state(),
+            from_sun.as_state(),
+            Deflector::SUN,
+            options.deflection_model,
+        )?;
+        source.position = scale(p, distance);
+        source.velocity = velocity_at_range(p, dp, distance, radial);
+    }
+    if !options.mode.aberration() {
+        return Ok(source);
+    }
     let (p, dp, distance, radial) = unit_rate(source.position, source.velocity)?;
-    let (p, dp) = deflect(p, dp, source.as_state(), from_sun.as_state())?;
-    let (p, dp, distance, radial) = unit_rate(
-        scale(p, distance),
-        velocity_at_range(p, dp, distance, radial),
-    )?;
     let (_, _, sun_distance, sun_rate) = unit_rate(from_sun.position, from_sun.velocity)?;
     let (u, du) = aberrate_state(
         p,
@@ -156,6 +176,43 @@ fn apparent_star_motion(star: StarAstrometry, obs: ApparentObserver) -> Result<M
 }
 
 impl Ephemeris {
+    pub(crate) fn star_icrf_motion(
+        &mut self,
+        star: StarAstrometry,
+        tt: JulianDate,
+        offset: Option<crate::StationMotion>,
+        options: StarMotionOptions,
+    ) -> Result<State, Error> {
+        let reception = tdb_from_tt(tt, self.tdb_model);
+        let (earth, a) = if options.mode.aberration() {
+            self.state_at_epoch_with_derivatives::<true>(EARTH, SSB, reception)?
+        } else {
+            self.state_at_epoch_with_derivatives::<false>(EARTH, SSB, reception)?
+        };
+        let mut motion = Motion::from_state(earth, a);
+        if let Some(offset) = offset {
+            motion.position = add(motion.position, offset.icrf.position_km);
+            motion.velocity = add(motion.velocity, offset.icrf.velocity_km_s);
+            motion.acceleration = add(motion.acceleration, offset.acceleration_km_s2);
+        }
+        let sun = if options.mode.aberration() || options.mode.deflection() {
+            Motion::from_state(self.state_at_epoch(SUN, SSB, reception)?, [0.0; 3])
+        } else {
+            Motion::default()
+        };
+        Ok(star_motion_with_optics(
+            star,
+            ApparentObserver {
+                id: EARTH,
+                reception,
+                motion,
+                sun,
+            },
+            options,
+        )?
+        .as_state())
+    }
+
     fn apparent_motion_observer<const ACCEL: bool>(
         &mut self,
         id: i32,

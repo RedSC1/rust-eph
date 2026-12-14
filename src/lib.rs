@@ -45,7 +45,7 @@ pub use angular_events::{
 };
 pub use apparent::{
     ApparentCorrections, ApparentKinematics, ApparentPosition, DeflectionModel, Deflector,
-    FramedApparentPosition,
+    FramedApparentPosition, PositionMode, PositionOptions, SphericalState,
 };
 pub use eclipse_search::{
     EclipseModels, EclipseMoonRadius, EclipseSearchDirection, LunarEclipseShadowModel,
@@ -92,7 +92,9 @@ pub use rise_set::{
     SolarRiseSet, TransitKind, MOON_MEAN_RADIUS_KM, SUN_MEAN_RADIUS_KM,
 };
 pub use sidereal::{
-    Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition, SiderealProjection,
+    Ayanamsha, AyanamshaOffset, SiderealAxes, SiderealCoordinates, SiderealDefinition, SiderealEpoch,
+    SiderealFrame, SiderealHouseChart, SiderealPlane, SiderealPosition, SiderealPrecessionPolicy,
+    SiderealProjection,
 };
 pub use solar_eclipse::{
     LocalSolarEclipse, LocalSolarEclipseBoundary, LocalSolarEclipseCircumstances,
@@ -101,7 +103,8 @@ pub use solar_eclipse::{
     SolarBesselianFitOptions, SolarBesselianPolynomial, SolarBesselianResiduals, SolarEclipse,
     SolarEclipseCentrality, SolarEclipseContactAngles, SolarEclipseContacts, SolarEclipseFilter,
     SolarEclipseGeometry, SolarEclipseHorizonCurves, SolarEclipseKind, SolarEclipseMap,
-    SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePartialContactCurves,
+    SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapProduct, SolarEclipseMapVertex,
+    SolarEclipseMagnitudeCurves, SolarEclipsePartialContactCurves,
     SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon,
     SolarEclipseRouteRow, SolarEclipseWhere, SolarMeridianTransitFast, VisibleLocalSolarContacts,
 };
@@ -115,7 +118,7 @@ pub use sources::{
     register_tidal_acceleration, set_source_tidal_acceleration, EphemerisOptions, FileType,
     LoadOptions,
 };
-pub use stars::{CatalogStar, StarAstrometry, StarCatalog};
+pub use stars::{CatalogStar, StarAstrometry, StarCatalog, StarMotionOptions};
 pub use time::{
     tai_to_tt, tdb_to_tt, tt_to_tai, tt_to_tdb, CalendarDateTime, Dut1Sample, EarthOrientationSample,
     EopTable, JulianDate, LeapSeconds, TdbModel, UtcConversion, UtcDateTime, UtcEstimateReason,

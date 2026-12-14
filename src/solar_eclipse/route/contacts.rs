@@ -10,6 +10,42 @@ pub struct SolarEclipsePartialContactCurves {
     pub end_b: Vec<SolarEclipsePathPoint>,
 }
 
+#[derive(Default)]
+pub(super) struct PartialContactSweep {
+    phase: usize,
+    pub(super) curves: SolarEclipsePartialContactCurves,
+}
+
+impl PartialContactSweep {
+    pub(super) fn sample(
+        &mut self,
+        eph: &Ephemeris,
+        tt: JulianDate,
+        sample: &RouteSample,
+    ) -> Result<(), Error> {
+        let frame = sample.frame;
+        let intersections = ellipse_circle(frame.projected_axis_ratio(), sample.e.l1, sample.axis);
+        if (self.phase % 2 == 1) != intersections[0].is_some() {
+            self.phase += 1;
+        }
+        let (a, b) = match self.phase {
+            1 => (&mut self.curves.begin_a, &mut self.curves.begin_b),
+            3 => (&mut self.curves.end_a, &mut self.curves.end_b),
+            _ => return Ok(()),
+        };
+        let ut1 = eph.tt_to_ut1(tt)?;
+        for (p, curve) in intersections.into_iter().zip([a, b]) {
+            if let Some([x, y]) = p {
+                let position = rotate_x([x, y, 0.0], frame.pole.cos(), frame.pole.sin());
+                if let Some(geo) = frame.geodetic(position, true) {
+                    curve.push(path_point_at(tt, ut1, geo));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn bisect(mut lo: f64, mut hi: f64, mut flo: f64, f: impl Fn(f64) -> f64) -> (f64, f64) {
     for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
@@ -152,34 +188,13 @@ impl Ephemeris {
                 let ut1 = self.tt_to_ut1(tt)?;
                 Ok((pair, self.greenwich_apparent_sidereal_time(ut1, tt)))
             })?;
-        let mut curves = SolarEclipsePartialContactCurves::default();
-        let mut phase = 0;
+        let mut sweep = PartialContactSweep::default();
         for tt in padded_epochs(start, end, samples, GridSpacing::Uniform)? {
             let tt = tt?;
             let sample = RouteSample::at(self, &polynomial, peak, tt)?;
-            let frame = sample.frame;
-            let intersections =
-                ellipse_circle(frame.projected_axis_ratio(), sample.e.l1, sample.axis);
-            let overlap = intersections[0].is_some();
-            if (phase % 2 == 1) != overlap {
-                phase += 1;
-            }
-            let (a, b) = match phase {
-                1 => (&mut curves.begin_a, &mut curves.begin_b),
-                3 => (&mut curves.end_a, &mut curves.end_b),
-                _ => continue,
-            };
-            let ut1 = self.tt_to_ut1(tt)?;
-            for (p, curve) in intersections.into_iter().zip([a, b]) {
-                if let Some([x, y]) = p {
-                    let position = rotate_x([x, y, 0.0], frame.pole.cos(), frame.pole.sin());
-                    if let Some(geo) = frame.geodetic(position, true) {
-                        curve.push(path_point_at(tt, ut1, geo));
-                    }
-                }
-            }
+            sweep.sample(self, tt, &sample)?;
         }
-        Ok(Some(curves))
+        Ok(Some(sweep.curves))
     }
 
     pub fn solar_eclipse_partial_contacts_ut1(

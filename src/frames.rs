@@ -110,7 +110,7 @@ impl OfDateRotations {
         Self::at_cached(tt, precession, nutation, &mut OriginCache::default())
     }
 
-    fn at_cached(
+    pub(crate) fn at_cached(
         tt: JulianDate,
         precession: PrecessionModel,
         nutation: NutationModel,

@@ -8,13 +8,13 @@ pub use catalog::{CatalogStar, StarCatalog};
 
 use std::f64::consts::TAU;
 
-use crate::apparent::{correct_apparent_direction, direction, AU_KM, SUN};
+use crate::apparent::{correct_apparent_direction, direction, rotate_state, AU_KM, SUN};
 use crate::frames::{dot, Vector, ARCSEC};
 use crate::observer::{horizontal_angles, ObserverAtEpoch};
 use crate::time::{tdb_from_tt, Epoch};
 use crate::{
-    ApparentFrame, Ephemeris, Error, FramedApparentPosition, GeodeticObserver, HorizontalPosition,
-    JulianDate, State,
+    ApparentFrame, DeflectionModel, Ephemeris, Error, FramedApparentPosition, GeodeticObserver,
+    HorizontalPosition, JulianDate, PositionMode, State,
 };
 
 const DAY_SECONDS: f64 = 86_400.0;
@@ -22,6 +22,15 @@ const JULIAN_YEAR_DAYS: f64 = 365.25;
 const DIRECTION_DISTANCE_AU: f64 = 1e9;
 const SSB: i32 = 0;
 const EARTH: i32 = 399;
+
+/// Fixed-star optics in the Taiyin convention. The catalogue place is
+/// propagated to reception, so no mode applies a second stellar light time.
+/// Only solar deflection is available in the original stellar pipeline.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StarMotionOptions {
+    pub mode: PositionMode,
+    pub deflection_model: DeflectionModel,
+}
 
 /// Catalog astrometry in ICRF axes at an explicitly supplied TDB epoch.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,6 +119,46 @@ impl StarAstrometry {
 }
 
 impl Ephemeris {
+    /// Geocentric stellar position and analytic velocity, in km and km/s.
+    /// Includes motion of the requested axes, but no stellar retardation.
+    pub fn star_apparent_state_tt(
+        &mut self,
+        star: StarAstrometry,
+        tt: JulianDate,
+        frame: ApparentFrame,
+        options: StarMotionOptions,
+    ) -> Result<State, Error> {
+        let state = self.star_icrf_motion(star, tt, None, options)?;
+        let (matrix, rate) = self.apparent_frame_rotation_with_rate(tt, frame)?;
+        Ok(rotate_state(state, matrix, rate))
+    }
+
+    pub fn star_apparent_state_ut1(
+        &mut self,
+        star: StarAstrometry,
+        ut1: JulianDate,
+        frame: ApparentFrame,
+        options: StarMotionOptions,
+    ) -> Result<State, Error> {
+        self.star_apparent_state_tt(star, self.ut1_to_tt(ut1)?, frame, options)
+    }
+
+    /// Same stellar motion relative to Taiyin's simple WGS84 station at UT1/TT.
+    pub fn star_topocentric_state_at(
+        &mut self,
+        star: StarAstrometry,
+        ut1: JulianDate,
+        tt: JulianDate,
+        site: GeodeticObserver,
+        frame: ApparentFrame,
+        options: StarMotionOptions,
+    ) -> Result<State, Error> {
+        let offset = self.simple_observer_station(ut1, tt, site)?;
+        let state = self.star_icrf_motion(star, tt, Some(offset), options)?;
+        let (matrix, rate) = self.apparent_frame_rotation_with_rate(tt, frame)?;
+        Ok(rotate_state(state, matrix, rate))
+    }
+
     /// Geocentric fixed-star apparent place: parallax, solar deflection and
     /// annual aberration, with no additional stellar light-time iteration.
     /// The light-time field is zero because the catalog place is propagated

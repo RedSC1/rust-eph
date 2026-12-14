@@ -17,7 +17,8 @@ pub use local::{
 pub use meridian::SolarMeridianTransitFast;
 pub use route::{
     LocalSolarEclipseBoundary, SolarEclipseHorizonCurves, SolarEclipseMap, SolarEclipseMapBounds,
-    SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePartialContactCurves, SolarEclipsePath,
+    SolarEclipseMapEdge, SolarEclipseMapProduct, SolarEclipseMapVertex, SolarEclipseMagnitudeCurves,
+    SolarEclipsePartialContactCurves, SolarEclipsePath,
     SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseRouteRow,
     SolarEclipseWhere,
 };

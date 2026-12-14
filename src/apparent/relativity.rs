@@ -86,6 +86,59 @@ impl ApparentCorrections<'_> {
     }
 }
 
+/// Reception geometry and optical terms, independent of the output frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PositionMode {
+    /// Retarded position, with independent annual aberration and deflection.
+    /// The supplied correction settings still control Shapiro delay.
+    Apparent { aberration: bool, deflection: bool },
+    /// Light time only, without Shapiro delay, aberration or deflection.
+    Astrometric,
+    /// Simultaneous geometric state, without any optical terms.
+    Geometric,
+}
+
+impl Default for PositionMode {
+    fn default() -> Self {
+        Self::Apparent {
+            aberration: true,
+            deflection: true,
+        }
+    }
+}
+
+impl PositionMode {
+    pub(crate) fn aberration(self) -> bool {
+        matches!(
+            self,
+            Self::Apparent {
+                aberration: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn deflection(self) -> bool {
+        matches!(
+            self,
+            Self::Apparent {
+                deflection: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn shapiro(self, options: ApparentCorrections<'_>) -> bool {
+        matches!(self, Self::Apparent { .. }) && options.shapiro_delay
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PositionOptions<'a> {
+    pub mode: PositionMode,
+    pub corrections: ApparentCorrections<'a>,
+}
+
 pub(super) struct ShapiroLightTime {
     pub(super) source: Vector,
     pub(super) unit: Vector,
@@ -112,6 +165,118 @@ fn shapiro_geometry(
 }
 
 impl Ephemeris {
+    /// Geocentric position with explicitly selected optical terms, at reception TT.
+    pub fn position_tt_with_options(
+        &mut self,
+        target: i32,
+        tt: JulianDate,
+        frame: ApparentFrame,
+        options: PositionOptions<'_>,
+    ) -> Result<FramedApparentPosition, Error> {
+        self.position_from_body_tt_with_options(target, EARTH, tt, frame, options)
+    }
+
+    pub fn position_ut1_with_options(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        frame: ApparentFrame,
+        options: PositionOptions<'_>,
+    ) -> Result<FramedApparentPosition, Error> {
+        self.position_tt_with_options(target, self.ut1_to_tt(ut1)?, frame, options)
+    }
+
+    pub fn position_from_body_tt_with_options(
+        &mut self,
+        target: i32,
+        observer: i32,
+        tt: JulianDate,
+        frame: ApparentFrame,
+        options: PositionOptions<'_>,
+    ) -> Result<FramedApparentPosition, Error> {
+        Ok(self
+            .body_position_cartesian(target, observer, tt, frame, None, options)?
+            .framed(frame))
+    }
+
+    /// Taiyin's simple WGS84 site for non-geometric modes, without observed
+    /// polar motion or LOD corrections. As with the native planetary `TRUEPOS`
+    /// flag, geometric mode uses the geocenter without a station offset.
+    pub fn topocentric_position_at_with_options(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        tt: JulianDate,
+        site: GeodeticObserver,
+        frame: ApparentFrame,
+        options: PositionOptions<'_>,
+    ) -> Result<FramedApparentPosition, Error> {
+        let offset = if options.mode == PositionMode::Geometric {
+            None
+        } else {
+            Some(self.simple_observer_station(ut1, tt, site)?.icrf)
+        };
+        Ok(self
+            .body_position_cartesian(target, EARTH, tt, frame, offset, options)?
+            .framed(frame))
+    }
+
+    /// Same station and optical choices as `topocentric_position_at_with_options`,
+    /// with native velocity and the derivative of the output frame included.
+    pub fn topocentric_state_at_with_position_options(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        tt: JulianDate,
+        site: GeodeticObserver,
+        frame: ApparentFrame,
+        options: PositionOptions<'_>,
+    ) -> Result<State, Error> {
+        let offset = if options.mode == PositionMode::Geometric {
+            None
+        } else {
+            let station = self.simple_observer_station(ut1, tt, site)?;
+            Some((station.icrf, station.acceleration_km_s2))
+        };
+        let (motion, _) = self.motion_with_options::<false>(target, EARTH, tt, offset, options)?;
+        let (matrix, rate) = self.apparent_frame_rotation_with_rate(tt, frame)?;
+        Ok(rotate_state(motion.as_state(), matrix, rate))
+    }
+
+    /// Geocentric native position and velocity in the requested axes, in km and km/s.
+    pub fn state_tt_with_position_options(
+        &mut self,
+        target: i32,
+        tt: JulianDate,
+        frame: ApparentFrame,
+        options: PositionOptions<'_>,
+    ) -> Result<State, Error> {
+        let (state, _) = self.body_motion_with_options(target, EARTH, tt, options)?;
+        let (matrix, rate) = self.apparent_frame_rotation_with_rate(tt, frame)?;
+        Ok(rotate_state(state, matrix, rate))
+    }
+
+    pub fn state_ut1_with_position_options(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        frame: ApparentFrame,
+        options: PositionOptions<'_>,
+    ) -> Result<State, Error> {
+        self.state_tt_with_position_options(target, self.ut1_to_tt(ut1)?, frame, options)
+    }
+
+    pub(crate) fn body_motion_with_options(
+        &mut self,
+        target: i32,
+        observer: i32,
+        tt: JulianDate,
+        options: PositionOptions<'_>,
+    ) -> Result<(State, f64), Error> {
+        self.motion_with_options::<false>(target, observer, tt, None, options)
+            .map(|(motion, delay)| (motion.as_state(), delay))
+    }
+
     /// Geocentric apparent position with explicitly selected deflection
     /// and optional Shapiro delay. Light time and annual aberration remain on.
     pub fn apparent_tt_with_corrections(
@@ -314,25 +479,61 @@ impl Ephemeris {
         offset: Option<(State, Vector)>,
         corrections: ApparentCorrections<'_>,
     ) -> Result<(Motion, f64), Error> {
-        validate_apparent_body_observer(target, observer_id)?;
-        corrections.validate()?;
+        self.motion_with_options::<ACCEL>(
+            target,
+            observer_id,
+            tt,
+            offset,
+            PositionOptions {
+                corrections,
+                ..PositionOptions::default()
+            },
+        )
+    }
+
+    fn motion_with_options<const ACCEL: bool>(
+        &mut self,
+        target: i32,
+        observer_id: i32,
+        tt: JulianDate,
+        offset: Option<(State, Vector)>,
+        options: PositionOptions<'_>,
+    ) -> Result<(Motion, f64), Error> {
+        let PositionOptions { mode, corrections } = options;
+        validate_body_position_observer(target, observer_id, mode, corrections)?;
         let reception = tdb_from_tt(tt, self.tdb_model);
-        let (mut observer, mut observer_acceleration) =
-            self.state_at_epoch_with_derivatives::<true>(observer_id, SSB, reception)?;
+        let (mut observer, mut observer_acceleration) = if ACCEL || mode.aberration() {
+            self.state_at_epoch_with_derivatives::<true>(observer_id, SSB, reception)?
+        } else {
+            self.state_at_epoch_with_derivatives::<false>(observer_id, SSB, reception)?
+        };
         if let Some((offset, acceleration)) = offset {
             observer.accumulate(offset, 1.0);
             observer_acceleration = add(observer_acceleration, acceleration);
         }
         let observer = Motion::from_state(observer, observer_acceleration);
-        let (sun, sun_acceleration) =
-            self.state_at_epoch_with_derivatives::<ACCEL>(SUN, SSB, reception)?;
-        let sun = Motion::from_state(sun, sun_acceleration);
-        let target_now = if target == SUN {
-            sun.position
+        if mode == PositionMode::Geometric {
+            let (body, a) =
+                self.state_at_epoch_with_derivatives::<ACCEL>(target, SSB, reception)?;
+            return Ok((Motion::from_state(body, a).difference(observer), 0.0));
+        }
+        let sun = if mode.aberration()
+            || (mode.deflection()
+                && corrections
+                    .deflectors
+                    .iter()
+                    .any(|d| d.body_id == SUN && d.schwarzschild_radius_km > 0.0))
+        {
+            let (sun, a) = self.state_at_epoch_with_derivatives::<ACCEL>(SUN, SSB, reception)?;
+            Some(Motion::from_state(sun, a))
         } else {
-            self.state_at_epoch(target, SSB, reception)?.position_km
+            None
         };
-        let (source, delay) = if corrections.shapiro_delay {
+        let target_now = match sun.filter(|_| target == SUN) {
+            Some(sun) => sun.position,
+            None => self.state_at_epoch(target, SSB, reception)?.position_km,
+        };
+        let (source, delay) = if mode.shapiro(corrections) {
             let light = self.solve_multi_shapiro(
                 target,
                 corrections.deflectors,
@@ -389,11 +590,11 @@ impl Ephemeris {
         };
 
         let mut deflected = source;
-        for &deflector in corrections.deflectors {
+        for &deflector in corrections.deflectors.iter().filter(|_| mode.deflection()) {
             if deflector.body_id == target || deflector.schwarzschild_radius_km == 0.0 {
                 continue;
             }
-            let center = if deflector.body_id == SUN {
+            let center = if let Some(sun) = sun.filter(|_| deflector.body_id == SUN) {
                 sun
             } else {
                 let (state, acceleration) = self.state_at_epoch_with_derivatives::<ACCEL>(
@@ -433,6 +634,9 @@ impl Ephemeris {
                 acceleration,
             };
         }
+        let Some(sun) = sun.filter(|_| mode.aberration()) else {
+            return Ok((deflected, delay));
+        };
         let from_sun = observer.difference(sun);
         let (p, dp, distance, radial) = unit_rate(deflected.position, deflected.velocity)?;
         let (_, _, sun_distance, sun_rate) = unit_rate(from_sun.position, from_sun.velocity)?;
@@ -596,7 +800,7 @@ impl Ephemeris {
         Err(Error::LightTimeDidNotConverge)
     }
 
-    pub(super) fn deflect_by_bodies(
+    pub(crate) fn deflect_by_bodies(
         &mut self,
         target: Option<i32>,
         deflectors: &[Deflector],

@@ -11,7 +11,10 @@ mod small_body;
 
 pub(crate) use crate::body_id::SUN;
 pub(crate) use kinematics::Motion;
-pub use relativity::{ApparentCorrections, ApparentKinematics, DeflectionModel, Deflector};
+pub use relativity::{
+    ApparentCorrections, ApparentKinematics, DeflectionModel, Deflector, PositionMode,
+    PositionOptions,
+};
 
 pub(crate) const AU_KM: f64 = 149_597_870.7;
 pub(crate) const LIGHT_SECONDS_PER_KM: f64 = (0.00577551833109 * 86_400.0) / AU_KM;
@@ -50,6 +53,40 @@ pub struct FramedApparentPosition {
     /// Declination in equatorial axes, or latitude in ecliptic axes.
     pub latitude_rad: f64,
     pub light_time_seconds: f64,
+}
+
+/// Spherical projection of a Cartesian position and velocity in the same axes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphericalState {
+    pub longitude_rad: f64,
+    pub latitude_rad: f64,
+    pub distance_km: f64,
+    pub longitude_rad_per_day: f64,
+    pub latitude_rad_per_day: f64,
+    pub distance_km_per_s: f64,
+}
+
+impl State {
+    /// Convert km and km/s to angles, distance and rates. Longitude and its
+    /// derivative are undefined on the coordinate pole, which returns an error.
+    pub fn spherical(self) -> Result<SphericalState, Error> {
+        let (u, du, distance_km, distance_km_per_s) =
+            eclipse_state::unit_rate(self.position_km, self.velocity_km_s)?;
+        let [x, y, z] = u;
+        let [dx, dy, dz] = du;
+        let h = x.hypot(y);
+        if h <= 0.0 || !du.into_iter().all(f64::is_finite) {
+            return Err(Error::UndefinedDirection);
+        }
+        Ok(SphericalState {
+            longitude_rad: crate::houses::unsigned(y.atan2(x)),
+            latitude_rad: z.atan2(h),
+            distance_km,
+            longitude_rad_per_day: ((x / h) * dy - (y / h) * dx) / h * 86_400.0,
+            latitude_rad_per_day: (h * dz - z * ((x / h) * dx + (y / h) * dy)) * 86_400.0,
+            distance_km_per_s,
+        })
+    }
 }
 
 pub(crate) struct ApparentCartesian {
@@ -113,7 +150,7 @@ fn solar_deflection(p: Vector, source: Vector, observer_from_sun: Vector) -> Res
     direction(add(p, correction)).map(|(v, _)| v)
 }
 
-fn annual_aberration(
+pub(crate) fn annual_aberration(
     u: Vector,
     observer_velocity: Vector,
     sun_distance: f64,
@@ -167,6 +204,46 @@ fn validate_apparent_body_observer(target: i32, observer: i32) -> Result<(), Err
         return Err(Error::UnsupportedApparentObserver(observer));
     }
     Ok(())
+}
+
+fn validate_body_position_observer(
+    target: i32,
+    observer: i32,
+    mode: PositionMode,
+    corrections: ApparentCorrections<'_>,
+) -> Result<(), Error> {
+    if target == observer {
+        return Err(Error::UndefinedDirection);
+    }
+    if matches!(mode, PositionMode::Apparent { .. }) {
+        corrections.validate()?;
+        if observer == SUN
+            && (mode.aberration()
+                || ((mode.deflection() || mode.shapiro(corrections))
+                    && corrections
+                        .deflectors
+                        .iter()
+                        .any(|d| d.body_id == SUN && d.schwarzschild_radius_km > 0.0)))
+        {
+            return Err(Error::UnsupportedApparentObserver(observer));
+        }
+    }
+    Ok(())
+}
+
+/// The moving-frame term is R-dot * position; derivatives of R are per day.
+pub(crate) fn rotate_state(
+    state: State,
+    m: crate::frames::Matrix,
+    rate: crate::frames::Matrix,
+) -> State {
+    State {
+        position_km: m.map(|row| dot(row, state.position_km)),
+        velocity_km_s: add(
+            m.map(|row| dot(row, state.velocity_km_s)),
+            scale(rate.map(|row| dot(row, state.position_km)), 1.0 / 86_400.0),
+        ),
+    }
 }
 
 fn solve_light_time(
@@ -464,7 +541,30 @@ impl Ephemeris {
             frame,
             offset,
             target == SUN,
+            PositionMode::default(),
             corrections.map(|options| (target, options)),
+            |eph, et| Ok(eph.state_at_epoch(target, SSB, et)?.position_km),
+        )
+    }
+
+    fn body_position_cartesian(
+        &mut self,
+        target: i32,
+        observer: i32,
+        tt: JulianDate,
+        frame: ApparentFrame,
+        offset: Option<State>,
+        options: PositionOptions<'_>,
+    ) -> Result<ApparentCartesian, Error> {
+        validate_body_position_observer(target, observer, options.mode, options.corrections)?;
+        self.apparent_cartesian_from(
+            observer,
+            tt,
+            frame,
+            offset,
+            target == SUN,
+            options.mode,
+            Some((target, options.corrections)),
             |eph, et| Ok(eph.state_at_epoch(target, SSB, et)?.position_km),
         )
     }
@@ -476,11 +576,14 @@ impl Ephemeris {
         frame: ApparentFrame,
         offset: Option<State>,
         is_sun: bool,
+        mode: PositionMode,
         corrections: Option<(i32, ApparentCorrections<'_>)>,
         mut position_ssb: impl FnMut(&mut Self, Epoch) -> Result<Vector, Error>,
     ) -> Result<ApparentCartesian, Error> {
         if let Some((_, options)) = corrections {
-            options.validate()?;
+            if matches!(mode, PositionMode::Apparent { .. }) {
+                options.validate()?;
+            }
         }
         let reception = tdb_from_tt(tt, self.tdb_model);
         let body = self.state_at_epoch(observer_id, SSB, reception)?;
@@ -492,14 +595,23 @@ impl Ephemeris {
             },
         };
         let target_pos = position_ssb(self, reception)?;
-        let sun_pos = if is_sun {
-            target_pos
+        let observer_from_sun = if mode.aberration() || corrections.is_none() {
+            let sun_pos = if is_sun {
+                target_pos
+            } else {
+                self.state_at_epoch(SUN, SSB, reception)?.position_km
+            };
+            Some(sub(observer.position_km, sun_pos))
         } else {
-            self.state_at_epoch(SUN, SSB, reception)?.position_km
+            None
         };
-        let observer_from_sun = sub(observer.position_km, sun_pos);
+        let geometric = sub(target_pos, observer.position_km);
         let (source, p, distance, delay) = match corrections {
-            Some((target, options)) if options.shapiro_delay => {
+            _ if mode == PositionMode::Geometric => {
+                let (p, distance) = direction(geometric)?;
+                (geometric, p, distance, 0.0)
+            }
+            Some((target, options)) if mode.shapiro(options) => {
                 let light_time = self.solve_multi_shapiro(
                     target,
                     options.deflectors,
@@ -515,30 +627,35 @@ impl Ephemeris {
                     light_time.seconds,
                 )
             }
-            _ => solve_light_time(
-                reception,
-                observer.position_km,
-                sub(target_pos, observer.position_km),
-                |et| position_ssb(self, et),
-            )?,
+            _ => solve_light_time(reception, observer.position_km, geometric, |et| {
+                position_ssb(self, et)
+            })?,
         };
         let icrf = if let Some((target, options)) = corrections {
-            let deflected = self.deflect_by_bodies(
-                Some(target),
-                options.deflectors,
-                reception,
-                observer.position_km,
-                source,
-                p,
-                options.deflection_model,
-            )?;
-            let (_, sun_distance) = direction(observer_from_sun)?;
-            annual_aberration(deflected, observer.velocity_km_s, sun_distance)?
+            let deflected = if mode.deflection() {
+                self.deflect_by_bodies(
+                    Some(target),
+                    options.deflectors,
+                    reception,
+                    observer.position_km,
+                    source,
+                    p,
+                    options.deflection_model,
+                )?
+            } else {
+                p
+            };
+            if let Some(from_sun) = observer_from_sun {
+                let (_, sun_distance) = direction(from_sun)?;
+                annual_aberration(deflected, observer.velocity_km_s, sun_distance)?
+            } else {
+                deflected
+            }
         } else {
             correct_apparent_direction(
                 p,
                 source,
-                observer_from_sun,
+                observer_from_sun.expect("the default pipeline uses the Sun"),
                 observer.velocity_km_s,
                 !is_sun,
             )?

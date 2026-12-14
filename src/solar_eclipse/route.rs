@@ -15,8 +15,8 @@ pub use row::SolarEclipseRouteRow;
 use horizon::{HorizonProjections, HorizonSweep};
 use map::MapLayers;
 pub use map::{
-    SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapVertex,
-    SolarEclipsePolygon,
+    SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapProduct,
+    SolarEclipseMapVertex, SolarEclipseMagnitudeCurves, SolarEclipsePolygon,
 };
 
 use std::f64::consts::{PI, TAU};
@@ -730,6 +730,9 @@ impl Ephemeris {
         for tt in padded_epochs(wide_start, wide_end, samples, GridSpacing::Uniform)? {
             let tt = tt?;
             let sample = RouteSample::at(self, &polynomial, peak, tt)?;
+            if let Some(sweep) = map.as_deref_mut().and_then(|layers| layers.partial.as_mut()) {
+                sweep.sample(self, tt, &sample)?;
+            }
             let projections = HorizonProjections::at(&sample);
             let limb = ProfiledLimb::at(self, tt, &sample, models)?;
             penumbra.sample(
