@@ -4,11 +4,11 @@ mod scout;
 mod shells;
 
 use super::{
-    correct_contact, days_from, degrees, geometry, norm, shift_days, LocalSolarEclipseContacts,
-    Site, SolarEclipseKind, DAY, FAILURE,
+    correct_contact, days_from, degrees, norm, shift_days, LocalSolarEclipseContacts, Site,
+    SolarEclipseKind, DAY, FAILURE,
 };
 use crate::lunar_limb::{limb_direction_toward, view_in_rotated_frame};
-use crate::{ApparentFrame, Ephemeris, Error, JulianDate, LunarLimbModel};
+use crate::{ApparentCorrections, ApparentFrame, Ephemeris, Error, JulianDate, LunarLimbModel};
 
 const COARSE_SECONDS: f64 = 4.0;
 const FINE_SECONDS: f64 = 0.1;
@@ -68,13 +68,24 @@ struct Proposal {
     competition: [PeakPair; 3],
 }
 
+#[cfg(test)]
 fn sample(
     eph: &mut Ephemeris,
     site: &Site,
     t: JulianDate,
     limb: &LunarLimbModel,
 ) -> Result<Sample, Error> {
-    let g = geometry(eph, site, t)?;
+    profiled_sample(eph, site, t, limb, None)
+}
+
+fn profiled_sample(
+    eph: &mut Ephemeris,
+    site: &Site,
+    t: JulianDate,
+    limb: &LunarLimbModel,
+    corrections: Option<ApparentCorrections<'_>>,
+) -> Result<Sample, Error> {
+    let g = super::geometry_with_optics(eph, site, t, corrections)?;
     let distance = norm(g.moon);
     let to_body = eph.lunar_limb_to_body_at(t, ApparentFrame::TrueEquatorOfDate)?;
     let toward = limb_direction_toward(g.moon, g.sun, false)?;
@@ -510,15 +521,15 @@ pub(super) fn solve(
     site: &Site,
     center: JulianDate,
     limb: &LunarLimbModel,
+    corrections: Option<ApparentCorrections<'_>>,
 ) -> Result<Option<Hit>, Error> {
     let pa_step = limb.position_angle_step_deg();
-    if scout::can_scout(eph, center) {
-        let mut grid = scout::Grid::new(center);
+    let exact = |eph: &mut Ephemeris, tt| profiled_sample(eph, site, tt, limb, corrections);
+    if eph.eclipse_scout_supports_corrections(corrections) && scout::can_scout(eph, center) {
+        let mut grid = scout::Grid::new(center, corrections);
         if scout::can_scout_shells(eph, center) {
             if let Ok(Some((hit, lane))) = shells::propose(eph, site, limb, center, &mut grid) {
-                if let Ok(Some(hit)) =
-                    verify_contacts(hit, lane, &mut |tt| sample(eph, site, tt, limb))
-                {
+                if let Ok(Some(hit)) = verify_contacts(hit, lane, &mut |tt| exact(eph, tt)) {
                     return Ok(Some(hit));
                 }
             }
@@ -529,24 +540,20 @@ pub(super) fn solve(
             &mut |tt| grid.sample(eph, site, tt, limb),
             true,
         ) {
-            if let Ok(Some(hit)) = verify(proposal, &mut |tt| sample(eph, site, tt, limb)) {
+            if let Ok(Some(hit)) = verify(proposal, &mut |tt| exact(eph, tt)) {
                 return Ok(Some(with_spherical_maximum(hit, center)));
             }
         }
     }
     // The same configured source and TLL1 model, only without interpolation.
     // The exact search, not a speculative sample, decides coverage errors.
-    search(
-        center,
-        pa_step,
-        &mut |tt| sample(eph, site, tt, limb),
-        false,
-    )
-    .map(|hit| hit.map(|x| with_spherical_maximum(x.hit, center)))
+    search(center, pa_step, &mut |tt| exact(eph, tt), false)
+        .map(|hit| hit.map(|x| with_spherical_maximum(x.hit, center)))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::geometry;
     use super::*;
     use crate::{
         GeodeticObserver, JplRelease, LocalEclipseVisibility, LocalSolarEclipseSearchMatch,
@@ -595,7 +602,7 @@ mod tests {
         .unwrap();
         assert!(scout::can_scout(&mut eph, center));
         let step = model.position_angle_step_deg();
-        let mut grid = scout::Grid::new(center);
+        let mut grid = scout::Grid::new(center, None);
         let proposal = search(
             center,
             step,

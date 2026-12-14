@@ -2,14 +2,16 @@
 //! This is the default (no-refraction) branch of `compute_solar_rise_set_fast_tt`.
 
 use super::{
-    days_from, degrees, gast_at, norm, shift_days, sub, Site, AU_KM, DAY, FAILURE, SUN_KM,
+    days_from, degrees, gast_at, horizontal_components, norm, shift_days, sub, Site, AU_KM, DAY,
+    FAILURE, SUN_KM,
 };
 use crate::apparent::SUN;
+use crate::rise_set::{search_crossing, Crossing};
 use crate::solar_eclipse::CorrectionSeries;
 use crate::solar_horizon_seed::{solar_horizon_seed, SolarHorizonSeed};
 use crate::{
-    ApparentFrame, Disc, Ephemeris, Error, GeodeticObserver, HorizonOptions, JulianDate,
-    Refraction, RiseSet, RiseSetOutcome,
+    ApparentCorrections, ApparentFrame, Disc, Ephemeris, Error, GeodeticObserver, HorizonOptions,
+    JulianDate, Refraction, RiseSet, RiseSetOutcome,
 };
 use std::f64::consts::{PI, TAU};
 
@@ -437,7 +439,7 @@ pub(super) fn rise_set(
         let width = days_from(range.end, range.start) / 4.0;
         let radius = ((width * 0.5 + 5.0 / 1440.0) / (3.0 / 24.0)).ceil() as i32;
         let first = shift_days(range.start, 0.5 * width)?;
-        let mut series = CorrectionSeries::for_targets(eph, first, radius.max(1), [SUN])?;
+        let mut series = CorrectionSeries::for_targets(eph, first, radius.max(1), [SUN], None)?;
         for i in 1..4 {
             series.at(shift_days(range.start, (f64::from(i) + 0.5) * width)?)?;
         }
@@ -460,7 +462,7 @@ pub(super) fn rise_set(
         JulianDate::from_parts(day + (f - 0.5).floor() as i64, 0.5)?,
         -offset,
     )?;
-    let mut series = CorrectionSeries::for_targets(eph, rise, 1, [SUN])?;
+    let mut series = CorrectionSeries::for_targets(eph, rise, 1, [SUN], None)?;
     series.at(set)?;
     let mut slow = SlowHorizon {
         series,
@@ -504,5 +506,45 @@ pub(super) fn rise_set_precise(
         set: tt(set)?,
         always_above: matches!(rise, RiseSetOutcome::AboveHorizon)
             && matches!(set, RiseSetOutcome::AboveHorizon),
+    })
+}
+
+/// The same precise crossing solver, with the Sun evaluated at the station
+/// before light-time and aberration. There is no geocentric-ray shortcut.
+pub(super) fn rise_set_corrected(
+    eph: &mut Ephemeris,
+    site: &Site,
+    center_tt: JulianDate,
+    corrections: ApparentCorrections<'_>,
+) -> Result<Horizon, Error> {
+    let ut1 = eph.tt_to_ut1(center_tt)?;
+    let start = shift_days(ut1, -0.5)?;
+    let end = shift_days(ut1, 0.5)?;
+    let mut sample = |ut1| {
+        let tt = eph.ut1_to_tt(ut1)?;
+        let (offset, gast) =
+            eph.true_equator_station_at(site.ecef_m.map(|m| m / 1000.0), ut1, tt)?;
+        let [sun] = eph.eclipse_corrected(
+            tt,
+            ApparentFrame::TrueEquatorOfDate,
+            [SUN],
+            Some(offset),
+            corrections,
+        )?;
+        let sun_au = sun.map(|x| x / AU_KM);
+        let (east, north, up) = horizontal_components(sun_au, gast + site.lon, site.lat);
+        upper_limb(sun_au, up.atan2((east * east + north * north).sqrt()))
+    };
+    let rise = search_crossing(start, end, RiseSet::Rise, &mut sample)?;
+    let set = search_crossing(start, end, RiseSet::Set, &mut sample)?;
+    let tt = |crossing| match crossing {
+        Crossing::Found(ut1) => eph.ut1_to_tt(ut1).map(Some),
+        _ => Ok(None),
+    };
+    let always_above = rise == Crossing::Above && set == Crossing::Above;
+    Ok(Horizon {
+        rise: tt(rise)?,
+        set: tt(set)?,
+        always_above,
     })
 }

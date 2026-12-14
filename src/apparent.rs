@@ -11,10 +11,10 @@ mod small_body;
 
 pub(crate) use crate::body_id::SUN;
 pub(crate) use kinematics::Motion;
-pub use relativity::{ApparentCorrections, Deflector};
+pub use relativity::{ApparentCorrections, ApparentKinematics, DeflectionModel, Deflector};
 
 pub(crate) const AU_KM: f64 = 149_597_870.7;
-const LIGHT_SECONDS_PER_KM: f64 = (0.00577551833109 * 86_400.0) / AU_KM;
+pub(crate) const LIGHT_SECONDS_PER_KM: f64 = (0.00577551833109 * 86_400.0) / AU_KM;
 const SOLAR_SCHWARZSCHILD_KM: f64 = 1.97412574336e-8 * AU_KM;
 const SOLAR_DEFLECTION_LIMIT: f64 = 1e-6;
 const LIGHT_TIME_TOLERANCE: f64 = 1e-13 * 86_400.0;
@@ -240,6 +240,32 @@ impl Ephemeris {
         Ok(positions_au.map(|p| rotation.rotate(ApparentFrame::TrueEclipticOfDate, p)))
     }
 
+    /// Direct physical samples for the opt-in event solvers. Keep the
+    /// reception frame and observer identical for all bodies in a sample.
+    pub(crate) fn eclipse_corrected<const N: usize>(
+        &mut self,
+        tt: JulianDate,
+        frame: ApparentFrame,
+        targets: [i32; N],
+        observer_offset: Option<State>,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<[Vector; N], Error> {
+        let mut positions = [[0.0; 3]; N];
+        for (position, target) in positions.iter_mut().zip(targets) {
+            *position = self
+                .apparent_cartesian_for_body_configured(
+                    target,
+                    EARTH,
+                    tt,
+                    frame,
+                    observer_offset,
+                    Some(corrections),
+                )?
+                .position_km();
+        }
+        Ok(positions)
+    }
+
     pub(crate) fn eclipse_geometric<const N: usize>(
         &mut self,
         tt: JulianDate,
@@ -261,6 +287,7 @@ impl Ephemeris {
         &mut self,
         tt: JulianDate,
         targets: [i32; N],
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<[ApparentDeltas; N], Error> {
         let reception = tdb_from_tt(tt, self.tdb_model);
         let earth = self.state_at_epoch(EARTH, SSB, reception)?;
@@ -277,14 +304,42 @@ impl Ephemeris {
         let mut out = [[[0.0; 3]; 3]; N];
         for (i, (target, body)) in targets.into_iter().zip(bodies).enumerate() {
             let geometric = sub(body, earth.position_km);
-            let (source, p, distance, _) =
-                self.astrometric_direction(target, reception, earth.position_km, geometric)?;
-            let direction = if target == SUN {
+            let (source, p, distance) = if let Some(options) =
+                corrections.filter(|c| c.shapiro_delay)
+            {
+                let ray = self.solve_multi_shapiro(
+                    target,
+                    options.deflectors,
+                    reception,
+                    earth.position_km,
+                    body,
+                    |eph, epoch| {
+                        eph.state_at_epoch(target, SSB, epoch)
+                            .map(|s| s.position_km)
+                    },
+                )?;
+                (ray.source, ray.unit, ray.distance)
+            } else {
+                let (source, p, distance, _) =
+                    self.astrometric_direction(target, reception, earth.position_km, geometric)?;
+                (source, p, distance)
+            };
+            let direction = if let Some(options) = corrections {
+                self.deflect_by_bodies(
+                    Some(target),
+                    options.deflectors,
+                    reception,
+                    earth.position_km,
+                    source,
+                    p,
+                    options.deflection_model,
+                )?
+            } else if target == SUN {
                 p
             } else {
                 solar_deflection(p, source, from_sun)?
             };
-            let deflected = if target == SUN {
+            let deflected = if corrections.is_none() && target == SUN {
                 source
             } else {
                 scale(direction, distance)
@@ -393,7 +448,7 @@ impl Ephemeris {
         self.apparent_cartesian_for_body_configured(target, observer, tt, frame, offset, None)
     }
 
-    fn apparent_cartesian_for_body_configured(
+    pub(crate) fn apparent_cartesian_for_body_configured(
         &mut self,
         target: i32,
         observer: i32,
@@ -444,14 +499,22 @@ impl Ephemeris {
         };
         let observer_from_sun = sub(observer.position_km, sun_pos);
         let (source, p, distance, delay) = match corrections {
-            Some((target, options)) if options.shapiro_delay => self.solve_multi_shapiro(
-                target,
-                options.deflectors,
-                reception,
-                observer.position_km,
-                target_pos,
-                &mut position_ssb,
-            )?,
+            Some((target, options)) if options.shapiro_delay => {
+                let light_time = self.solve_multi_shapiro(
+                    target,
+                    options.deflectors,
+                    reception,
+                    observer.position_km,
+                    target_pos,
+                    &mut position_ssb,
+                )?;
+                (
+                    light_time.source,
+                    light_time.unit,
+                    light_time.distance,
+                    light_time.seconds,
+                )
+            }
             _ => solve_light_time(
                 reception,
                 observer.position_km,
@@ -461,12 +524,13 @@ impl Ephemeris {
         };
         let icrf = if let Some((target, options)) = corrections {
             let deflected = self.deflect_by_bodies(
-                target,
+                Some(target),
                 options.deflectors,
                 reception,
                 observer.position_km,
                 source,
                 p,
+                options.deflection_model,
             )?;
             let (_, sun_distance) = direction(observer_from_sun)?;
             annual_aberration(deflected, observer.velocity_km_s, sun_distance)?
@@ -479,12 +543,8 @@ impl Ephemeris {
                 !is_sun,
             )?
         };
-        let direction = if frame == ApparentFrame::Icrf {
-            icrf
-        } else {
-            // The output frame is at reception TT, not emission TDB.
-            self.of_date_rotations(tt).rotate(frame, icrf)
-        };
+        // The output frame is at reception TT, not emission TDB.
+        let direction = self.rotate_apparent_direction(tt, frame, icrf);
         Ok(ApparentCartesian {
             direction,
             distance_km: distance,

@@ -1,11 +1,11 @@
 //! Interpolate continuous station rays only to propose peaks and roots.
 
 use super::super::angular_separation_deg;
-use super::{degrees, geometry, norm, offset, width, Sample, Site, FAILURE};
+use super::{degrees, norm, offset, width, Sample, Site, FAILURE};
 use crate::frames::{dot, Vector};
 use crate::lunar_limb::{limb_direction_toward, lunar_limb_view_body_fixed};
 use crate::rise_set::SUN_MEAN_RADIUS_KM;
-use crate::{ApparentFrame, Ephemeris, Error, JulianDate, LunarLimbModel};
+use crate::{ApparentCorrections, ApparentFrame, Ephemeris, Error, JulianDate, LunarLimbModel};
 
 const STEP: f64 = 120.0;
 const SIZE: usize = 2 * 183 + 1; // +/-6 hours plus cubic stencil padding.
@@ -38,8 +38,13 @@ struct Rays {
 }
 
 impl Rays {
-    fn exact(eph: &mut Ephemeris, site: &Site, tt: JulianDate) -> Result<Self, Error> {
-        let g = geometry(eph, site, tt)?;
+    fn exact(
+        eph: &mut Ephemeris,
+        site: &Site,
+        tt: JulianDate,
+        corrections: Option<ApparentCorrections<'_>>,
+    ) -> Result<Self, Error> {
+        let g = super::super::geometry_with_optics(eph, site, tt, corrections)?;
         let equatorial = [g.moon, g.sun];
         let matrix = eph.lunar_limb_to_body_at(tt, ApparentFrame::TrueEquatorOfDate)?;
         Ok(Self {
@@ -116,36 +121,46 @@ impl Rays {
     }
 }
 
-pub(super) struct Grid<const N: usize = SIZE> {
+pub(super) struct Grid<'a, const N: usize = SIZE> {
     anchor: JulianDate,
     step: f64,
     relative_error: f64,
     nodes: [Option<Rays>; N],
     checked: [bool; N],
+    pub(super) corrections: Option<ApparentCorrections<'a>>,
 }
 
-pub(super) type ShellGrid = Grid<SHELL_SIZE>;
+pub(super) type ShellGrid<'a> = Grid<'a, SHELL_SIZE>;
 
-impl Grid<SIZE> {
-    pub(super) fn new(anchor: JulianDate) -> Self {
-        Self::with_step(anchor, STEP, RELATIVE_ERROR)
+impl<'a> Grid<'a, SIZE> {
+    pub(super) fn new(anchor: JulianDate, corrections: Option<ApparentCorrections<'a>>) -> Self {
+        Self::with_step(anchor, STEP, RELATIVE_ERROR, corrections)
     }
 }
 
-impl Grid<SHELL_SIZE> {
-    pub(super) fn for_shells(anchor: JulianDate) -> Self {
-        Self::with_step(anchor, SHELL_STEP, SHELL_RELATIVE_ERROR)
+impl<'a> Grid<'a, SHELL_SIZE> {
+    pub(super) fn for_shells(
+        anchor: JulianDate,
+        corrections: Option<ApparentCorrections<'a>>,
+    ) -> Self {
+        Self::with_step(anchor, SHELL_STEP, SHELL_RELATIVE_ERROR, corrections)
     }
 }
 
-impl<const N: usize> Grid<N> {
-    fn with_step(anchor: JulianDate, step: f64, relative_error: f64) -> Self {
+impl<'a, const N: usize> Grid<'a, N> {
+    fn with_step(
+        anchor: JulianDate,
+        step: f64,
+        relative_error: f64,
+        corrections: Option<ApparentCorrections<'a>>,
+    ) -> Self {
         Self {
             anchor,
             step,
             relative_error,
             nodes: [None; N],
             checked: [false; N],
+            corrections,
         }
     }
 
@@ -176,13 +191,13 @@ impl<const N: usize> Grid<N> {
         for j in 0..4 {
             if self.nodes[first + j].is_none() {
                 let t = offset(self.anchor, f64::from(i - 1 + j as i32) * self.step)?;
-                self.nodes[first + j] = Some(Rays::exact(eph, site, t)?);
+                self.nodes[first + j] = Some(Rays::exact(eph, site, t, self.corrections)?);
             }
         }
         let stencil = std::array::from_fn(|j| self.nodes[first + j].unwrap());
         if !self.checked[first + 1] {
             let middle = offset(self.anchor, (f64::from(i) + 0.5) * self.step)?;
-            if !Rays::exact(eph, site, middle)?
+            if !Rays::exact(eph, site, middle, self.corrections)?
                 .agrees_with(Rays::interpolate(stencil, 0.5), self.relative_error)
             {
                 return Err(FAILURE);
@@ -193,7 +208,7 @@ impl<const N: usize> Grid<N> {
     }
 }
 
-impl Grid<SHELL_SIZE> {
+impl Grid<'_, SHELL_SIZE> {
     pub(super) fn equatorial_and_speed_bound(
         &mut self,
         eph: &mut Ephemeris,

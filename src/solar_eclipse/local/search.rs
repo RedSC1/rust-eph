@@ -1,14 +1,16 @@
 //! Taiyin's Meeus / local-probe / exact-contact search with horizon clipping.
 
 use super::{
-    complete_contacts, contact_geometry, days_from, exact_pair, gast_at, geometry, horizon,
-    refine_peak, shift_days, CorrectionSeries, LocalPeak, LocalSolarEclipse, Polynomial, Site,
+    complete_contacts, contact_geometry, days_from, gast_at, geometry_with_optics, horizon,
+    refine_peak, seed_pair, shift_days, CorrectionSeries, LocalPeak, LocalSolarEclipse, Polynomial,
+    Site,
 };
 use crate::apparent::ECLIPSE_TARGETS;
+use crate::eclipse_search::EclipseModels;
 use crate::event_root::require_interval;
 use crate::solar_eclipse::{meeus_filter, meeus_index, meeus_solar_seed};
 use crate::{
-    Ephemeris, Error, GeodeticObserver, JulianDate, LocalEclipseVisibility,
+    ApparentCorrections, Ephemeris, Error, GeodeticObserver, JulianDate, LocalEclipseVisibility,
     LocalEclipseVisibilityOptions, LunarLimbModel, VisibilitySearchMode,
 };
 
@@ -150,14 +152,14 @@ fn probe(
     eph: &mut Ephemeris,
     site: &Site,
     conjunction: JulianDate,
-    limb: Option<&LunarLimbModel>,
+    models: EclipseModels<'_>,
 ) -> Result<Option<JulianDate>, Error> {
     let mut table = [ProbeSample::default(); PROBE_COUNT];
     let mut best_index = 0;
     let mut best_mag = -1e100;
     for (i, element) in table.iter_mut().enumerate() {
         let tt = shift_days(conjunction, probe_offset(i))?;
-        let geo = site.geometry(exact_pair(eph, tt)?, gast_at(eph, tt)?)?;
+        let geo = site.geometry(seed_pair(eph, tt, models.corrections)?, gast_at(eph, tt)?)?;
         let (x, y) = geo.xy();
         *element = ProbeSample {
             x,
@@ -174,7 +176,7 @@ fn probe(
     let tt = shift_days(conjunction, probe_peak_offset(&table, best_index, best_mag))?;
     // The C++ probe table and its peak seed are smooth. Only the final
     // guard, evaluated with exact station rays, uses the selected limb.
-    let geo = contact_geometry(eph, site, tt, false, limb)?;
+    let geo = contact_geometry(eph, site, tt, false, models)?;
     Ok((geo.separation <= geo.sr + geo.mr + CONTACT_GUARD_DEG).then_some(tt))
 }
 
@@ -191,14 +193,22 @@ fn visibility(
     peak: &LocalPeak,
     observer: GeodeticObserver,
     mode: VisibilitySearchMode,
+    corrections: Option<ApparentCorrections<'_>>,
 ) -> Result<Visibility, Error> {
-    let horizon = match mode {
-        VisibilitySearchMode::Fast => horizon::rise_set(eph, site, peak.maximum)?,
-        VisibilitySearchMode::Precise => horizon::rise_set_precise(eph, observer, peak.maximum)?,
+    let horizon = match (corrections, mode) {
+        (Some(corrections), _) => {
+            horizon::rise_set_corrected(eph, site, peak.maximum, corrections)?
+        }
+        (None, VisibilitySearchMode::Fast) => horizon::rise_set(eph, site, peak.maximum)?,
+        (None, VisibilitySearchMode::Precise) => {
+            horizon::rise_set_precise(eph, observer, peak.maximum)?
+        }
     };
     let mut at_horizon = |tt: Option<_>| -> Result<f64, Error> {
         match tt {
-            Some(t) => Ok(geometry(eph, site, t)?.magnitude().max(0.0)),
+            Some(t) => Ok(geometry_with_optics(eph, site, t, corrections)?
+                .magnitude()
+                .max(0.0)),
             None => Ok(0.0),
         }
     };
@@ -277,10 +287,11 @@ mod tests {
         .unwrap();
         let date = JulianDate::from_jd(2_460_232.25).unwrap();
         let moon = meeus_solar_seed(meeus_index(date)).unwrap();
-        let seed = probe(&mut eph, &site, moon, Some(&limb)).unwrap().unwrap();
+        let models = EclipseModels::with_limb(&limb);
+        let seed = probe(&mut eph, &site, moon, models).unwrap().unwrap();
         let mut samples = Vec::new();
         let peak = super::super::refine_maximum(seed, |tt| {
-            let geo = contact_geometry(&mut eph, &site, tt, false, Some(&limb))?;
+            let geo = contact_geometry(&mut eph, &site, tt, false, models)?;
             samples.push((tt, [geo.separation, geo.sr, geo.mr]));
             Ok(geo.overlap_magnitude())
         })
@@ -412,7 +423,7 @@ impl Ephemeris {
         ut1: bool,
         options: LocalEclipseVisibilityOptions,
         legacy_probe: bool,
-        limb: Option<&LunarLimbModel>,
+        models: EclipseModels<'_>,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
         require_interval(start, end)?;
         let site = Site::new(observer)?;
@@ -433,10 +444,10 @@ impl Ephemeris {
             if days_from(conjunction, end_tt) > 5.0 {
                 break;
             }
-            let Some(seed) = probe(self, &site, conjunction, limb)? else {
+            let Some(seed) = probe(self, &site, conjunction, models)? else {
                 continue;
             };
-            let Some(peak) = refine_peak(self, &site, seed, limb)? else {
+            let Some(peak) = refine_peak(self, &site, seed, models)? else {
                 continue;
             };
             // Check the geometric maximum, including for events first visible
@@ -451,9 +462,16 @@ impl Ephemeris {
             }
             if legacy_probe
                 && peak.altitude <= 0.0
-                && visibility(self, &site, &peak, observer, options.search_mode)?
-                    .max
-                    .is_none()
+                && visibility(
+                    self,
+                    &site,
+                    &peak,
+                    observer,
+                    options.search_mode,
+                    models.corrections,
+                )?
+                .max
+                .is_none()
             {
                 continue;
             }
@@ -464,16 +482,27 @@ impl Ephemeris {
             let geometric = if let Some(contacts) = peak.profiled_contacts {
                 peak.with_contacts(contacts)
             } else {
-                let mut series = CorrectionSeries::with_sample_radius(self, peak_tt, 2)?;
+                let mut series = CorrectionSeries::for_targets(
+                    self,
+                    peak_tt,
+                    2,
+                    ECLIPSE_TARGETS,
+                    models.corrections,
+                )?;
                 let seed_poly = Polynomial::fit_for_search(peak_tt, |tt| {
                     Ok((series.at(tt)?, gast_at(series.eph, tt)?))
                 })?;
-                complete_contacts(self, &site, &peak, &seed_poly)?
+                complete_contacts(self, &site, &peak, &seed_poly, models.corrections)?
             };
             let c = geometric.contacts;
-            let c1_alt = geometry(self, &site, c.c1)?.altitude(site.lat);
-            let c4_alt = geometry(self, &site, c.c4)?.altitude(site.lat);
-            let v = if c1_alt > 0.0 && c4_alt > 0.0 && peak.altitude > 0.0 {
+            // Taiyin checks the two exact station altitudes and the peak
+            // before starting a horizon search, even with explicit optics.
+            let c1_alt =
+                geometry_with_optics(self, &site, c.c1, models.corrections)?.altitude(site.lat);
+            let c4_alt =
+                geometry_with_optics(self, &site, c.c4, models.corrections)?.altitude(site.lat);
+            let entirely_above = c1_alt > 0.0 && c4_alt > 0.0 && peak.altitude > 0.0;
+            let v = if entirely_above {
                 Visibility {
                     horizon: horizon::Horizon {
                         always_above: true,
@@ -488,7 +517,14 @@ impl Ephemeris {
                     sunset: 0.0,
                 }
             } else {
-                visibility(self, &site, &peak, observer, options.search_mode)?
+                visibility(
+                    self,
+                    &site,
+                    &peak,
+                    observer,
+                    options.search_mode,
+                    models.corrections,
+                )?
             };
             let Some((visible_maximum_kind, visible_maximum, visible_magnitude)) = v.max else {
                 if options.visibility == LocalEclipseVisibility::IncludeInvisible {
@@ -544,7 +580,7 @@ impl Ephemeris {
             false,
             LocalEclipseVisibilityOptions::default(),
             true,
-            None,
+            EclipseModels::default(),
         )
         .map(|m| m.and_then(LocalSolarEclipseSearchMatch::into_visible))
     }
@@ -564,7 +600,7 @@ impl Ephemeris {
             true,
             LocalEclipseVisibilityOptions::default(),
             true,
-            None,
+            EclipseModels::default(),
         )
         .map(|m| m.and_then(LocalSolarEclipseSearchMatch::into_visible))
     }
@@ -603,6 +639,30 @@ impl Ephemeris {
         )
     }
 
+    /// Search with independently selected terrain, optics and visibility options.
+    pub fn search_next_local_solar_eclipse_tt_with_models(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        options: LocalEclipseVisibilityOptions,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
+        self.search_local_solar_eclipse(start, end, observer, false, options, false, models)
+    }
+
+    /// Search with independently selected terrain, optics and visibility options.
+    pub fn search_next_local_solar_eclipse_ut1_with_models(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        options: LocalEclipseVisibilityOptions,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
+        self.search_local_solar_eclipse(start, end, observer, true, options, false, models)
+    }
+
     /// Searches in TT with explicit visibility filtering and horizon search mode.
     pub fn search_next_local_solar_eclipse_tt_with_options(
         &mut self,
@@ -611,7 +671,15 @@ impl Ephemeris {
         observer: GeodeticObserver,
         options: LocalEclipseVisibilityOptions,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
-        self.search_local_solar_eclipse(start, end, observer, false, options, false, None)
+        self.search_local_solar_eclipse(
+            start,
+            end,
+            observer,
+            false,
+            options,
+            false,
+            EclipseModels::default(),
+        )
     }
 
     /// Searches in UT1 with explicit visibility filtering and horizon search mode.
@@ -622,7 +690,15 @@ impl Ephemeris {
         observer: GeodeticObserver,
         options: LocalEclipseVisibilityOptions,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
-        self.search_local_solar_eclipse(start, end, observer, true, options, false, None)
+        self.search_local_solar_eclipse(
+            start,
+            end,
+            observer,
+            true,
+            options,
+            false,
+            EclipseModels::default(),
+        )
     }
 
     /// As [`Self::search_next_local_solar_eclipse_tt_with_options`], with an
@@ -637,7 +713,15 @@ impl Ephemeris {
         options: LocalEclipseVisibilityOptions,
         limb: &LunarLimbModel,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
-        self.search_local_solar_eclipse(start, end, observer, false, options, false, Some(limb))
+        self.search_local_solar_eclipse(
+            start,
+            end,
+            observer,
+            false,
+            options,
+            false,
+            EclipseModels::with_limb(limb),
+        )
     }
 
     /// As [`Self::search_next_local_solar_eclipse_tt_with_limb`], with UT1 times.
@@ -649,6 +733,62 @@ impl Ephemeris {
         options: LocalEclipseVisibilityOptions,
         limb: &LunarLimbModel,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
-        self.search_local_solar_eclipse(start, end, observer, true, options, false, Some(limb))
+        self.search_local_solar_eclipse(
+            start,
+            end,
+            observer,
+            true,
+            options,
+            false,
+            EclipseModels::with_limb(limb),
+        )
+    }
+
+    /// Search by geometric maximum in `(start, end]` (TT), using the specified
+    /// optics for the conjunction probe, station contacts and precise upper-limb
+    /// horizon crossings. No atmospheric refraction or TLL1 profile is applied.
+    pub fn search_next_local_solar_eclipse_tt_with_corrections(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        visibility: LocalEclipseVisibility,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
+        self.search_local_solar_eclipse(
+            start,
+            end,
+            observer,
+            false,
+            LocalEclipseVisibilityOptions {
+                visibility,
+                search_mode: VisibilitySearchMode::Precise,
+            },
+            false,
+            EclipseModels::with_corrections(corrections)?,
+        )
+    }
+
+    /// As [`Self::search_next_local_solar_eclipse_tt_with_corrections`], with UT1 times.
+    pub fn search_next_local_solar_eclipse_ut1_with_corrections(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        visibility: LocalEclipseVisibility,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
+        self.search_local_solar_eclipse(
+            start,
+            end,
+            observer,
+            true,
+            LocalEclipseVisibilityOptions {
+                visibility,
+                search_mode: VisibilitySearchMode::Precise,
+            },
+            false,
+            EclipseModels::with_corrections(corrections)?,
+        )
     }
 }

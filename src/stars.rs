@@ -212,11 +212,7 @@ impl Ephemeris {
         let (p, distance_km) = direction(source)?;
         let p =
             correct_apparent_direction(p, source, observer_from_sun, observer.velocity_km_s, true)?;
-        let [x, y, z] = if frame == ApparentFrame::Icrf {
-            p
-        } else {
-            self.of_date_rotations(tt).rotate(frame, p)
-        };
+        let [x, y, z] = self.rotate_apparent_direction(tt, frame, p);
         let lon = y.atan2(x).rem_euclid(TAU);
         Ok(FramedApparentPosition {
             frame,

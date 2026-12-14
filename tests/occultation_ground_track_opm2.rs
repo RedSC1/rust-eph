@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use rust_eph::{
-    BodyOccultationOptions, Ephemeris, Error, JplRelease, JulianDate, LunarBodyOccultationKind,
-    LunarOccultationTrackPoint, OccultationCentrality, OccultationPlace, Refraction, StarCatalog,
-    StarOccultationOptions,
+    ApparentCorrections, BodyOccultationOptions, Deflector, Ephemeris, Error, JplRelease,
+    JulianDate, LunarBodyOccultationKind, LunarOccultationTrackPoint, OccultationCentrality,
+    OccultationPlace, Refraction, StarCatalog, StarOccultationOptions,
 };
 
 // Use one tolerance for interior and tangent vertices. The endpoint no
@@ -25,6 +25,28 @@ fn point_delta(p: LunarOccultationTrackPoint, lon: f64, lat: f64) -> f64 {
 #[test]
 #[ignore = "requires DE441 OPM2 (including COB), TSC1 lite and the Taiyin ground-track oracle"]
 fn stellar_and_planetary_ground_tracks_match_taiyin() {
+    compare_ground_tracks(None);
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2 (including COB), TSC1 lite and the Taiyin ground-track oracle"]
+fn corrected_ground_tracks_match_taiyin() {
+    let deflectors = [
+        Deflector::SUN,
+        Deflector {
+            body_id: 5,
+            schwarzschild_radius_km: 2.819e-3,
+            deflection_limit: 1e-9,
+        },
+    ];
+    compare_ground_tracks(Some(ApparentCorrections {
+        deflectors: &deflectors,
+        shapiro_delay: true,
+        ..Default::default()
+    }));
+}
+
+fn compare_ground_tracks(corrections: Option<ApparentCorrections<'_>>) {
     let shard = required("DE441_OPM2_SHARD");
     let cob = required("DE441_OPM2_COB");
     let lite = required("TAIYIN_LITE_TSC1");
@@ -109,6 +131,9 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
             false,
         ),
     ] {
+        if corrections.is_some() && mode != 0 {
+            continue;
+        }
         let key_for_catalog = match key {
             "antares-true" | "antares-dateline" => "antares",
             "spica-dateline" => "spica",
@@ -137,7 +162,50 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
         } else {
             Refraction::None
         };
-        let got = if id == 0 {
+        let got = if let Some(corrections) = corrections {
+            Ok(if id == 0 {
+                let star = stars.find(key_for_catalog).unwrap().astrometry;
+                let got = eph
+                    .lunar_star_occultation_where_ut1_with_corrections(
+                        star,
+                        t,
+                        refraction,
+                        corrections,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    eph.lunar_star_occultation_ground_track_ut1_with_corrections(
+                        star,
+                        t,
+                        corrections
+                    )
+                    .unwrap(),
+                    got.ground_track
+                );
+                got
+            } else {
+                let got = eph
+                    .lunar_body_occultation_where_ut1_with_corrections(
+                        id,
+                        radius,
+                        t,
+                        refraction,
+                        corrections,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    eph.lunar_body_occultation_ground_track_ut1_with_corrections(
+                        id,
+                        radius,
+                        t,
+                        corrections
+                    )
+                    .unwrap(),
+                    got.ground_track
+                );
+                got
+            })
+        } else if id == 0 {
             eph.lunar_star_occultation_where_ut1(
                 stars.find(key_for_catalog).unwrap().astrometry,
                 t,
@@ -152,6 +220,7 @@ fn stellar_and_planetary_ground_tracks_match_taiyin() {
     }
     let mut child = Command::new(required("LUNA_OCCULTATION_GROUND_TRACK_ORACLE"))
         .args([&shard, &cob, &lite])
+        .args(corrections.is_some().then_some("--corrections"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

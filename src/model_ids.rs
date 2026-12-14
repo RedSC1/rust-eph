@@ -1,8 +1,8 @@
 //! Numeric interoperability with Taiyin; native Rust APIs use typed enums.
 
 use crate::{
-    ApparentFrame, Ayanamsha, HeliacalExtinction, HeliacalModel, HouseSystem, JplRelease,
-    NutationModel, PrecessionModel, Refraction,
+    ApparentFrame, Ayanamsha, DeflectionModel, HeliacalExtinction, HeliacalModel, HouseSystem,
+    JplRelease, NutationModel, PrecessionModel, Refraction,
 };
 
 macro_rules! taiyin_ids {
@@ -40,6 +40,16 @@ taiyin_ids!(ApparentFrame {
     Icrf = 0,
     TrueEquatorOfDate = 1,
     TrueEclipticOfDate = 2,
+    J2000MeanEquator = 3,
+    J2000Ecliptic = 4,
+    MeanEquatorOfDate = 5,
+    MeanEclipticOfDate = 6,
+    Cirs = 7,
+});
+
+taiyin_ids!(DeflectionModel {
+    Erfa = 0,
+    SolarDisk = 1,
 });
 
 taiyin_ids!(HouseSystem {

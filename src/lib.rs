@@ -43,8 +43,11 @@ mod tkc1;
 pub use angular_events::{
     AngularSeparationMinimum, ElongationDirection, GreatestElongation, InnerPlanet,
 };
-pub use apparent::{ApparentCorrections, ApparentPosition, Deflector, FramedApparentPosition};
-pub use eclipse_search::EclipseSearchDirection;
+pub use apparent::{
+    ApparentCorrections, ApparentKinematics, ApparentPosition, DeflectionModel, Deflector,
+    FramedApparentPosition,
+};
+pub use eclipse_search::{EclipseModels, EclipseSearchDirection};
 pub use frames::{ApparentFrame, NutationModel, PrecessionModel};
 pub use heliacal::{
     HeliacalExtinction, HeliacalModel, HeliacalOptions, HeliacalTarget, HeliacalVisibility,
@@ -62,7 +65,10 @@ pub use lunar_limb::{
     LunarLimbModel, LunarLimbView,
 };
 pub use lunar_points::{LunarPoint, LunarPointFrame, LunarPointPosition};
-pub use observer::{EarthRotationCorrections, GeodeticObserver, HorizontalPosition};
+pub use observer::{
+    EarthRotationCorrections, GeodeticObserver, HorizontalPosition, HorizontalRates,
+    ObservedMotion, ObservedOptions, StationMotion,
+};
 pub use occultation::{
     BodyOccultationOptions, BodyOccultationSearch, LunarBodyOccultation,
     LunarBodyOccultationContacts, LunarBodyOccultationKind, LunarOccultationFilter,
@@ -83,7 +89,9 @@ pub use rise_set::{
     Disc, HorizonEvent, HorizonOptions, MeridianTransit, Refraction, RiseSet, RiseSetOutcome,
     SolarRiseSet, TransitKind, MOON_MEAN_RADIUS_KM, SUN_MEAN_RADIUS_KM,
 };
-pub use sidereal::{Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition, SiderealProjection};
+pub use sidereal::{
+    Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition, SiderealProjection,
+};
 pub use solar_eclipse::{
     LocalSolarEclipse, LocalSolarEclipseBoundary, LocalSolarEclipseCircumstances,
     LocalSolarEclipseContacts, LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult,
@@ -106,9 +114,9 @@ pub use sources::{
 };
 pub use stars::{CatalogStar, StarAstrometry, StarCatalog};
 pub use time::{
-    tai_to_tt, tdb_to_tt, tt_to_tai, tt_to_tdb, Dut1Sample, EopTable, JulianDate, LeapSeconds,
-    TdbModel, UtcConversion,
-    UtcDateTime, UtcEstimateReason, UtcTimeScales, UtcTimeSource,
+    tai_to_tt, tdb_to_tt, tt_to_tai, tt_to_tdb, Dut1Sample, EarthOrientationSample, EopTable,
+    JulianDate, LeapSeconds, TdbModel, UtcConversion, UtcDateTime, UtcEstimateReason,
+    UtcTimeScales, UtcTimeSource,
 };
 pub use tkc1::{CatalogSmallBody, SmallBodyCatalog};
 
@@ -215,6 +223,7 @@ pub enum Error {
     MissingEopTable,
     InvalidEopFile { line: usize, reason: &'static str },
     EopOutOfCoverage,
+    IncompleteEarthOrientation,
     TimeConversionDidNotConverge,
     InvalidSolarTimeLongitude,
     SolarTimeDidNotConverge,
@@ -300,6 +309,7 @@ impl fmt::Display for Error {
             Self::MissingEopTable => f.write_str("no EOP table was configured"),
             Self::InvalidEopFile { line, reason } => write!(f, "invalid finals2000A data at line {line}: {reason}"),
             Self::EopOutOfCoverage => f.write_str("epoch is outside the loaded DUT1 coverage or falls in a data gap"),
+            Self::IncompleteEarthOrientation => f.write_str("the EOP rows lack polar motion, LOD or celestial pole offsets"),
             Self::TimeConversionDidNotConverge => f.write_str("TT to UT1 did not converge"),
             Self::InvalidSolarTimeLongitude => f.write_str("solar-time longitude must be finite and in [-π, π] radians"),
             Self::SolarTimeDidNotConverge => f.write_str("apparent to mean solar time did not converge"),
@@ -408,6 +418,7 @@ pub struct Ephemeris {
     precession_model: PrecessionModel,
     nutation_model: NutationModel,
     of_date_cache: Option<OfDateRotations>,
+    mean_frame_cache: Option<(JulianDate, frames::Matrix, f64)>,
     origin_cache: earth_orientation::OriginCache,
     utc_policy: time::UtcPolicy,
     tdb_model: TdbModel,
@@ -478,6 +489,7 @@ impl Ephemeris {
             precession_model: PrecessionModel::default(),
             nutation_model: NutationModel::default(),
             of_date_cache: None,
+            mean_frame_cache: None,
             origin_cache: earth_orientation::OriginCache::default(),
             utc_policy: time::UtcPolicy::default(),
             tdb_model: TdbModel::FastPeriodic,
@@ -501,6 +513,17 @@ impl Ephemeris {
             Source::Named(group) => group.opm_continuous(&mut self.mounted_files, lo, hi),
             Source::Spk(_) => false,
         }
+    }
+
+    pub(crate) fn eclipse_scout_supports_corrections(
+        &self,
+        corrections: Option<ApparentCorrections<'_>>,
+    ) -> bool {
+        // Named-source continuity checks currently certify only the Sun,
+        // Earth and Moon legs, not registered third-body deflectors.
+        !matches!(self.source, Source::Named(_))
+            || corrections
+                .is_none_or(|options| options.deflectors.iter().all(|d| d.body_id == body_id::SUN))
     }
 
     /// Returns `target` relative to `center`, both NAIF IDs (`0` = SSB), at TDB

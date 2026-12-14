@@ -3,7 +3,9 @@
 use super::{
     days_between, shift, LunarBodyOccultation, LunarStarOccultation, Target, CONTACT_TOLERANCE,
 };
-use crate::{Ephemeris, Error, GeodeticObserver, JulianDate, Refraction, StarAstrometry};
+use crate::{
+    ApparentCorrections, Ephemeris, Error, GeodeticObserver, JulianDate, Refraction, StarAstrometry,
+};
 
 const SCAN_STEP: f64 = 5.0 / 1440.0;
 const MAX_INTERVALS: usize = 8;
@@ -183,9 +185,10 @@ impl Ephemeris {
         ut1: JulianDate,
         observer: GeodeticObserver,
         refraction: Refraction,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<OccultationVisibilitySample, Error> {
         let [moon, target, sun] = self
-            .occultation_horizontal_directions::<EARTH_ORIGIN>(target, ut1, observer)?
+            .occultation_horizontal_directions::<EARTH_ORIGIN>(target, ut1, observer, corrections)?
             .map(|(azimuth_rad, altitude)| OccultationHorizonDirection {
                 azimuth_rad,
                 altitude_rad: refraction.observed_altitude(altitude),
@@ -213,6 +216,30 @@ impl Ephemeris {
         observer: GeodeticObserver,
         refraction: Refraction,
     ) -> Result<LunarOccultationVisibility, Error> {
+        self.project_star_occultation(star, event, observer, refraction, None)
+    }
+
+    /// Project the supplied star occultation with specified optics for the
+    /// Moon, star and Sun, without changing the event's contact epochs.
+    pub fn lunar_star_occultation_visibility_ut1_with_corrections(
+        &mut self,
+        star: StarAstrometry,
+        event: &LunarStarOccultation,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<LunarOccultationVisibility, Error> {
+        self.project_star_occultation(star, event, observer, refraction, Some(corrections))
+    }
+
+    fn project_star_occultation(
+        &mut self,
+        star: StarAstrometry,
+        event: &LunarStarOccultation,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        corrections: Option<ApparentCorrections<'_>>,
+    ) -> Result<LunarOccultationVisibility, Error> {
         self.lunar_occultation_visibility(
             Target::Star(star),
             ContactEpochs {
@@ -224,6 +251,7 @@ impl Ephemeris {
             },
             observer,
             refraction,
+            corrections,
         )
     }
 
@@ -235,6 +263,28 @@ impl Ephemeris {
         event: &LunarBodyOccultation,
         observer: GeodeticObserver,
         refraction: Refraction,
+    ) -> Result<LunarOccultationVisibility, Error> {
+        self.project_body_occultation(event, observer, refraction, None)
+    }
+
+    /// Project the supplied planetary occultation with specified optics for
+    /// all three bodies, without changing the event's contact epochs.
+    pub fn lunar_body_occultation_visibility_ut1_with_corrections(
+        &mut self,
+        event: &LunarBodyOccultation,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<LunarOccultationVisibility, Error> {
+        self.project_body_occultation(event, observer, refraction, Some(corrections))
+    }
+
+    fn project_body_occultation(
+        &mut self,
+        event: &LunarBodyOccultation,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<LunarOccultationVisibility, Error> {
         let c = event.contacts;
         self.lunar_occultation_visibility(
@@ -248,6 +298,7 @@ impl Ephemeris {
             },
             observer,
             refraction,
+            corrections,
         )
     }
 
@@ -257,14 +308,25 @@ impl Ephemeris {
         epochs: ContactEpochs,
         observer: GeodeticObserver,
         refraction: Refraction,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<LunarOccultationVisibility, Error> {
+        if let Some(corrections) = corrections {
+            corrections.validate()?;
+        }
         observer.validate()?;
         if observer.earth_rotation != crate::EarthRotationCorrections::default() {
             return Err(Error::InvalidObserver);
         }
         refraction.validate()?;
-        let mut sample =
-            |ut1| self.occultation_visibility_sample::<false>(target, ut1, observer, refraction);
+        let mut sample = |ut1| {
+            self.occultation_visibility_sample::<false>(
+                target,
+                ut1,
+                observer,
+                refraction,
+                corrections,
+            )
+        };
         let c1 = sample(epochs.c1)?;
         let c2 = epochs.c2.map(&mut sample).transpose()?;
         let maximum = sample(epochs.maximum)?;

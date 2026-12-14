@@ -1,11 +1,13 @@
 // Test-only reference using the same strict DE441 SPK or OPM2 as RustEph.
 #include "taiyin/corrections.h"
+#include "taiyin/apparent_position.h"
 #include "taiyin/dispatch.h"
 #include "taiyin/runtime/eclipse_search.h"
 #include "taiyin/runtime/runtime.h"
 #include "taiyin/geodetic_constants.h"
 #include "taiyin/lunar_limb_tll1.h"
 #include "taiyin/lunar_orientation.h"
+#include "taiyin/physical_constants.h"
 #include "runtime/eclipse/eclipse_time.h"
 #include "runtime/eclipse/eclipse_radius_model.h"
 #include "runtime/eclipse/lunar_shadow_geometry.h"
@@ -137,22 +139,25 @@ static void print_solar_row(const NativeCalcContext& ctx, std::uint32_t kind,
 int main(int argc, char** argv) {
     if (argc < 2 || argc > 4) return 1;
     const std::string mode = argc >= 3 ? argv[2] : "";
-    const bool tll1 = mode == "--lunar-opm2-tll1" || mode == "--solar-opm2-tll1";
+    const bool combined = mode == "--lunar-opm2-tll1-shapiro" || mode == "--solar-opm2-tll1-shapiro";
+    const bool tll1 = mode == "--lunar-opm2-tll1" || mode == "--solar-opm2-tll1" || combined;
     if ((argc == 4) != tll1) return 1;
     const bool solar_direct = argc == 3 && std::string(argv[2]) == "--solar";
+    const bool corrections = mode == "--solar-opm2-shapiro" || mode == "--lunar-opm2-shapiro" || combined;
     const bool solar = solar_direct || mode == "--solar-public" || mode == "--solar-opm2"
-        || mode == "--solar-opm2-tll1";
+        || mode == "--solar-opm2-tll1" || mode == "--solar-opm2-shapiro" || mode == "--solar-opm2-tll1-shapiro";
     const bool benchmark = mode == "--lunar-opm2-bench";
-    const bool opm2 = tll1 || benchmark || mode == "--lunar-opm2" || mode == "--solar-opm2"
+    const bool opm2 = corrections || tll1 || benchmark || mode == "--lunar-opm2" || mode == "--solar-opm2"
         || mode == "--lunar-opm2-public";
     const bool lunar_direct = mode == "--lunar-direct" || mode == "--lunar-opm2";
     if (argc == 3 && !solar && !lunar_direct && !opm2) return 1;
     EphemerisRuntimeConfig config;
     const std::string root = argv[1];
     const std::string sun = root + "/sun.opm2", emb = root + "/emb.opm2", moon = root + "/moon.opm2";
-    const char* paths[] = {opm2 ? sun.c_str() : argv[1], emb.c_str(), moon.c_str()};
+    const std::string jupiter = root + "/jupiter.opm2";
+    const char* paths[] = {opm2 ? sun.c_str() : argv[1], emb.c_str(), moon.c_str(), jupiter.c_str()};
     config.source_paths = paths;
-    config.source_path_count = opm2 ? 3 : 1;
+    config.source_path_count = corrections ? 4 : opm2 ? 3 : 1;
     config.load_packaged_data = false;
     config.load_builtin_eop = false;
     if (!initialize_global_ephemeris_runtime(config)) return 2;
@@ -165,6 +170,15 @@ int main(int argc, char** argv) {
         || native_context_set_delta_t_model(&ctx, dispatch::DELTA_T_ESTIMATED_DE441,
             dispatch::EPHEMERIS_FAMILY_DE441) != TAIYIN_STATUS_OK) return 3;
     ctx.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
+    ApparentDeflector deflectors[] = {*native_solar_deflector(), ApparentDeflector()};
+    if (corrections) {
+        deflectors[0].limit = TAIYIN_SOLAR_DEFLECTION_LIMIT;
+        deflectors[1].body_id = 5;
+        deflectors[1].schwarzschild_radius_au = 2.819e-3 / TAIYIN_AU_KM;
+        deflectors[1].limit = 1e-9;
+        if (native_context_set_deflectors(&ctx, deflectors, 2, 0) != TAIYIN_STATUS_OK) return 3;
+        ctx.apparent_options.flags |= TAIYIN_APPARENT_SHAPIRO_DELAY;
+    }
     ctx.eclipse_shadow_model_id = dispatch::ECLIPSE_SHADOW_NASA_DANJON;
     ctx.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
     ctx.model_context.precession_model_id = dispatch::PRECESSION_VONDRAK2011;
@@ -277,13 +291,13 @@ int main(int argc, char** argv) {
                 status = solve_solar_eclipse_at(&ctx, start, flags, &r, &diagnostic);
                 count = status == TAIYIN_STATUS_OK && r.kind != TAIYIN_ECLIPSE_NONE;
                 std::cout << status << ' ' << count << '\n';
-                if (count) print_solar_row(ctx, r.kind, start, r.contact_jd_tt, false, false);
+                if (count) print_solar_row(ctx, r.kind, start, r.contact_jd_tt, false, corrections);
             } else if (solar) {
                 auto& r = solar_ut[0];
                 status = solve_solar_eclipse_at_ut(&ctx, start, flags, &r, &diagnostic);
                 count = status == TAIYIN_STATUS_OK && r.kind != TAIYIN_ECLIPSE_NONE;
                 std::cout << status << ' ' << count << '\n';
-                if (count) print_solar_row(ctx, r.kind, start, r.contact_jd_ut, true, false);
+                if (count) print_solar_row(ctx, r.kind, start, r.contact_jd_ut, true, corrections);
             } else if (!ut1) {
                 auto& r = tt_results[0];
                 status = solve_lunar_eclipse_at(&ctx, start, flags, &r, &diagnostic);

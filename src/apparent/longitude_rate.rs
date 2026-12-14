@@ -129,7 +129,7 @@ impl Ephemeris {
     }
 }
 
-fn rotate_longitude(
+pub(super) fn rotate_longitude(
     u: Vector,
     du: Vector,
     rotation: crate::frames::Matrix,

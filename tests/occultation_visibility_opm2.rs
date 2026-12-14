@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use rust_eph::{
-    BodyOccultationOptions, Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate,
-    LunarOccultationVisibility, Refraction, StarCatalog, StarOccultationOptions,
+    ApparentCorrections, BodyOccultationOptions, Deflector, Ephemeris, Error, GeodeticObserver,
+    JplRelease, JulianDate, LunarOccultationVisibility, Refraction, StarCatalog,
+    StarOccultationOptions,
 };
 
 fn required(var: &str) -> PathBuf {
@@ -116,11 +117,37 @@ fn compare(
 #[test]
 #[ignore = "requires DE441 OPM2, TSC1 lite and the Taiyin visibility oracle"]
 fn star_and_planet_windows_match_taiyin() {
+    compare_star_and_planet_windows(None);
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2, TSC1 lite and the Taiyin visibility oracle"]
+fn corrected_star_and_planet_windows_match_taiyin() {
+    let deflectors = [
+        Deflector::SUN,
+        Deflector {
+            body_id: 5,
+            schwarzschild_radius_km: 2.819e-3,
+            deflection_limit: 1e-9,
+        },
+    ];
+    compare_star_and_planet_windows(Some(ApparentCorrections {
+        deflectors: &deflectors,
+        shapiro_delay: true,
+        ..Default::default()
+    }));
+}
+
+fn compare_star_and_planet_windows(corrections: Option<ApparentCorrections<'_>>) {
     let shard = required("DE441_OPM2_SHARD");
     let lite_path = required("TAIYIN_LITE_TSC1");
     let stars = StarCatalog::load_tsc1(&lite_path).unwrap();
+    let names = [
+        "sun", "emb", "moon", "mercury", "venus", "saturn", "jupiter",
+    ];
     let mut eph = Ephemeris::load_opm2_parts(
-        ["sun", "emb", "moon", "mercury", "venus", "saturn"]
+        names[..6 + usize::from(corrections.is_some())]
+            .iter()
             .map(|name| shard.join(format!("{name}.opm2"))),
         JplRelease::De441,
     )
@@ -248,7 +275,24 @@ fn star_and_planet_windows_match_taiyin() {
         };
         for mode in -1..=4 {
             let refr = refraction(mode);
-            let result = if let Some(star) = star {
+            let result = if let Some(optics) = corrections {
+                if let Some(star) = star {
+                    eph.lunar_star_occultation_visibility_ut1_with_corrections(
+                        star,
+                        &star_event.unwrap(),
+                        observer,
+                        refr,
+                        optics,
+                    )
+                } else {
+                    eph.lunar_body_occultation_visibility_ut1_with_corrections(
+                        &body_event.unwrap(),
+                        observer,
+                        refr,
+                        optics,
+                    )
+                }
+            } else if let Some(star) = star {
                 eph.lunar_star_occultation_visibility_ut1(
                     star,
                     &star_event.unwrap(),
@@ -302,6 +346,7 @@ fn star_and_planet_windows_match_taiyin() {
     }
     let mut process = Command::new(required("LUNA_OCCULTATION_VISIBILITY_ORACLE"))
         .args([&shard, &lite_path])
+        .args(corrections.is_some().then_some("--corrections"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

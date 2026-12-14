@@ -3,7 +3,8 @@
 //! The seed needs the analytic longitude rate. As in calc_apparent_matrices,
 //! only the output rotation derivative uses a centered 0.001-day step.
 
-use super::eclipse_state::{deflect, unit_rate};
+use super::eclipse_state::{deflect, deflect_from_body, unit_rate};
+use super::kinematics::Motion;
 use super::longitude_rate::aberrate_state;
 use super::*;
 use crate::frames::{equator_at, j2000_days, mean_equator, multiply, rx, rz, Matrix};
@@ -51,14 +52,21 @@ impl Ephemeris {
         target: Target,
         ut1: JulianDate,
         site: GeodeticObserver,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<[(Option<f64>, f64); 3], Error> {
         let tt = self.ut1_to_tt(ut1)?;
         let frame = ApparentFrame::TrueEquatorOfDate;
-        let [moon, target, sun] = if EARTH_ORIGIN {
+        let [moon, target, sun] = if EARTH_ORIGIN || corrections.is_some() {
             let place = OccultationPlace::default();
-            let [m, p] =
-                self.occultation_places::<false, true>(target, ut1, Some(site), frame, place)?;
-            let [_, s] = self.occultation_places::<false, true>(
+            let [m, p] = self.occultation_places_configured::<false, EARTH_ORIGIN>(
+                target,
+                ut1,
+                Some(site),
+                frame,
+                place,
+                corrections,
+            )?;
+            let [_, s] = self.occultation_places_configured::<false, EARTH_ORIGIN>(
                 Target::Body {
                     id: SUN,
                     radius_km: 0.0,
@@ -67,6 +75,7 @@ impl Ephemeris {
                 Some(site),
                 frame,
                 place,
+                corrections,
             )?;
             [m, p, s].map(|a| crate::occultation::sphere(a.lon, a.lat, a.range_km))
         } else {
@@ -152,14 +161,16 @@ impl Ephemeris {
         Ok([moon, star])
     }
 
-    pub(crate) fn occultation_places<const SPEED: bool, const EARTH_ORIGIN: bool>(
+    pub(crate) fn occultation_places_configured<const SPEED: bool, const EARTH_ORIGIN: bool>(
         &mut self,
         target: Target,
         ut1: JulianDate,
         site: Option<GeodeticObserver>,
         frame: ApparentFrame,
         place: OccultationPlace,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<[OccultationAngles; 2], Error> {
+        debug_assert!(corrections.is_none() || place == OccultationPlace::default());
         let tt = self.ut1_to_tt(ut1)?;
         let reception = tdb_from_tt(tt, self.tdb_model);
         let (stellar, target_id) = match target {
@@ -224,6 +235,37 @@ impl Ephemeris {
             for (i, id) in [Some(MOON), target_id].into_iter().enumerate() {
                 let Some(id) = id else { continue };
                 let observer = observers[i];
+                if let Some(corrections) = corrections.filter(|opts| opts.shapiro_delay) {
+                    let target_now = if i == 0 {
+                        moon.position_km
+                    } else {
+                        body.position_km
+                    };
+                    let light = self.solve_multi_shapiro(
+                        id,
+                        corrections.deflectors,
+                        reception,
+                        observer.position_km,
+                        target_now,
+                        |eph, epoch| Ok(eph.state_at_epoch(id, SSB, epoch)?.position_km),
+                    )?;
+                    sources[i] = if SPEED {
+                        self.multi_shapiro_source_motion::<false>(
+                            id,
+                            corrections.deflectors,
+                            reception,
+                            Motion::from_state(observer, acc),
+                            &light,
+                        )?
+                        .as_state()
+                    } else {
+                        State {
+                            position_km: light.source,
+                            velocity_km_s: [0.0; 3],
+                        }
+                    };
+                    continue;
+                }
                 let (source, unit, _, delay) = self.astrometric_direction(
                     id,
                     reception,
@@ -247,7 +289,14 @@ impl Ephemeris {
 
         let prec = self.precession_model();
         let nut = self.nutation_model();
-        let rotation = self.of_date_rotations(tt);
+        let rotation = self.of_date_rotations(tt).rotation_matrix(frame);
+        let rotate = |v| {
+            if frame == ApparentFrame::Icrf {
+                v
+            } else {
+                apply_mat(rotation, v)
+            }
+        };
         let mut frame_rate = [[0.0; 3]; 3];
         if SPEED && frame != ApparentFrame::Icrf {
             let matrix = |epoch: JulianDate| -> Matrix {
@@ -263,10 +312,11 @@ impl Ephemeris {
                 matrix(tt.add_seconds(MATRIX_STEP_DAYS * DAY)?),
             );
         }
-        let sample = |source: State,
-                      observer: State,
-                      sun: State,
-                      deflection: bool|
+        let mut sample = |source: State,
+                          observer: State,
+                          sun: State,
+                          id: Option<i32>,
+                          deflection: bool|
          -> Result<OccultationAngles, Error> {
             let from_sun = state_difference(observer, sun);
             let (p, rate, range_km, _) = if SPEED {
@@ -275,7 +325,45 @@ impl Ephemeris {
                 let (p, r) = direction(source.position_km)?;
                 (p, [0.0; 3], r, 0.0)
             };
-            let (p, rate) = if deflection && SPEED {
+            let (p, rate) = if let Some(corrections) = corrections {
+                if !SPEED {
+                    let p = self.deflect_by_bodies(
+                        id,
+                        corrections.deflectors,
+                        reception,
+                        observer.position_km,
+                        source.position_km,
+                        p,
+                        corrections.deflection_model,
+                    )?;
+                    (p, rate)
+                } else {
+                    let mut ray = (p, rate);
+                    for &deflector in corrections.deflectors {
+                        if Some(deflector.body_id) == id || deflector.schwarzschild_radius_km == 0.0
+                        {
+                            continue;
+                        }
+                        let center = if deflector.body_id == SUN {
+                            sun
+                        } else {
+                            self.state_at_epoch(deflector.body_id, SSB, reception)?
+                        };
+                        // This derivative uses the original source and only chains the
+                        // incoming direction, exactly like the apparent state pipeline.
+                        let relative = state_difference(observer, center);
+                        ray = deflect_from_body(
+                            ray.0,
+                            ray.1,
+                            source,
+                            relative,
+                            deflector,
+                            corrections.deflection_model,
+                        )?;
+                    }
+                    ray
+                }
+            } else if deflection && SPEED {
                 deflect(p, rate, source, from_sun)?
             } else if deflection {
                 (
@@ -294,9 +382,9 @@ impl Ephemeris {
             } else {
                 (p, rate)
             };
-            let [x, y, z] = rotation.rotate(frame, p);
+            let [x, y, z] = rotate(p);
             let lon_rate_per_day = if SPEED {
-                let [dx, dy, _] = add(rotation.rotate(frame, rate), apply_mat(frame_rate, p));
+                let [dx, dy, _] = add(rotate(rate), apply_mat(frame_rate, p));
                 (x * dy - y * dx) / (x * x + y * y) * DAY
             } else {
                 0.0
@@ -310,11 +398,12 @@ impl Ephemeris {
             })
         };
         Ok([
-            sample(sources[0], observers[0], suns[0], deflection)?,
+            sample(sources[0], observers[0], suns[0], Some(MOON), deflection)?,
             sample(
                 sources[1],
                 observers[1],
                 suns[1],
+                target_id,
                 deflection && target_id != Some(SUN),
             )?,
         ])

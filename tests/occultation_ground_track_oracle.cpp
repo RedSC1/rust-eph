@@ -1,7 +1,9 @@
 // Test-only: emit Taiyin's central ground track, limits and polygon.
+#include "taiyin/apparent_position.h"
 #include "taiyin/body_id.h"
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"
+#include "taiyin/physical_constants.h"
 #include "taiyin/runtime/occultation_search.h"
 #include "taiyin/runtime/runtime.h"
 #include "taiyin/runtime/star_position.h"
@@ -24,7 +26,8 @@ static void point(const LunarOccultationWherePathPoint& p, SplitJulianDate start
 }
 
 int main(int argc, char** argv) {
-    if (argc != 4) return 1;
+    const bool corrected = argc == 5 && std::string(argv[4]) == "--corrections";
+    if (argc != 4 && !corrected) return 1;
     const std::string root(argv[1]), cob(argv[2]);
     const std::string files[] = {root + "/sun.opm2", root + "/emb.opm2", root + "/moon.opm2",
         root + "/mercury.opm2", root + "/venus.opm2", root + "/mars.opm2", root + "/jupiter.opm2",
@@ -47,6 +50,15 @@ int main(int argc, char** argv) {
             dispatch::EPHEMERIS_FAMILY_DE441) != TAIYIN_STATUS_OK) return 3;
     ctx.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
     ctx.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
+    ApparentDeflector deflectors[] = {*native_solar_deflector(), ApparentDeflector()};
+    if (corrected) {
+        deflectors[0].limit = TAIYIN_SOLAR_DEFLECTION_LIMIT;
+        deflectors[1].body_id = 5;
+        deflectors[1].schwarzschild_radius_au = 2.819e-3 / TAIYIN_AU_KM;
+        deflectors[1].limit = 1e-9;
+        if (native_context_set_deflectors(&ctx, deflectors, 2, 0) != TAIYIN_STATUS_OK) return 3;
+        ctx.apparent_options.flags |= TAIYIN_APPARENT_SHAPIRO_DELAY;
+    }
 
     if (native_context_set_atmosphere_pressure_temperature(&ctx, 1010.0, 10.0) != TAIYIN_STATUS_OK) return 7;
     std::cout << std::setprecision(17);

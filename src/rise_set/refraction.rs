@@ -105,6 +105,37 @@ impl Refraction {
         self.apparent(altitude, RefractionPath::ObservedCenter)
     }
 
+    // Taiyin's analytic Bennett derivative, or its centered 1 µrad slope
+    // for other models. Do not resample the ephemeris.
+    pub(crate) fn observed_altitude_slope(self, altitude: f64) -> f64 {
+        if matches!(self, Self::None) || altitude < MIN_TRUE_ALTITUDE_RAD {
+            return 1.0;
+        }
+        if let Self::Bennett {
+            pressure_hpa,
+            temperature_c,
+        } = self
+        {
+            let deg = altitude.to_degrees();
+            let arg = (deg + 10.3 / (deg + 5.11)).to_radians();
+            if arg.tan() <= 0.0 {
+                return 1.0;
+            }
+            let scale = (pressure_hpa / 1010.0) * (283.0 / (273.0 + temperature_c));
+            let darg = 1.0 - 10.3 / ((deg + 5.11) * (deg + 5.11));
+            let sin = arg.sin();
+            return 1.0 - 1.02 * scale * ARCMIN_TO_RAD * darg / (sin * sin);
+        }
+        let upper = altitude + 1e-6;
+        let lower = if altitude - 1e-6 < MIN_TRUE_ALTITUDE_RAD {
+            altitude
+        } else {
+            altitude - 1e-6
+        };
+        let correction = |x| self.observed_altitude(x) - x;
+        1.0 + (correction(upper) - correction(lower)) / (upper - lower)
+    }
+
     pub(super) fn apparent(self, altitude: f64, path: RefractionPath) -> f64 {
         if altitude < MIN_TRUE_ALTITUDE_RAD {
             return altitude;

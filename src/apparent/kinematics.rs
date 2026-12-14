@@ -19,7 +19,7 @@ pub(crate) struct Motion {
 }
 
 impl Motion {
-    fn from_state(s: State, acceleration: Vector) -> Self {
+    pub(super) fn from_state(s: State, acceleration: Vector) -> Self {
         Self {
             position: s.position_km,
             velocity: s.velocity_km_s,
@@ -27,14 +27,14 @@ impl Motion {
         }
     }
 
-    fn as_state(self) -> State {
+    pub(super) fn as_state(self) -> State {
         State {
             position_km: self.position,
             velocity_km_s: self.velocity,
         }
     }
 
-    fn difference(self, other: Self) -> Self {
+    pub(super) fn difference(self, other: Self) -> Self {
         Self {
             position: sub(self.position, other.position),
             velocity: sub(self.velocity, other.velocity),
@@ -42,7 +42,7 @@ impl Motion {
         }
     }
 
-    fn shifted(self, h: f64) -> Self {
+    pub(super) fn shifted(self, h: f64) -> Self {
         Self {
             position: add(
                 add(self.position, scale(self.velocity, h)),
@@ -70,13 +70,13 @@ pub(super) struct ApparentMotion {
     state: Motion,
 }
 
-fn velocity_at_range(unit: Vector, rate: Vector, distance: f64, radial: f64) -> Vector {
+pub(super) fn velocity_at_range(unit: Vector, rate: Vector, distance: f64, radial: f64) -> Vector {
     add(scale(unit, radial), scale(rate, distance))
 }
 
 // Centered difference of the local correction's velocity on the quadratic
 // input state, as in C++. It never samples an off-epoch ephemeris.
-fn correction_acceleration(
+pub(super) fn correction_acceleration(
     mut eval: impl FnMut(f64) -> Result<Vector, Error>,
 ) -> Result<Vector, Error> {
     let h = CORRECTION_STEP_SECONDS;
@@ -89,7 +89,11 @@ fn deflected_velocity(source: Motion, from_sun: Motion) -> Result<Vector, Error>
     Ok(velocity_at_range(u, du, distance, radial))
 }
 
-fn aberrated_velocity(source: Motion, observer: Motion, from_sun: Motion) -> Result<Vector, Error> {
+pub(super) fn aberrated_velocity(
+    source: Motion,
+    observer: Motion,
+    from_sun: Motion,
+) -> Result<Vector, Error> {
     let (p, dp, distance, radial) = unit_rate(source.position, source.velocity)?;
     let (_, _, sun_distance, sun_rate) = unit_rate(from_sun.position, from_sun.velocity)?;
     let (u, du) = aberrate_state(
@@ -299,7 +303,8 @@ impl Ephemeris {
         tt: JulianDate,
     ) -> Result<ApparentMotion, Error> {
         validate_apparent_body_observer(target, observer)?;
-        let observer = self.apparent_motion_observer::<false>(observer, tdb_from_tt(tt, self.tdb_model))?;
+        let observer =
+            self.apparent_motion_observer::<false>(observer, tdb_from_tt(tt, self.tdb_model))?;
         self.apparent_motion_from_observer::<false>(target, observer)
     }
 
@@ -310,7 +315,8 @@ impl Ephemeris {
         b: i32,
         tt: JulianDate,
     ) -> Result<[Motion; 2], Error> {
-        let observer = self.apparent_motion_observer::<true>(EARTH, tdb_from_tt(tt, self.tdb_model))?;
+        let observer =
+            self.apparent_motion_observer::<true>(EARTH, tdb_from_tt(tt, self.tdb_model))?;
         let a = self
             .apparent_motion_from_observer::<true>(a, observer)?
             .state;
@@ -328,7 +334,8 @@ impl Ephemeris {
         star: StarAstrometry,
         tt: JulianDate,
     ) -> Result<[Motion; 2], Error> {
-        let observer = self.apparent_motion_observer::<true>(EARTH, tdb_from_tt(tt, self.tdb_model))?;
+        let observer =
+            self.apparent_motion_observer::<true>(EARTH, tdb_from_tt(tt, self.tdb_model))?;
         let body = self
             .apparent_motion_from_observer::<true>(body, observer)?
             .state;

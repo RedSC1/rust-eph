@@ -1,10 +1,13 @@
-//! Explicit finals2000A Bulletin A UT1−UTC, without extrapolation.
+//! Explicit finals2000A Earth orientation, without extrapolation.
 
 use std::{fs, path::Path};
 
 use super::utc::{civil_mjd, mjd_midnight};
 use super::{tai_to_tt, tt_to_tai, JulianDate, LeapSeconds, UtcDateTime, DAY};
 use crate::Error;
+
+const ARCSEC: f64 = crate::frames::ARCSEC;
+const SP_PER_CENTURY: f64 = -47e-6 * ARCSEC;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dut1Sample {
@@ -19,11 +22,34 @@ struct DailyDut1 {
     mjd: i64,
     ut1: JulianDate,
     dut1: Dut1Sample,
+    // xp, yp, LOD, dX, dY, in radians or seconds after decoding.
+    orientation: [Option<f64>; 5],
+    orientation_predicted: bool,
 }
 
-/// Daily UT1 data loaded explicitly from the Bulletin A columns of an IERS
-/// `finals2000A` file. Predictions are accepted and identified in `dut1`.
-/// This table does not load polar motion, LOD, or celestial pole offsets.
+/// Full sample from IERS finals2000A. Angles are in radians, times in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EarthOrientationSample {
+    pub dut1: Dut1Sample,
+    pub xp_rad: f64,
+    pub yp_rad: f64,
+    pub tio_locator_rad: f64,
+    pub lod_seconds: f64,
+    pub dx_rad: f64,
+    pub dy_rad: f64,
+    /// At least one contributing DUT1, polar-motion or CIP sample is predicted.
+    pub predicted: bool,
+}
+
+pub(crate) struct EarthOrientationMotion {
+    pub(crate) sample: EarthOrientationSample,
+    pub(crate) polar_rate_per_day: [f64; 3],
+    pub(crate) dut1_rate_per_day: f64,
+    pub(crate) lod_rate_per_day: f64,
+}
+
+/// Daily orientation records. DUT1-only conversions remain available when
+/// polar motion, LOD, or celestial pole offsets are not supplied.
 #[derive(Clone, Debug)]
 pub struct EopTable {
     rows: Vec<DailyDut1>,
@@ -34,9 +60,9 @@ impl EopTable {
         Self::from_finals2000a(&fs::read_to_string(path)?)
     }
 
-    /// Parse midnight MJD, the Bulletin A I/P flag and UT1−UTC. Rows without
-    /// any DUT1 are skipped; other EOP columns are not required. Duplicate
-    /// or out-of-order midnight records containing DUT1 are invalid.
+    /// Parse Bulletin A DUT1, polar motion and LOD. For dX/dY, prefer the
+    /// Bulletin B pair when present, otherwise use the Bulletin A pair.
+    /// Rows without DUT1 are skipped; the other columns can be absent.
     pub fn from_finals2000a(text: &str) -> Result<Self, Error> {
         let mut rows: Vec<DailyDut1> = Vec::new();
         for (i, line) in text.lines().enumerate() {
@@ -84,6 +110,34 @@ impl EopTable {
             {
                 return Err(invalid("daily records must be strictly ordered"));
             }
+            let field = |start: usize, end: usize, unit: f64| -> Result<Option<f64>, Error> {
+                let Some(s) = line.get(start..end.min(line.len())) else {
+                    return Ok(None);
+                };
+                let s = s.trim();
+                if s.is_empty() {
+                    return Ok(None);
+                }
+                let v: f64 = s
+                    .parse()
+                    .map_err(|_| invalid("invalid orientation column"))?;
+                if end > line.len() || !v.is_finite() {
+                    return Err(invalid("truncated or nonfinite orientation column"));
+                }
+                Ok(Some(v * unit))
+            };
+            // USNO readme.finals2000A: B 135–154 contains polar motion, not dX/dY.
+            let dx_b = field(165, 175, ARCSEC / 1000.0)?;
+            let dy_b = field(175, 185, ARCSEC / 1000.0)?;
+            let final_cip = dx_b.is_some() && dy_b.is_some();
+            let (dx, dy) = if final_cip {
+                (dx_b, dy_b)
+            } else {
+                (
+                    field(97, 106, ARCSEC / 1000.0)?,
+                    field(116, 125, ARCSEC / 1000.0)?,
+                )
+            };
             rows.push(DailyDut1 {
                 mjd,
                 ut1,
@@ -91,6 +145,16 @@ impl EopTable {
                     seconds,
                     predicted: flag == b'P',
                 },
+                orientation: [
+                    field(18, 27, ARCSEC)?,
+                    field(37, 46, ARCSEC)?,
+                    field(79, 86, 1e-3)?,
+                    dx,
+                    dy,
+                ],
+                orientation_predicted: flag == b'P'
+                    || bytes.get(16) == Some(&b'P')
+                    || (!final_cip && bytes.get(95) == Some(&b'P')),
             });
         }
         if rows.is_empty() {
@@ -115,6 +179,89 @@ impl EopTable {
         let (_, length) = leaps.validate(utc)?;
         self.sample_at_day(utc.mjd, utc.elapsed(), length)
             .map(|(_, dut1)| dut1)
+    }
+
+    /// Return a complete EOP sample, without treating absent fields as zero.
+    pub fn earth_orientation(
+        &self,
+        utc: UtcDateTime,
+        leaps: &LeapSeconds,
+    ) -> Result<EarthOrientationSample, Error> {
+        let (_, length) = leaps.validate(utc)?;
+        let (a, b) = self.utc_bracket(utc.mjd, utc.elapsed())?;
+        self.orientation_at(a, b, utc.elapsed(), length)
+    }
+
+    fn orientation_at(
+        &self,
+        a: &DailyDut1,
+        b: Option<&DailyDut1>,
+        elapsed: f64,
+        length: f64,
+    ) -> Result<EarthOrientationSample, Error> {
+        let first = full_orientation(a)?;
+        let (values, predicted) = if let Some(b) = b {
+            let next = full_orientation(b)?;
+            (
+                std::array::from_fn(|i| first[i] + (next[i] - first[i]) * (elapsed / length)),
+                a.orientation_predicted || b.orientation_predicted,
+            )
+        } else {
+            (first, a.orientation_predicted)
+        };
+        let [xp_rad, yp_rad, lod_seconds, dx_rad, dy_rad] = values;
+        let (_, dut1) = self.sample_at_day(a.mjd, elapsed, length)?;
+        Ok(EarthOrientationSample {
+            dut1,
+            xp_rad,
+            yp_rad,
+            lod_seconds,
+            dx_rad,
+            dy_rad,
+            tio_locator_rad: sp(a.mjd, elapsed / length),
+            predicted,
+        })
+    }
+
+    pub(crate) fn orientation_motion(
+        &self,
+        utc: UtcDateTime,
+        leaps: &LeapSeconds,
+    ) -> Result<EarthOrientationMotion, Error> {
+        let (_, length) = leaps.validate(utc)?;
+        let (at, next) = self.utc_bracket(utc.mjd, utc.elapsed())?;
+        let sample = self.orientation_at(at, next, utc.elapsed(), length)?;
+        let (a, b, length) = if let Some(next) = next {
+            (at, next, length)
+        } else {
+            let index = self.rows.partition_point(|r| r.mjd < at.mjd);
+            if let Some(next) = self
+                .rows
+                .get(index + 1)
+                .filter(|next| next.mjd == at.mjd + 1)
+            {
+                (at, next, length)
+            } else {
+                let prev = self.previous_day(index)?;
+                (prev, at, leaps.day(prev.mjd)?.1)
+            }
+        };
+        let first = full_orientation(a)?;
+        let last = full_orientation(b)?;
+        let inv_days = DAY / length;
+        Ok(EarthOrientationMotion {
+            sample: EarthOrientationSample {
+                predicted: sample.predicted || a.orientation_predicted || b.orientation_predicted,
+                ..sample
+            },
+            polar_rate_per_day: [
+                (last[0] - first[0]) * inv_days,
+                (last[1] - first[1]) * inv_days,
+                (sp(b.mjd, 0.0) - sp(a.mjd, 0.0)) * inv_days,
+            ],
+            dut1_rate_per_day: continuous_change(a, b, length) * inv_days,
+            lod_rate_per_day: (last[2] - first[2]) * inv_days,
+        })
     }
 
     pub fn utc_to_ut1(&self, utc: UtcDateTime, leaps: &LeapSeconds) -> Result<JulianDate, Error> {
@@ -212,6 +359,17 @@ impl EopTable {
             .filter(|left| self.rows[right].mjd == left.mjd + 1)
             .ok_or(Error::EopOutOfCoverage)
     }
+}
+
+fn full_orientation(row: &DailyDut1) -> Result<[f64; 5], Error> {
+    let [Some(x), Some(y), Some(lod), Some(dx), Some(dy)] = row.orientation else {
+        return Err(Error::IncompleteEarthOrientation);
+    };
+    Ok([x, y, lod, dx, dy])
+}
+
+fn sp(mjd: i64, fraction: f64) -> f64 {
+    SP_PER_CENTURY * ((mjd as f64 - 51_544.5 + fraction) / 36_525.0)
 }
 
 fn continuous_change(left: &DailyDut1, right: &DailyDut1, length: f64) -> f64 {

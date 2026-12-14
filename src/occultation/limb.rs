@@ -6,6 +6,8 @@ use crate::frames::dot;
 use crate::lunar_limb::{limb_direction_toward, view_in_rotated_frame};
 use crate::{ApparentFrame, Ephemeris, Error, JulianDate, LunarLimbModel};
 
+mod scout;
+
 fn ray_au(sample: Sample, body: usize) -> [f64; 3] {
     let range = sample.ranges_km[body] / AU_KM;
     sample.directions[body].map(|x| x * range)
@@ -38,7 +40,83 @@ impl Ephemeris {
             return Err(Error::InvalidLunarLimbView);
         }
         sample.radius = (r / d).asin();
+        sample.limb_view = Some(view);
         Ok(sample)
+    }
+}
+
+fn keep_peak(best: &mut Sample, point: Sample) {
+    if point.margin() > best.margin() {
+        *best = point;
+    }
+}
+
+fn refine_peak(
+    mut a: JulianDate,
+    mut b: JulianDate,
+    best: &mut Sample,
+    sample: &mut impl FnMut(JulianDate) -> Result<Sample, Error>,
+) -> Result<(), Error> {
+    let mut x = sample(shift(b, -INV_PHI * days_between(a, b))?)?;
+    let mut y = sample(shift(a, INV_PHI * days_between(a, b))?)?;
+    keep_peak(best, x);
+    keep_peak(best, y);
+    for _ in 0..32 {
+        if days_between(a, b) <= CONTACT_TOLERANCE {
+            break;
+        }
+        if x.margin() >= y.margin() {
+            b = y.t;
+            y = x;
+            x = sample(shift(b, -INV_PHI * days_between(a, b))?)?;
+            keep_peak(best, x);
+        } else {
+            a = x.t;
+            x = y;
+            y = sample(shift(a, INV_PHI * days_between(a, b))?)?;
+            keep_peak(best, y);
+        }
+    }
+    Ok(())
+}
+
+fn pa_gap(a: Option<f64>, b: Option<f64>) -> f64 {
+    match (a, b) {
+        (Some(a), Some(b)) => ((b - a + 180.0).rem_euclid(360.0) - 180.0).abs(),
+        (None, None) => 0.0,
+        _ => f64::INFINITY,
+    }
+}
+
+fn visit_angle_cells<F>(
+    a: Sample,
+    b: Sample,
+    half_step_deg: f64,
+    sample: &mut F,
+    visit: &mut impl FnMut(Sample, &mut F) -> Result<(), Error>,
+) -> Result<(), Error>
+where
+    F: FnMut(JulianDate) -> Result<Sample, Error>,
+{
+    let width = days_between(a.t, b.t);
+    // At exact alignment PA is undefined. Bound subdivision in time, rather
+    // than considering the discontinuous angle a different physical peak.
+    if width <= 1e-6 / 86_400.0 {
+        return visit(b, sample);
+    }
+    let mid = sample(shift(a.t, 0.5 * width)?)?;
+    // Inspect the midpoint as well: endpoint angles alone can hide a
+    // reversal or a fast turn across the 0°/360° seam.
+    let pa = |s: Sample| s.limb_view.map(|v| v.position_angle_deg);
+    if pa_gap(pa(a), pa(mid)) > half_step_deg {
+        visit_angle_cells(a, mid, half_step_deg, sample, visit)?;
+    } else {
+        visit(mid, sample)?;
+    }
+    if pa_gap(pa(mid), pa(b)) > half_step_deg {
+        visit_angle_cells(mid, b, half_step_deg, sample, visit)
+    } else {
+        visit(b, sample)
     }
 }
 
@@ -48,6 +126,7 @@ pub(super) fn maximize_margin(
     a: JulianDate,
     b: JulianDate,
     limb: &LunarLimbModel,
+    can_scout: bool,
     sample: &mut impl FnMut(JulianDate) -> Result<Sample, Error>,
 ) -> Result<Sample, Error> {
     const INTERVALS: usize = 32;
@@ -71,47 +150,39 @@ pub(super) fn maximize_margin(
         return Ok(corrected);
     }
 
-    let mut samples = [corrected; INTERVALS + 1];
-    let mut best = corrected;
-    let mut best_index = 0;
-    let span = days_between(scan_start, scan_end);
-    for (i, s) in samples.iter_mut().enumerate() {
-        let t = shift(scan_start, span * (i as f64 / INTERVALS as f64))?;
-        if days_between(smooth.t, t).abs() > 1e-12 {
-            *s = sample(t)?;
+    if can_scout {
+        if let Some(best) = scout::propose(scan_start, scan_end, corrected, limb, sample)? {
+            return Ok(best);
         }
-        if i == 0 || s.margin() > best.margin() {
-            best = *s;
-            best_index = i;
-        }
-    }
-    if best_index == 0 || best_index == INTERVALS {
-        return Ok(best);
     }
 
-    let mut a = samples[best_index - 1].t;
-    let mut b = samples[best_index + 1].t;
-    let mut f1 = sample(shift(b, -INV_PHI * days_between(a, b))?)?;
-    let mut f2 = sample(shift(a, INV_PHI * days_between(a, b))?)?;
-    for _ in 0..20 {
-        if days_between(a, b) <= CONTACT_TOLERANCE {
-            break;
-        }
-        if f1.margin() >= f2.margin() {
-            b = f2.t;
-            f2 = f1;
-            f1 = sample(shift(b, -INV_PHI * days_between(a, b))?)?;
+    let half_step_deg = 0.5 * limb.position_angle_step_deg();
+    let mut prior = sample(scan_start)?;
+    let mut best = corrected;
+    keep_peak(&mut best, prior);
+    let mut left = None;
+    let mut mid = prior;
+    let span = days_between(scan_start, scan_end);
+    for i in 1..=INTERVALS {
+        let t = shift(scan_start, span * (i as f64 / INTERVALS as f64))?;
+        let next = if days_between(smooth.t, t).abs() <= 1e-12 {
+            corrected
         } else {
-            a = f1.t;
-            f1 = f2;
-            f2 = sample(shift(a, INV_PHI * days_between(a, b))?)?;
-        }
-    }
-    if f1.margin() > best.margin() {
-        best = f1;
-    }
-    if f2.margin() > best.margin() {
-        best = f2;
+            sample(t)?
+        };
+        visit_angle_cells(prior, next, half_step_deg, sample, &mut |right, sample| {
+            keep_peak(&mut best, right);
+            if let Some(left) = left {
+                let (l, m, r) = (Sample::margin(left), mid.margin(), right.margin());
+                if m >= l && m >= r && (m > l || m > r) {
+                    refine_peak(left.t, right.t, &mut best, sample)?;
+                }
+            }
+            left = Some(mid);
+            mid = right;
+            Ok(())
+        })?;
+        prior = next;
     }
     Ok(best)
 }
@@ -158,4 +229,57 @@ pub(super) fn contact_newton(
     let trial = sample(t)?;
     let trial_margin = trial.contact_margin(boundary);
     Ok((trial_margin.is_finite() && trial_margin.abs() < margin.abs()).then_some(trial))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn angle_sweep_resolves_two_narrow_peaks_across_zero() {
+        let origin = JulianDate::from_jd(2_451_545.0).unwrap();
+        let mut sample = |t: JulianDate| {
+            let seconds = t.seconds_since(origin);
+            let peak = |center, height| -> f64 {
+                let offset: f64 = seconds - center;
+                height * (1.0 - offset.abs() / 0.01).max(0.0)
+            };
+            Ok(Sample {
+                t,
+                separation: 0.0,
+                radius: 0.004 + peak(0.08, 1e-5).max(peak(0.12, 2e-5)),
+                target_radius: 0.0,
+                separation_acceleration: f64::NAN,
+                limb_view: Some(crate::LunarLimbView {
+                    libration_longitude_deg: 0.0,
+                    libration_latitude_deg: 0.0,
+                    position_angle_deg: (358.0 + 20.0 * seconds).rem_euclid(360.0),
+                }),
+                directions: [[0.0; 3]; 2],
+                ranges_km: [0.0; 2],
+            })
+        };
+        let a = sample(origin).unwrap();
+        let b = sample(origin.add_seconds(0.2).unwrap()).unwrap();
+        let mut left = None;
+        let mut mid = a;
+        let mut best = a;
+        let mut peaks = 0;
+        visit_angle_cells(a, b, 0.1, &mut sample, &mut |right, sample| {
+            keep_peak(&mut best, right);
+            if let Some(left) = left {
+                let (l, m, r) = (Sample::margin(left), mid.margin(), right.margin());
+                if m >= l && m >= r && (m > l || m > r) {
+                    peaks += 1;
+                    refine_peak(left.t, right.t, &mut best, sample)?;
+                }
+            }
+            left = Some(mid);
+            mid = right;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(peaks, 2);
+        assert!((best.t.seconds_since(origin) - 0.12).abs() < 0.0001);
+    }
 }

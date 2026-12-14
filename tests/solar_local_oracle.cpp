@@ -1,9 +1,11 @@
 // Test-only driver. For daylight cases use Taiyin's public fixed-event API;
 // for below-horizon cases use the same solver before visibility clipping.
 #include "taiyin/angle.h"
+#include "taiyin/apparent_position.h"
 #include "taiyin/body_id.h"
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"
+#include "taiyin/physical_constants.h"
 #include "taiyin/runtime/eclipse_search.h"
 #include "taiyin/runtime/runtime.h"
 #include "taiyin/runtime/solar_visibility.h"
@@ -117,20 +119,24 @@ int emit_search(taiyin::Status status, const Result& out, const taiyin::runtime:
 int main(int argc, char** argv) {
     using namespace taiyin;
     using namespace taiyin::runtime;
-    if (argc != 2 && argc != 3) return 2;
+    if (argc < 2 || argc > 4) return 2;
     const std::string root(argv[1]);
     const std::string sun = root + "/sun.opm2";
     const std::string emb = root + "/emb.opm2";
     const std::string moon = root + "/moon.opm2";
-    const char* paths[] = {sun.c_str(), emb.c_str(), moon.c_str()};
+    const bool corrections = argc >= 3 && std::string(argv[2]) == "--corrections";
+    if (argc == 4 && !corrections) return 2;
+    const char* limb = argc == 4 ? argv[3] : (argc == 3 && !corrections ? argv[2] : nullptr);
+    const std::string jupiter = root + "/jupiter.opm2";
+    const char* paths[] = {sun.c_str(), emb.c_str(), moon.c_str(), jupiter.c_str()};
     EphemerisRuntimeConfig config;
     config.source_paths = paths;
-    config.source_path_count = 3;
+    config.source_path_count = corrections ? 4 : 3;
     config.load_packaged_data = false;
     config.load_builtin_eop = false;
     config.strict_discovery = true;
     if (!initialize_global_ephemeris_runtime(config)) return 3;
-    if (argc == 3 && load_global_lunar_limb_model(argv[2]) != TAIYIN_STATUS_OK) return 3;
+    if (limb && load_global_lunar_limb_model(limb) != TAIYIN_STATUS_OK) return 3;
 
     std::cout << std::setprecision(17);
     int mode;
@@ -149,6 +155,15 @@ int main(int argc, char** argv) {
             || native_context_set_observer_location(&context, site)
                 != TAIYIN_STATUS_OK) return 4;
         context.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
+        ApparentDeflector deflectors[] = {*native_solar_deflector(), ApparentDeflector()};
+        if (corrections) {
+            deflectors[0].limit = TAIYIN_SOLAR_DEFLECTION_LIMIT;
+            deflectors[1].body_id = 5;
+            deflectors[1].schwarzschild_radius_au = 2.819e-3 / TAIYIN_AU_KM;
+            deflectors[1].limit = 1e-9;
+            if (native_context_set_deflectors(&context, deflectors, 2, 0) != TAIYIN_STATUS_OK) return 5;
+            context.apparent_options.flags |= TAIYIN_APPARENT_SHAPIRO_DELAY;
+        }
         context.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
         context.model_context.precession_model_id = dispatch::PRECESSION_VONDRAK2011;
         context.model_context.nutation_model_id = dispatch::NUTATION_IAU2000B;
@@ -156,8 +171,21 @@ int main(int argc, char** argv) {
 
         const SplitJulianDate seed(day, fraction);
         const uint64_t contacts = TAIYIN_ECLIPSE_INCLUDE_CONTACTS;
-        if (mode == 15) {
-            if (argc != 3 || native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB)
+        if (mode == 16 || mode == 17) {
+            LocalSolarEclipseBoundary boundary;
+            const auto query = mode == 16 ? compute_local_solar_eclipse_boundary_tt
+                                          : compute_local_solar_eclipse_boundary_ut;
+            const Status status = query(&context, seed, lon, lat, &boundary, nullptr);
+            if (status != TAIYIN_STATUS_OK) return 22;
+            std::cout << boundary.center_kind << ' ' << boundary.umbra_width_km
+                << ' ' << boundary.center_longitude_deg << ' ' << boundary.center_latitude_deg
+                << ' ' << boundary.penumbra_north_longitude_deg << ' ' << boundary.penumbra_north_latitude_deg
+                << ' ' << boundary.penumbra_south_longitude_deg << ' ' << boundary.penumbra_south_latitude_deg
+                << ' ' << boundary.umbra_north_longitude_deg << ' ' << boundary.umbra_north_latitude_deg
+                << ' ' << boundary.umbra_south_longitude_deg << ' ' << boundary.umbra_south_latitude_deg
+                << '\n';
+        } else if (mode == 15) {
+            if (!limb || native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB)
                     != TAIYIN_STATUS_OK) return 21;
             double separation, sun_radius, moon_radius;
             if (eval_local_topocentric_separation_radii(&context, seed, TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION,
@@ -169,7 +197,7 @@ int main(int argc, char** argv) {
             SplitJulianDate rust_seed;
             int64_t rust_day;
             double rust_fraction;
-            if (argc != 3 || !(std::cin >> rust_day >> rust_fraction)
+            if (!limb || !(std::cin >> rust_day >> rust_fraction)
                 || native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB)
                     != TAIYIN_STATUS_OK) return 18;
             rust_seed = SplitJulianDate(rust_day, rust_fraction);
@@ -195,7 +223,7 @@ int main(int argc, char** argv) {
             }
             std::cout << '\n';
         } else if (mode == 12 || mode == 13) {
-            if (argc != 3) return 18;
+            if (!limb) return 18;
             const auto flags = contacts | TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION;
             if (mode == 12) {
                 if (native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB)
@@ -243,7 +271,8 @@ int main(int argc, char** argv) {
         } else if (mode >= 6 && mode <= 9) {
             const auto visibility = mode >= 8 ? LocalEclipseVisibility::IncludeInvisible
                                               : LocalEclipseVisibility::VisibleOnly;
-            const auto flags = contacts | (argc == 3 ? TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION : 0u);
+            const auto flags = contacts | (corrections ? TAIYIN_ECLIPSE_LOCAL_PRECISE_VISIBILITY : 0u)
+                | (limb ? TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION : 0u);
             if (mode & 1) {
                 LocalSolarEclipseSearchResultUt out;
                 const auto status = search_next_local_solar_eclipse_ut_with_visibility(

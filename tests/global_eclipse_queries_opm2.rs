@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rust_eph::{
-    EclipseSearchDirection, Ephemeris, Error, JplRelease, JulianDate, LunarEclipse,
-    LunarEclipseKind, LunarLimbModel, SolarEclipse, SolarEclipseCentrality, SolarEclipseFilter,
-    SolarEclipseKind,
+    ApparentCorrections, Deflector, EclipseSearchDirection, Ephemeris, Error, JplRelease,
+    JulianDate, LunarEclipse, LunarEclipseKind, LunarLimbModel, SolarEclipse,
+    SolarEclipseCentrality, SolarEclipseFilter, SolarEclipseKind,
 };
 
 fn jd(value: f64) -> JulianDate {
@@ -318,6 +318,251 @@ fn lunar_kind_mask(e: LunarEclipse) -> u32 {
     }
 }
 
+#[test]
+#[ignore = "requires DE441 OPM2 and the Taiyin global eclipse oracle"]
+fn explicit_global_eclipse_optics() {
+    let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
+    let parts = ["sun", "emb", "moon", "jupiter"].map(|n| root.join(format!("{n}.opm2")));
+    let mut eph = Ephemeris::load_opm2_parts(&parts, JplRelease::De441).unwrap();
+    let mut no_jupiter = Ephemeris::load_opm2_parts(&parts[..3], JplRelease::De441).unwrap();
+    let deflectors = [
+        Deflector::SUN,
+        Deflector {
+            body_id: 5,
+            schwarzschild_radius_km: 2.819e-3,
+            deflection_limit: 1e-9,
+        },
+    ];
+    let corrections = ApparentCorrections {
+        deflectors: &deflectors,
+        shapiro_delay: true,
+        ..Default::default()
+    };
+    let invalid = ApparentCorrections {
+        deflectors: &[],
+        ..corrections
+    };
+    let no_delay = ApparentCorrections {
+        shapiro_delay: false,
+        ..corrections
+    };
+    let mut compared = [0; 2];
+    for solar in [true, false] {
+        let cases: &[(f64, u32)] = if solar {
+            &[
+                (2460409.28, 4),
+                (2460232.19, 8),
+                (2456600.03, 16),
+                (2460763.95, 2),
+            ]
+        } else {
+            &[(2460926.26, 4), (2460572.62, 2), (2460394.8, 1)]
+        };
+        let mut input = String::new();
+        let mut max_peak = 0.0;
+        let mut max_contacts = 0.0;
+        let mut direct_peak = 0.0;
+        let mut direct_contacts = 0.0;
+        let mut shapiro_changes_peak = false;
+        for &(near, _) in cases {
+            let (day, fraction) = jd(near).parts();
+            writeln!(input, "S {day} {fraction:.17e} {day} {fraction:.17e}").unwrap();
+        }
+        let mode = if solar {
+            "--solar-opm2-shapiro"
+        } else {
+            "--lunar-opm2-shapiro"
+        };
+        let output = oracle(&root, mode, input);
+        let mut rows = output.lines();
+        for &(near, expected_kind) in cases {
+            let near = jd(near);
+            let lo = near.add_seconds(-2.0 * 86_400.0).unwrap();
+            let hi = near.add_seconds(2.0 * 86_400.0).unwrap();
+            let lo_ut1 = eph.tt_to_ut1(lo).unwrap();
+            let hi_ut1 = eph.tt_to_ut1(hi).unwrap();
+            let near_ut1 = eph.tt_to_ut1(near).unwrap();
+            let (peak, contacts) = if solar {
+                let old = eph.solve_solar_eclipse_at_tt(near).unwrap();
+                let e = eph
+                    .solve_solar_eclipse_at_tt_with_corrections(near, corrections)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(solar_kind_mask(e) & 30, expected_kind);
+                assert_ne!(Some(e), old);
+                shapiro_changes_peak |= e.maximum
+                    != eph
+                        .solve_solar_eclipse_at_tt_with_corrections(near, no_delay)
+                        .unwrap()
+                        .unwrap()
+                        .maximum;
+                assert_eq!(
+                    eph.search_solar_eclipse_tt_with_corrections(
+                        lo,
+                        hi,
+                        EclipseSearchDirection::Next,
+                        Default::default(),
+                        corrections
+                    )
+                    .unwrap(),
+                    Some(e)
+                );
+                let ut = eph
+                    .solve_solar_eclipse_at_ut1_with_corrections(near_ut1, corrections)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    eph.search_solar_eclipse_ut1_with_corrections(
+                        lo_ut1,
+                        hi_ut1,
+                        EclipseSearchDirection::Previous,
+                        Default::default(),
+                        corrections
+                    )
+                    .unwrap(),
+                    Some(ut)
+                );
+                assert_eq!(eph.tt_to_ut1(e.maximum).unwrap(), ut.maximum);
+                assert_eq!(eph.tt_to_ut1(e.contacts.p4).unwrap(), ut.contacts.p4);
+                assert_eq!(eph.solve_solar_eclipse_at_tt(near).unwrap(), old);
+                assert!(matches!(
+                    no_jupiter.solve_solar_eclipse_at_tt_with_corrections(near, corrections),
+                    Err(Error::MissingTarget(5))
+                ));
+                assert!(matches!(
+                    eph.solve_solar_eclipse_at_tt_with_corrections(near, invalid),
+                    Err(Error::InvalidApparentCorrections)
+                ));
+                (
+                    e.maximum,
+                    vec![
+                        Some(e.contacts.p1),
+                        e.contacts.c1,
+                        e.contacts.c4,
+                        Some(e.contacts.p4),
+                    ],
+                )
+            } else {
+                let old = eph.solve_lunar_eclipse_at_tt(near).unwrap();
+                let e = eph
+                    .solve_lunar_eclipse_at_tt_with_corrections(near, corrections)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(lunar_kind_mask(e), expected_kind);
+                assert_ne!(Some(e), old);
+                shapiro_changes_peak |= e.maximum
+                    != eph
+                        .solve_lunar_eclipse_at_tt_with_corrections(near, no_delay)
+                        .unwrap()
+                        .unwrap()
+                        .maximum;
+                assert_eq!(
+                    eph.search_lunar_eclipse_tt_with_corrections(
+                        lo,
+                        hi,
+                        EclipseSearchDirection::Next,
+                        &[e.kind],
+                        corrections
+                    )
+                    .unwrap(),
+                    Some(e)
+                );
+                let ut = eph
+                    .solve_lunar_eclipse_at_ut1_with_corrections(near_ut1, corrections)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    eph.search_lunar_eclipse_ut1_with_corrections(
+                        lo_ut1,
+                        hi_ut1,
+                        EclipseSearchDirection::Previous,
+                        &[e.kind],
+                        corrections
+                    )
+                    .unwrap(),
+                    Some(ut)
+                );
+                assert_eq!(eph.tt_to_ut1(e.maximum).unwrap(), ut.maximum);
+                assert_eq!(eph.tt_to_ut1(e.contacts.p4).unwrap(), ut.contacts.p4);
+                assert_eq!(eph.solve_lunar_eclipse_at_tt(near).unwrap(), old);
+                assert!(matches!(
+                    no_jupiter.solve_lunar_eclipse_at_tt_with_corrections(near, corrections),
+                    Err(Error::MissingTarget(5))
+                ));
+                assert!(matches!(
+                    eph.solve_lunar_eclipse_at_tt_with_corrections(near, invalid),
+                    Err(Error::InvalidApparentCorrections)
+                ));
+                (
+                    e.maximum,
+                    vec![
+                        Some(e.contacts.p1),
+                        e.contacts.u1,
+                        e.contacts.u2,
+                        e.contacts.u3,
+                        e.contacts.u4,
+                        Some(e.contacts.p4),
+                    ],
+                )
+            };
+            assert!(contacts.iter().flatten().copied().is_sorted());
+            assert_eq!(rows.next(), Some("0 1"), "{mode} {near:?}: {output}");
+            let row: Vec<f64> = rows
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .map(|x| x.parse().unwrap())
+                .collect();
+            let (peak_ref, contact_refs) = if solar {
+                assert_eq!(row[0] as u32 & 30, expected_kind);
+                (row[3], vec![row[1], row[2], row[4], row[5]])
+            } else {
+                assert_eq!(row[0] as u32, expected_kind);
+                (
+                    row[1],
+                    vec![row[4], row[5], row[6], row[8], row[9], row[10]],
+                )
+            };
+            // The two public solar solvers interpolate the same optical
+            // deltas. Keep the C++ direct roots as an independent bound
+            // on that shared approximation, not a cross-language tolerance.
+            let public_tolerance = if solar { 0.001 } else { 50e-6 };
+            date_differences(
+                near,
+                [Some(peak)],
+                &[peak_ref],
+                &mut max_peak,
+                public_tolerance,
+            );
+            date_differences(
+                near,
+                contacts.iter().copied(),
+                &contact_refs,
+                &mut max_contacts,
+                public_tolerance,
+            );
+            if solar {
+                date_differences(near, [Some(peak)], &row[8..9], &mut direct_peak, 0.02);
+                date_differences(
+                    near,
+                    contacts,
+                    &[row[6], row[7], row[9], row[10]],
+                    &mut direct_contacts,
+                    0.02,
+                );
+            }
+            compared[usize::from(solar)] += 1;
+        }
+        assert!(rows.next().is_none());
+        assert!(shapiro_changes_peak, "{mode}: Shapiro flag had no effect");
+        eprintln!("{mode}: peak maximum {max_peak:e} s, contacts maximum {max_contacts:e} s");
+        if solar {
+            eprintln!("C++ solar direct re-evaluation: peak {direct_peak:e} s, contacts {direct_contacts:e} s");
+        }
+    }
+    assert_eq!(compared, [3, 4]);
+}
+
 struct FilterResult {
     mask: u32,
     times: Vec<Option<JulianDate>>,
@@ -566,12 +811,46 @@ fn filtered_windows_and_direction_match_taiyin() {
 #[test]
 #[ignore = "requires DE441 OPM2, Kaguya TLL1 and the Taiyin global eclipse oracle"]
 fn profiled_ranges_and_direction_match_taiyin() {
+    compare_profiled_ranges(false);
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2, Kaguya TLL1 and the Taiyin global eclipse oracle"]
+fn profiled_ranges_with_explicit_optics_match_taiyin() {
+    compare_profiled_ranges(true);
+}
+
+fn compare_profiled_ranges(corrected: bool) {
     use EclipseSearchDirection::{Next, Previous};
     let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
     let limb_path = PathBuf::from(std::env::var_os("TLL1_PATH").unwrap());
     let limb = LunarLimbModel::load_tll1(&limb_path).unwrap();
+    let deflectors = [
+        Deflector::SUN,
+        Deflector {
+            body_id: 5,
+            schwarzschild_radius_km: 2.819e-3,
+            deflection_limit: 1e-9,
+        },
+    ];
+    let models = if corrected {
+        rust_eph::EclipseModels::with_limb_and_corrections(
+            &limb,
+            ApparentCorrections {
+                deflectors: &deflectors,
+                shapiro_delay: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    } else {
+        rust_eph::EclipseModels::with_limb(&limb)
+    };
+    let parts = ["sun", "emb", "moon", "jupiter"];
     let mut eph = Ephemeris::load_opm2_parts(
-        ["sun", "emb", "moon"].map(|n| root.join(format!("{n}.opm2"))),
+        parts[..3 + usize::from(corrected)]
+            .iter()
+            .map(|n| root.join(format!("{n}.opm2"))),
         JplRelease::De441,
     )
     .unwrap();
@@ -580,10 +859,11 @@ fn profiled_ranges_and_direction_match_taiyin() {
     let mut worst_solar_penumbra = 0.0_f64;
     let mut queries = 0;
     for solar in [true, false] {
-        let mode = if solar {
-            "--solar-opm2-tll1"
-        } else {
-            "--lunar-opm2-tll1"
+        let mode = match (solar, corrected) {
+            (true, true) => "--solar-opm2-tll1-shapiro",
+            (false, true) => "--lunar-opm2-tll1-shapiro",
+            (true, false) => "--solar-opm2-tll1",
+            (false, false) => "--lunar-opm2-tll1",
         };
         let start = jd(if solar { 2_456_200.5 } else { 2_460_000.5 });
         let end = jd(2_461_080.5);
@@ -599,14 +879,14 @@ fn profiled_ranges_and_direction_match_taiyin() {
             ];
             if solar {
                 let batch = if ut1 {
-                    Ephemeris::search_solar_eclipses_ut1_with_limb
+                    Ephemeris::search_solar_eclipses_ut1_with_models
                 } else {
-                    Ephemeris::search_solar_eclipses_tt_with_limb
+                    Ephemeris::search_solar_eclipses_tt_with_models
                 };
                 let single = if ut1 {
-                    Ephemeris::search_solar_eclipse_ut1_with_limb
+                    Ephemeris::search_solar_eclipse_ut1_with_models
                 } else {
-                    Ephemeris::search_solar_eclipse_tt_with_limb
+                    Ephemeris::search_solar_eclipse_tt_with_models
                 };
                 for (mask, filter) in [
                     (0, SolarEclipseFilter::default()),
@@ -618,12 +898,12 @@ fn profiled_ranges_and_direction_match_taiyin() {
                         },
                     ),
                 ] {
-                    let events = batch(&mut eph, start, end, filter, &limb).unwrap();
+                    let events = batch(&mut eph, start, end, filter, models).unwrap();
                     assert!(events.len() > 1);
                     writeln!(input, "{batch_code} {a} {af:.17e} {b} {bf:.17e} {mask}").unwrap();
                     expected.push(events.iter().copied().map(from_solar).collect::<Vec<_>>());
                     for (dir, code) in directions {
-                        let pick = single(&mut eph, start, end, dir, filter, &limb).unwrap();
+                        let pick = single(&mut eph, start, end, dir, filter, models).unwrap();
                         assert_eq!(
                             pick,
                             if dir == Next {
@@ -640,40 +920,40 @@ fn profiled_ranges_and_direction_match_taiyin() {
                     let before = last.maximum.add_seconds(-3600.0).unwrap();
                     let after = last.maximum.add_seconds(3600.0).unwrap();
                     assert_eq!(
-                        single(&mut eph, before, last.maximum, Next, filter, &limb).unwrap(),
+                        single(&mut eph, before, last.maximum, Next, filter, models).unwrap(),
                         Some(last)
                     );
                     assert_eq!(
-                        single(&mut eph, last.maximum, after, Next, filter, &limb).unwrap(),
+                        single(&mut eph, last.maximum, after, Next, filter, models).unwrap(),
                         None
                     );
                     assert_eq!(
-                        single(&mut eph, before, last.maximum, Previous, filter, &limb).unwrap(),
+                        single(&mut eph, before, last.maximum, Previous, filter, models).unwrap(),
                         None
                     );
                     assert_eq!(
-                        batch(&mut eph, last.maximum, after, filter, &limb).unwrap(),
+                        batch(&mut eph, last.maximum, after, filter, models).unwrap(),
                         [last]
                     );
                 }
             } else {
                 let batch = if ut1 {
-                    Ephemeris::search_lunar_eclipses_ut1_with_limb
+                    Ephemeris::search_lunar_eclipses_ut1_with_models
                 } else {
-                    Ephemeris::search_lunar_eclipses_tt_with_limb
+                    Ephemeris::search_lunar_eclipses_tt_with_models
                 };
                 let single = if ut1 {
-                    Ephemeris::search_lunar_eclipse_ut1_with_limb
+                    Ephemeris::search_lunar_eclipse_ut1_with_models
                 } else {
-                    Ephemeris::search_lunar_eclipse_tt_with_limb
+                    Ephemeris::search_lunar_eclipse_tt_with_models
                 };
                 for (mask, kinds) in [(0, &[][..]), (4, &[LunarEclipseKind::Total][..])] {
-                    let events = batch(&mut eph, start, end, kinds, &limb).unwrap();
+                    let events = batch(&mut eph, start, end, kinds, models).unwrap();
                     assert!(events.len() > 1);
                     writeln!(input, "{batch_code} {a} {af:.17e} {b} {bf:.17e} {mask}").unwrap();
                     expected.push(events.iter().copied().map(from_lunar).collect::<Vec<_>>());
                     for (dir, code) in directions {
-                        let pick = single(&mut eph, start, end, dir, kinds, &limb).unwrap();
+                        let pick = single(&mut eph, start, end, dir, kinds, models).unwrap();
                         assert_eq!(
                             pick,
                             if dir == Next {
@@ -690,19 +970,19 @@ fn profiled_ranges_and_direction_match_taiyin() {
                     let before = last.maximum.add_seconds(-3600.0).unwrap();
                     let after = last.maximum.add_seconds(3600.0).unwrap();
                     assert_eq!(
-                        single(&mut eph, before, last.maximum, Next, kinds, &limb).unwrap(),
+                        single(&mut eph, before, last.maximum, Next, kinds, models).unwrap(),
                         Some(last)
                     );
                     assert_eq!(
-                        single(&mut eph, last.maximum, after, Next, kinds, &limb).unwrap(),
+                        single(&mut eph, last.maximum, after, Next, kinds, models).unwrap(),
                         None
                     );
                     assert_eq!(
-                        single(&mut eph, before, last.maximum, Previous, kinds, &limb).unwrap(),
+                        single(&mut eph, before, last.maximum, Previous, kinds, models).unwrap(),
                         None
                     );
                     assert_eq!(
-                        batch(&mut eph, last.maximum, after, kinds, &limb).unwrap(),
+                        batch(&mut eph, last.maximum, after, kinds, models).unwrap(),
                         [last]
                     );
                 }

@@ -88,7 +88,13 @@ fn global_solar_same_seed_matches_cpp() {
         cpp_s += r[6];
         let clock = Instant::now();
         let actual = eph
-            .solve_filtered_solar_seed(seed, None, false, Default::default(), None)
+            .solve_filtered_solar_seed(
+                seed,
+                None,
+                false,
+                Default::default(),
+                EclipseModels::default(),
+            )
             .unwrap();
         rust_s += clock.elapsed().as_secs_f64();
         let Some(e) = actual else {

@@ -8,7 +8,8 @@ use super::{
     OccultationVisibilitySample, Target, DEG, SEED_WINDOW,
 };
 use crate::{
-    ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate, Refraction, StarAstrometry,
+    ApparentCorrections, ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate, Refraction,
+    StarAstrometry,
 };
 
 // Taiyin's occultation map uses this historical reference ellipsoid, not the
@@ -432,7 +433,7 @@ impl Ephemeris {
         place: OccultationPlace,
         refraction: Refraction,
     ) -> Result<LunarOccultationWhere, Error> {
-        self.occultation_where(Target::Star(star), ut1, place, refraction)
+        self.occultation_where(Target::Star(star), ut1, place, refraction, None)
     }
 
     /// Planetary counterpart. The explicit radius is in km. Refraction is
@@ -450,6 +451,45 @@ impl Ephemeris {
             ut1,
             place,
             refraction,
+            None,
+        )
+    }
+
+    /// Compute the fixed-star footprint and horizon sample with explicit
+    /// optics. As in the ordinary query, map limits use a circular Moon.
+    pub fn lunar_star_occultation_where_ut1_with_corrections(
+        &mut self,
+        star: StarAstrometry,
+        ut1: JulianDate,
+        refraction: Refraction,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<LunarOccultationWhere, Error> {
+        corrections.validate()?;
+        self.occultation_where(
+            Target::Star(star),
+            ut1,
+            OccultationPlace::default(),
+            refraction,
+            Some(corrections),
+        )
+    }
+
+    /// Planetary counterpart of the fixed-star footprint query.
+    pub fn lunar_body_occultation_where_ut1_with_corrections(
+        &mut self,
+        body_id: i32,
+        target_radius_km: f64,
+        ut1: JulianDate,
+        refraction: Refraction,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<LunarOccultationWhere, Error> {
+        corrections.validate()?;
+        self.occultation_where(
+            Target::body(body_id, target_radius_km)?,
+            ut1,
+            OccultationPlace::default(),
+            refraction,
+            Some(corrections),
         )
     }
 
@@ -459,23 +499,35 @@ impl Ephemeris {
         ut1: JulianDate,
         place: OccultationPlace,
         refraction: Refraction,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<LunarOccultationWhere, Error> {
         refraction.validate()?;
-        let ([moon, body], gast) = self.occultation_axis_state(target, ut1, place)?;
+        let ([moon, body], gast) = self.occultation_axis_state(target, ut1, place, corrections)?;
         let intersection = intersect_axis(moon, body, gast);
         let geo = intersection
             .or_else(|| nearest_observer(moon, body, gast))
             .ok_or(Error::UndefinedDirection)?;
         let observer = GeodeticObserver::wgs84(geo.lon, geo.lat, 0.0);
-        let sample = self.occultation_sample::<true>(target, ut1, Some(observer), place)?;
+        let sample = self.occultation_sample_configured::<true>(
+            target,
+            ut1,
+            Some(observer),
+            place,
+            corrections,
+        )?;
         let (kind, grazing) = sample
             .kind_and_grazing()
             .map_or((None, false), |(k, g)| (Some(k), g));
-        let visibility =
-            self.occultation_visibility_sample::<true>(target, ut1, observer, refraction)?;
+        let visibility = self.occultation_visibility_sample::<true>(
+            target,
+            ut1,
+            observer,
+            refraction,
+            corrections,
+        )?;
         let central = intersection.is_some();
         let ground_track = if central {
-            self.occultation_ground_track(target, ut1, place)?
+            self.occultation_ground_track(target, ut1, place, corrections)?
         } else {
             None
         };
@@ -511,7 +563,7 @@ impl Ephemeris {
         reference_ut1: JulianDate,
         place: OccultationPlace,
     ) -> Result<Option<LunarOccultationGroundTrack>, Error> {
-        self.occultation_ground_track(Target::Star(star), reference_ut1, place)
+        self.occultation_ground_track(Target::Star(star), reference_ut1, place, None)
     }
 
     /// Ground track of a planetary occultation. Use the same explicit NAIF
@@ -528,6 +580,41 @@ impl Ephemeris {
             Target::body(body_id, target_radius_km)?,
             reference_ut1,
             place,
+            None,
+        )
+    }
+
+    /// Smooth-limb stellar ground track with explicit optics. Use
+    /// `visible_region_polygon()` on the result to stitch the same limits.
+    pub fn lunar_star_occultation_ground_track_ut1_with_corrections(
+        &mut self,
+        star: StarAstrometry,
+        reference_ut1: JulianDate,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<Option<LunarOccultationGroundTrack>, Error> {
+        corrections.validate()?;
+        self.occultation_ground_track(
+            Target::Star(star),
+            reference_ut1,
+            OccultationPlace::default(),
+            Some(corrections),
+        )
+    }
+
+    /// Smooth-limb planetary ground track with explicit optics.
+    pub fn lunar_body_occultation_ground_track_ut1_with_corrections(
+        &mut self,
+        body_id: i32,
+        target_radius_km: f64,
+        reference_ut1: JulianDate,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<Option<LunarOccultationGroundTrack>, Error> {
+        corrections.validate()?;
+        self.occultation_ground_track(
+            Target::body(body_id, target_radius_km)?,
+            reference_ut1,
+            OccultationPlace::default(),
+            Some(corrections),
         )
     }
 
@@ -537,7 +624,31 @@ impl Ephemeris {
         t: JulianDate,
         place: OccultationPlace,
     ) -> Result<Option<Geo>, Error> {
-        let ([moon, body], gast) = self.occultation_axis_state(target, t, place)?;
+        self.occultation_axis_point_configured(target, t, place, None)
+    }
+
+    pub(super) fn corrected_occultation_axis_point(
+        &mut self,
+        target: Target,
+        t: JulianDate,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<Option<Geo>, Error> {
+        self.occultation_axis_point_configured(
+            target,
+            t,
+            OccultationPlace::default(),
+            Some(corrections),
+        )
+    }
+
+    fn occultation_axis_point_configured(
+        &mut self,
+        target: Target,
+        t: JulianDate,
+        place: OccultationPlace,
+        corrections: Option<ApparentCorrections<'_>>,
+    ) -> Result<Option<Geo>, Error> {
+        let ([moon, body], gast) = self.occultation_axis_state(target, t, place, corrections)?;
         Ok(intersect_axis(moon, body, gast))
     }
 
@@ -546,8 +657,9 @@ impl Ephemeris {
         target: Target,
         t: JulianDate,
         place: OccultationPlace,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<([[f64; 3]; 2], f64), Error> {
-        let axis = self.occultation_axis_vectors(target, t, place)?;
+        let axis = self.occultation_axis_vectors(target, t, place, corrections)?;
         let tt = self.ut1_to_tt(t)?;
         let gast = self.greenwich_apparent_sidereal_time(t, tt);
         Ok((axis, gast))
@@ -558,13 +670,15 @@ impl Ephemeris {
         target: Target,
         t: JulianDate,
         place: OccultationPlace,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<[[f64; 3]; 2], Error> {
-        let [m, s] = self.occultation_places::<false, true>(
+        let [m, s] = self.occultation_places_configured::<false, true>(
             target,
             t,
             None,
             ApparentFrame::TrueEquatorOfDate,
             place,
+            corrections,
         )?;
         Ok([
             sphere(m.lon, m.lat, m.range_km),
@@ -578,11 +692,12 @@ impl Ephemeris {
         reference: JulianDate,
         direction: f64,
         place: OccultationPlace,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<Option<(JulianDate, Geo)>, Error> {
         // Clearance is invariant under rotation about Earth's axis, so no
         // GAST or geographic intersection is needed while finding the time.
         let mut clearance = |t| {
-            let [moon, body] = self.occultation_axis_vectors(target, t, place)?;
+            let [moon, body] = self.occultation_axis_vectors(target, t, place, corrections)?;
             AxisSphereApproach::new(moon, body)
                 .map(|a| a.clearance_km2())
                 .filter(|m| m.is_finite())
@@ -591,7 +706,7 @@ impl Ephemeris {
         let Some(t) = find_edge(reference, direction, &mut clearance)? else {
             return Ok(None);
         };
-        let ([moon, body], gast) = self.occultation_axis_state(target, t, place)?;
+        let ([moon, body], gast) = self.occultation_axis_state(target, t, place, corrections)?;
         let point = AxisSphereApproach::new(moon, body)
             .and_then(|a| a.tangent_point(gast))
             .ok_or(Error::UndefinedDirection)?;
@@ -603,12 +718,16 @@ impl Ephemeris {
         target: Target,
         reference: JulianDate,
         place: OccultationPlace,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<Option<LunarOccultationGroundTrack>, Error> {
-        let Some(point) = self.occultation_axis_point(target, reference, place)? else {
+        let Some(point) =
+            self.occultation_axis_point_configured(target, reference, place, corrections)?
+        else {
             return Ok(None);
         };
-        let begin = self.occultation_center_line_edge(target, reference, -1.0, place)?;
-        let end = self.occultation_center_line_edge(target, reference, 1.0, place)?;
+        let begin =
+            self.occultation_center_line_edge(target, reference, -1.0, place, corrections)?;
+        let end = self.occultation_center_line_edge(target, reference, 1.0, place, corrections)?;
         let mut result = LunarOccultationGroundTrack {
             reference: point.point(reference),
             center_line_begin_ut1: begin.map(|(t, _)| t),
@@ -632,7 +751,10 @@ impl Ephemeris {
                     } else {
                         let frac = i as f64 / (PATH_POINTS - 1) as f64;
                         let t = shift(begin, frac * span)?;
-                        (t, self.occultation_axis_point(target, t, place)?)
+                        (
+                            t,
+                            self.occultation_axis_point_configured(target, t, place, corrections)?,
+                        )
                     };
                     if let Some(p) = point {
                         if let Some(prev) = previous {
@@ -666,8 +788,14 @@ impl Ephemeris {
             let normal = [-north / speed, east / speed];
             let mut margin = |p: Geo| {
                 let site = GeodeticObserver::wgs84(p.lon, p.lat, 0.0);
-                self.occultation_sample::<true>(target, point.ut1, Some(site), place)
-                    .map(|s| s.margin())
+                self.occultation_sample_configured::<true>(
+                    target,
+                    point.ut1,
+                    Some(site),
+                    place,
+                    corrections,
+                )
+                .map(|s| s.margin())
             };
             let positive = outer_limit(center, normal, 1.0, &mut margin)?;
             let negative = outer_limit(center, normal, -1.0, &mut margin)?;

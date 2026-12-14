@@ -10,6 +10,8 @@ pub(crate) const ARCSEC: f64 = (PI / 180.0) / 3600.0;
 pub(crate) const CENTURY_DAYS: f64 = 36_525.0;
 pub(crate) type Vector = [f64; 3];
 pub(crate) type Matrix = [[f64; 3]; 3];
+const IDENTITY: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+const ZERO: Matrix = [[0.0; 3]; 3];
 
 /// Orientation of the axes of an apparent place.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,6 +22,44 @@ pub enum ApparentFrame {
     TrueEquatorOfDate,
     /// Ecliptic of date, with longitude measured from the true equinox.
     TrueEclipticOfDate,
+    /// Selected precession model's mean equator and equinox at J2000 TT.
+    J2000MeanEquator,
+    /// Selected precession model's mean ecliptic and equinox at J2000 TT.
+    J2000Ecliptic,
+    /// Mean equator and equinox at reception TT, without nutation.
+    MeanEquatorOfDate,
+    /// Mean ecliptic and equinox at reception TT, without nutation.
+    MeanEclipticOfDate,
+    /// Celestial intermediate pole and CIO at reception TT. The output
+    /// orientation is model-based; it does not apply observed dX/dY.
+    Cirs,
+}
+
+impl ApparentFrame {
+    fn mean_epoch(self, tt: JulianDate) -> Option<JulianDate> {
+        match self {
+            Self::J2000MeanEquator | Self::J2000Ecliptic => {
+                JulianDate::from_parts(2_451_545, 0.0).ok()
+            }
+            Self::MeanEquatorOfDate | Self::MeanEclipticOfDate => Some(tt),
+            _ => None,
+        }
+    }
+
+    fn orient_mean(self, equator: Matrix, eps: f64) -> Matrix {
+        if matches!(self, Self::J2000Ecliptic | Self::MeanEclipticOfDate) {
+            multiply(rx(eps), equator)
+        } else {
+            equator
+        }
+    }
+
+    fn is_fixed(self) -> bool {
+        matches!(
+            self,
+            Self::Icrf | Self::J2000MeanEquator | Self::J2000Ecliptic
+        )
+    }
 }
 
 /// Selects the mean equator, mean equinox, and mean obliquity of date.
@@ -56,6 +96,7 @@ pub(crate) struct EquatorOfDate {
 pub(crate) struct OfDateRotations {
     pub(crate) tt: JulianDate,
     pub(crate) longitude_nutation_rad: f64,
+    precession: PrecessionModel,
     equator: Matrix,
     ecliptic: Matrix,
     ecliptic_derivatives: Option<(Matrix, Matrix)>,
@@ -82,6 +123,7 @@ impl OfDateRotations {
         Self {
             tt,
             longitude_nutation_rad: f.dpsi,
+            precession,
             equator: f.equator,
             ecliptic: multiply(rx(f.true_eps), f.equator),
             ecliptic_derivatives: None,
@@ -92,9 +134,18 @@ impl OfDateRotations {
 
     pub(crate) fn rotation_matrix(&self, frame: ApparentFrame) -> Matrix {
         match frame {
-            ApparentFrame::Icrf => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            ApparentFrame::Icrf => IDENTITY,
             ApparentFrame::TrueEquatorOfDate => self.equator,
             ApparentFrame::TrueEclipticOfDate => self.ecliptic,
+            ApparentFrame::Cirs => self.cirs_matrix(),
+            ApparentFrame::J2000MeanEquator | ApparentFrame::J2000Ecliptic => {
+                let (equator, eps) = mean_equator(0.0, self.precession);
+                frame.orient_mean(equator, eps)
+            }
+            ApparentFrame::MeanEquatorOfDate | ApparentFrame::MeanEclipticOfDate => {
+                let (equator, eps) = mean_equator(j2000_days(self.tt), self.precession);
+                frame.orient_mean(equator, eps)
+            }
         }
     }
 
@@ -137,6 +188,7 @@ impl crate::Ephemeris {
         if self.precession_model != model {
             self.precession_model = model;
             self.of_date_cache = None;
+            self.mean_frame_cache = None;
         }
     }
 
@@ -157,6 +209,86 @@ impl crate::Ephemeris {
     /// This uses the selected precession and nutation and does not estimate TT or UT1.
     pub fn greenwich_apparent_sidereal_time(&mut self, ut1: JulianDate, tt: JulianDate) -> f64 {
         self.of_date_rotations(tt).house_angles(ut1).0
+    }
+
+    /// Row-major ICRF-to-output-frame rotation at reception TT. This only
+    /// rotates axes: it does not apply light time, aberration or deflection,
+    /// and does not need loaded planetary ephemeris data.
+    pub fn apparent_frame_matrix_tt(
+        &mut self,
+        tt: JulianDate,
+        frame: ApparentFrame,
+    ) -> [[f64; 3]; 3] {
+        if frame == ApparentFrame::Icrf {
+            return IDENTITY;
+        }
+        if let Some(epoch) = frame.mean_epoch(tt) {
+            // Mean frames do not evaluate nutation or integrate the CIO.
+            if let Some((cached, equator, eps)) = self.mean_frame_cache {
+                if cached == epoch {
+                    return frame.orient_mean(equator, eps);
+                }
+            }
+            let (equator, eps) = mean_equator(j2000_days(epoch), self.precession_model);
+            self.mean_frame_cache = Some((epoch, equator, eps));
+            return frame.orient_mean(equator, eps);
+        }
+        self.of_date_rotations(tt).rotation_matrix(frame)
+    }
+
+    pub(crate) fn rotate_apparent_direction(
+        &mut self,
+        tt: JulianDate,
+        frame: ApparentFrame,
+        p: Vector,
+    ) -> Vector {
+        if frame == ApparentFrame::Icrf {
+            p
+        } else {
+            self.apparent_frame_matrix_tt(tt, frame)
+                .map(|row| dot(row, p))
+        }
+    }
+
+    pub(crate) fn apparent_frame_rotation_with_rate(
+        &mut self,
+        tt: JulianDate,
+        frame: ApparentFrame,
+    ) -> Result<(Matrix, Matrix), crate::Error> {
+        let (matrix, rate, _) =
+            self.apparent_frame_rotation_with_derivatives::<false>(tt, frame)?;
+        Ok((matrix, rate))
+    }
+
+    pub(crate) fn apparent_frame_rotation_with_derivatives<const ACCEL: bool>(
+        &mut self,
+        tt: JulianDate,
+        frame: ApparentFrame,
+    ) -> Result<(Matrix, Matrix, Matrix), crate::Error> {
+        if frame.is_fixed() {
+            return Ok((self.apparent_frame_matrix_tt(tt, frame), ZERO, ZERO));
+        }
+        if frame == ApparentFrame::TrueEclipticOfDate {
+            return self.true_ecliptic_rotation_with_derivatives(tt);
+        }
+        // Same matrix-only central derivative as Taiyin, in units per day.
+        const STEP: f64 = 0.001;
+        let before = self.apparent_frame_matrix_tt(tt.add_seconds(-STEP * 86_400.0)?, frame);
+        let after = self.apparent_frame_matrix_tt(tt.add_seconds(STEP * 86_400.0)?, frame);
+        let matrix = self.apparent_frame_matrix_tt(tt, frame);
+        let rate = std::array::from_fn(|i| {
+            std::array::from_fn(|j| (after[i][j] - before[i][j]) * (0.5 / STEP))
+        });
+        let acceleration = if ACCEL {
+            std::array::from_fn(|i| {
+                std::array::from_fn(|j| {
+                    ((after[i][j] - 2.0 * matrix[i][j]) + before[i][j]) * (1.0 / (STEP * STEP))
+                })
+            })
+        } else {
+            ZERO
+        };
+        Ok((matrix, rate, acceleration))
     }
 
     pub(crate) fn of_date_rotations(&mut self, tt: JulianDate) -> &OfDateRotations {

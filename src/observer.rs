@@ -5,6 +5,9 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use crate::frames::{dot, multiply, rx, ry, rz, OfDateRotations};
 use crate::{ApparentFrame, Ephemeris, Error, FramedApparentPosition, JulianDate, State};
 
+mod motion;
+pub use motion::{HorizontalRates, ObservedMotion, ObservedOptions, StationMotion};
+
 pub(crate) const WGS84_A_M: f64 = 6_378_137.0;
 pub(crate) const WGS84_F: f64 = 1.0 / 298.257_223_563;
 pub(crate) const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
@@ -332,6 +335,37 @@ impl Ephemeris {
         observer: GeodeticObserver,
     ) -> Result<HorizontalPosition, Error> {
         self.horizontal_at(target, ut1, self.ut1_to_tt(ut1)?, observer)
+    }
+
+    pub(crate) fn horizontal_ut1_configured(
+        &mut self,
+        target: i32,
+        ut1: JulianDate,
+        observer: GeodeticObserver,
+        corrections: Option<crate::ApparentCorrections<'_>>,
+    ) -> Result<HorizontalPosition, Error> {
+        let Some(corrections) = corrections else {
+            return self.horizontal_ut1(target, ut1, observer);
+        };
+        let tt = self.ut1_to_tt(ut1)?;
+        let site = ObserverAtEpoch::new(observer, ut1, self.of_date_rotations(tt))?;
+        let ray = self.apparent_cartesian_for_body_configured(
+            target,
+            crate::body_id::EARTH,
+            tt,
+            ApparentFrame::TrueEquatorOfDate,
+            Some(site.icrf),
+            Some(corrections),
+        )?;
+        let position_km = ray.position_km();
+        let (azimuth_rad, altitude_rad) =
+            horizontal_angles(site.east_north_up.map(|basis| dot(basis, position_km)));
+        Ok(HorizontalPosition {
+            azimuth_rad,
+            altitude_rad,
+            distance_km: ray.distance_km,
+            light_time_seconds: ray.light_time_seconds,
+        })
     }
 
     /// Apparent altitude with explicitly supplied weather and model.

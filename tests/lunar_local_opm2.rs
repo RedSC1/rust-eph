@@ -1,7 +1,7 @@
 use rust_eph::{
-    Ephemeris, Error, GeodeticObserver, JplRelease, JulianDate, LocalEclipseVisibility,
-    LocalLunarEclipse, LocalLunarEclipseContact, LunarEclipse, LunarEclipseKind, LunarLimbModel,
-    Refraction,
+    ApparentCorrections, Deflector, EclipseSearchDirection, Ephemeris, Error, GeodeticObserver,
+    JplRelease, JulianDate, LocalEclipseVisibility, LocalLunarEclipse, LocalLunarEclipseContact,
+    LunarEclipse, LunarEclipseKind, LunarLimbModel, Refraction,
 };
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -43,8 +43,35 @@ fn contacts(e: LocalLunarEclipse) -> [Option<LocalLunarEclipseContact>; 7] {
 #[test]
 #[ignore = "requires the DE441 OPM2 shard and the separately built lunar_local_oracle.cpp"]
 fn local_lunar_visibility_matches_taiyin_on_same_opm2() {
+    compare_local_lunar_visibility(false);
+}
+
+#[test]
+#[ignore = "requires the DE441 OPM2 shard and the separately built lunar_local_oracle.cpp"]
+fn corrected_local_lunar_visibility_matches_taiyin_on_same_opm2() {
+    compare_local_lunar_visibility(true);
+}
+
+fn compare_local_lunar_visibility(corrected: bool) {
     use LunarEclipseKind::*;
     let (root, mut eph) = load();
+    let deflectors = [
+        Deflector::SUN,
+        Deflector {
+            body_id: 5,
+            schwarzschild_radius_km: 2.819e-3,
+            deflection_limit: 1e-9,
+        },
+    ];
+    let optics = ApparentCorrections {
+        deflectors: &deflectors,
+        shapiro_delay: true,
+        ..Default::default()
+    };
+    if corrected {
+        let paths = ["sun", "emb", "moon", "jupiter"].map(|n| root.join(format!("{n}.opm2")));
+        eph = Ephemeris::load_opm2_parts(paths, JplRelease::De441).unwrap();
+    }
     let queries: [(&str, f64, bool, [f64; 3], bool, LunarEclipseKind); 8] = [
         (
             "London geometric moonrise",
@@ -115,7 +142,23 @@ fn local_lunar_visibility_matches_taiyin_on_same_opm2() {
     let mut request = String::new();
     for (name, date, ut, [lon, lat, height], refract, expected_kind) in queries {
         let (start, end) = (jd(date - 2.), jd(date + 2.));
-        let global = if ut {
+        let global = if corrected && ut {
+            eph.search_lunar_eclipse_ut1_with_corrections(
+                start,
+                end,
+                EclipseSearchDirection::Next,
+                &[],
+                optics,
+            )
+        } else if corrected {
+            eph.search_lunar_eclipse_tt_with_corrections(
+                start,
+                end,
+                EclipseSearchDirection::Next,
+                &[],
+                optics,
+            )
+        } else if ut {
             eph.search_lunar_eclipse_ut1(start, end)
         } else {
             eph.search_lunar_eclipse_tt(start, end)
@@ -134,7 +177,15 @@ fn local_lunar_visibility_matches_taiyin_on_same_opm2() {
         } else {
             Refraction::None
         };
-        let local = if ut {
+        let local = if corrected && ut {
+            eph.local_lunar_eclipse_visibility_ut1_with_corrections(
+                &global, site, refraction, optics,
+            )
+        } else if corrected {
+            eph.local_lunar_eclipse_visibility_tt_with_corrections(
+                &global, site, refraction, optics,
+            )
+        } else if ut {
             eph.local_lunar_eclipse_visibility_ut1(&global, site, refraction)
         } else {
             eph.local_lunar_eclipse_visibility_tt(&global, site, refraction)
@@ -144,47 +195,80 @@ fn local_lunar_visibility_matches_taiyin_on_same_opm2() {
             local.eclipse, global,
             "projection must not move global contacts"
         );
-        let precise = if ut {
-            eph.local_lunar_eclipse_visibility_ut1_with_mode(
-                &global,
-                site,
-                refraction,
-                rust_eph::VisibilitySearchMode::Precise,
-            )
+        if corrected {
+            let search = if ut {
+                Ephemeris::search_next_local_lunar_eclipse_ut1_with_corrections
+            } else {
+                Ephemeris::search_next_local_lunar_eclipse_tt_with_corrections
+            };
+            for visibility in [
+                LocalEclipseVisibility::IncludeInvisible,
+                LocalEclipseVisibility::VisibleOnly,
+            ] {
+                let expected =
+                    local.visible || visibility == LocalEclipseVisibility::IncludeInvisible;
+                assert_eq!(
+                    search(&mut eph, start, end, site, refraction, visibility, optics).unwrap(),
+                    expected.then_some(local),
+                    "{name}: corrected local search"
+                );
+            }
+            let (_, mut incomplete) = load();
+            assert!(matches!(
+                search(
+                    &mut incomplete,
+                    start,
+                    end,
+                    site,
+                    refraction,
+                    LocalEclipseVisibility::IncludeInvisible,
+                    optics
+                ),
+                Err(Error::MissingTarget(5))
+            ));
         } else {
-            eph.local_lunar_eclipse_visibility_tt_with_mode(
-                &global,
-                site,
-                refraction,
-                rust_eph::VisibilitySearchMode::Precise,
-            )
-        };
-        assert_eq!(
-            precise.unwrap(),
-            local,
-            "{name}: sample reuse changes the result"
-        );
-        let selected = if ut {
-            eph.search_next_local_lunar_eclipse_ut1(start, end, site, refraction)
-        } else {
-            eph.search_next_local_lunar_eclipse_tt(start, end, site, refraction)
+            let precise = if ut {
+                eph.local_lunar_eclipse_visibility_ut1_with_mode(
+                    &global,
+                    site,
+                    refraction,
+                    rust_eph::VisibilitySearchMode::Precise,
+                )
+            } else {
+                eph.local_lunar_eclipse_visibility_tt_with_mode(
+                    &global,
+                    site,
+                    refraction,
+                    rust_eph::VisibilitySearchMode::Precise,
+                )
+            };
+            assert_eq!(
+                precise.unwrap(),
+                local,
+                "{name}: sample reuse changes the result"
+            );
+            let selected = if ut {
+                eph.search_next_local_lunar_eclipse_ut1(start, end, site, refraction)
+            } else {
+                eph.search_next_local_lunar_eclipse_tt(start, end, site, refraction)
+            }
+            .unwrap();
+            assert_eq!(selected, local.visible.then_some(local), "{name}");
+            let options = rust_eph::LocalEclipseVisibilityOptions {
+                visibility: LocalEclipseVisibility::IncludeInvisible,
+                search_mode: rust_eph::VisibilitySearchMode::Precise,
+            };
+            let selected_precise = if ut {
+                eph.search_next_local_lunar_eclipse_ut1_with_options(
+                    start, end, site, refraction, options,
+                )
+            } else {
+                eph.search_next_local_lunar_eclipse_tt_with_options(
+                    start, end, site, refraction, options,
+                )
+            };
+            assert_eq!(selected_precise.unwrap(), Some(local), "{name}");
         }
-        .unwrap();
-        assert_eq!(selected, local.visible.then_some(local), "{name}");
-        let options = rust_eph::LocalEclipseVisibilityOptions {
-            visibility: LocalEclipseVisibility::IncludeInvisible,
-            search_mode: rust_eph::VisibilitySearchMode::Precise,
-        };
-        let selected_precise = if ut {
-            eph.search_next_local_lunar_eclipse_ut1_with_options(
-                start, end, site, refraction, options,
-            )
-        } else {
-            eph.search_next_local_lunar_eclipse_tt_with_options(
-                start, end, site, refraction, options,
-            )
-        };
-        assert_eq!(selected_precise.unwrap(), Some(local), "{name}");
         if name.starts_with("London") {
             assert!(local.visible && !local.contacts.maximum.visible, "{name}");
             let rise = local.moonrise.unwrap();
@@ -245,6 +329,7 @@ fn local_lunar_visibility_matches_taiyin_on_same_opm2() {
         std::env::var_os("LUNA_LUNAR_LOCAL_ORACLE").expect("set LUNA_LUNAR_LOCAL_ORACLE"),
     )
     .arg(root)
+    .args(corrected.then_some("--corrections"))
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .spawn()
@@ -385,19 +470,51 @@ fn visible_search_skips_a_hidden_eclipse_and_preserves_scale_and_coverage() {
 #[test]
 #[ignore = "requires DE441 OPM2 and the C++ lunar visibility oracle"]
 fn explicit_lunar_visibility_matches_cpp() {
-    compare_explicit_lunar_visibility(None);
+    compare_explicit_lunar_visibility(None, false);
 }
 
 #[test]
 #[ignore = "requires DE441 OPM2, Kaguya TLL1 and the C++ lunar visibility oracle"]
 fn profiled_lunar_visibility_matches_cpp() {
-    compare_explicit_lunar_visibility(Some(Path::new(&std::env::var_os("TLL1_PATH").unwrap())));
+    compare_explicit_lunar_visibility(
+        Some(Path::new(&std::env::var_os("TLL1_PATH").unwrap())),
+        false,
+    );
 }
 
-fn compare_explicit_lunar_visibility(limb_path: Option<&Path>) {
+#[test]
+#[ignore = "requires DE441 OPM2, Kaguya TLL1 and the C++ lunar visibility oracle"]
+fn profiled_lunar_visibility_with_optics_matches_cpp() {
+    compare_explicit_lunar_visibility(
+        Some(Path::new(&std::env::var_os("TLL1_PATH").unwrap())),
+        true,
+    );
+}
+
+fn compare_explicit_lunar_visibility(limb_path: Option<&Path>, corrected: bool) {
     use LocalEclipseVisibility::*;
     let (root, mut eph) = load();
     let limb = limb_path.map(|p| LunarLimbModel::load_tll1(p).unwrap());
+    let deflectors = [
+        Deflector::SUN,
+        Deflector {
+            body_id: 5,
+            schwarzschild_radius_km: 2.819e-3,
+            deflection_limit: 1e-9,
+        },
+    ];
+    let optics = ApparentCorrections {
+        deflectors: &deflectors,
+        shapiro_delay: true,
+        ..Default::default()
+    };
+    if corrected {
+        eph = Ephemeris::load_opm2_parts(
+            ["sun", "emb", "moon", "jupiter"].map(|b| root.join(format!("{b}.opm2"))),
+            JplRelease::De441,
+        )
+        .unwrap();
+    }
     let start = jd(2_460_924.5);
     let end = jd(2_461_115.5);
     let cases = [
@@ -409,6 +526,7 @@ fn compare_explicit_lunar_visibility(limb_path: Option<&Path>) {
     ];
     let mut oracle = Command::new(std::env::var_os("LUNA_LUNAR_LOCAL_ORACLE").unwrap())
         .arg(root)
+        .args(corrected.then_some("--corrections"))
         .args(limb_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -438,9 +556,9 @@ fn compare_explicit_lunar_visibility(limb_path: Option<&Path>) {
         };
         let local = if let Some(limb) = &limb {
             let profiled = if ut == 1 {
-                Ephemeris::search_next_local_lunar_eclipse_ut1_with_limb
+                Ephemeris::search_next_local_lunar_eclipse_ut1_with_models
             } else {
-                Ephemeris::search_next_local_lunar_eclipse_tt_with_limb
+                Ephemeris::search_next_local_lunar_eclipse_tt_with_models
             };
             profiled(
                 &mut eph,
@@ -449,7 +567,11 @@ fn compare_explicit_lunar_visibility(limb_path: Option<&Path>) {
                 site,
                 Refraction::None,
                 filter.into(),
-                limb,
+                if corrected {
+                    rust_eph::EclipseModels::with_limb_and_corrections(limb, optics).unwrap()
+                } else {
+                    rust_eph::EclipseModels::with_limb(limb)
+                },
             )
         } else {
             search(&mut eph, start, end, site, Refraction::None, filter)

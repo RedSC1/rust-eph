@@ -18,14 +18,18 @@ use std::f64::consts::{PI, TAU};
 
 use super::geometry::{rotate_x, Intersection, EARTH_RATIO, MOON_RATIO};
 use super::local::besselian::{instantaneous_route, Polynomial, RouteElements};
+#[cfg(test)]
+use super::local::exact_pair;
 use super::local::{
-    circumstances_from_pair, days_from, exact_pair, shift_days, LocalSolarEclipseCircumstances,
+    circumstances_from_pair, days_from, seed_pair, shift_days, LocalSolarEclipseCircumstances,
 };
 use super::{degrees_normalized, SolarEclipse, SolarEclipseKind};
 #[cfg(test)]
 use super::{meeus_filter, meeus_index, meeus_solar_seed};
 use crate::frames::{dot, Vector};
-use crate::{Ephemeris, Error, GeodeticObserver, JulianDate};
+use crate::{
+    ApparentCorrections, ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate, State,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolarEclipsePathPoint {
@@ -477,20 +481,65 @@ impl Ephemeris {
     /// Compute the instantaneous geographic shadow in TT without searching
     /// for an eclipse, solving contacts, or sampling a route.
     pub fn solar_eclipse_where_tt(&mut self, tt: JulianDate) -> Result<SolarEclipseWhere, Error> {
-        self.solar_eclipse_where(tt, self.tt_to_ut1(tt)?)
+        self.solar_eclipse_where(tt, self.tt_to_ut1(tt)?, None)
     }
 
     /// Compute the instantaneous geographic shadow in UT1.
     pub fn solar_eclipse_where_ut1(&mut self, ut1: JulianDate) -> Result<SolarEclipseWhere, Error> {
-        self.solar_eclipse_where(self.ut1_to_tt(ut1)?, ut1)
+        self.solar_eclipse_where(self.ut1_to_tt(ut1)?, ut1, None)
+    }
+
+    /// Instantaneous TT geographic shadow with specified apparent optics.
+    pub fn solar_eclipse_where_tt_with_corrections(
+        &mut self,
+        tt: JulianDate,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<SolarEclipseWhere, Error> {
+        corrections.validate()?;
+        self.solar_eclipse_where(tt, self.tt_to_ut1(tt)?, Some(corrections))
+    }
+
+    /// As [`Self::solar_eclipse_where_tt_with_corrections`], at a UT1 epoch.
+    pub fn solar_eclipse_where_ut1_with_corrections(
+        &mut self,
+        ut1: JulianDate,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<SolarEclipseWhere, Error> {
+        corrections.validate()?;
+        self.solar_eclipse_where(self.ut1_to_tt(ut1)?, ut1, Some(corrections))
     }
 
     fn solar_eclipse_where(
         &mut self,
         tt: JulianDate,
         ut1: JulianDate,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<SolarEclipseWhere, Error> {
-        let states = self.solar_eclipse_equatorial_states(tt)?;
+        let states = match corrections {
+            None => self.solar_eclipse_equatorial_states(tt)?,
+            Some(corrections) => {
+                let mut states = [State::default(); 2];
+                for (state, id) in states.iter_mut().zip(crate::apparent::ECLIPSE_TARGETS) {
+                    *state = self
+                        .corrected_observer_motion(
+                            id,
+                            crate::body_id::EARTH,
+                            tt,
+                            None,
+                            corrections,
+                        )?
+                        .0;
+                }
+                // The geometric route uses instantaneous inertial rates in
+                // the reception basis, not a derivative of the moving axes.
+                let rotation = self.of_date_rotations(tt);
+                states.map(|s| State {
+                    position_km: rotation.rotate(ApparentFrame::TrueEquatorOfDate, s.position_km),
+                    velocity_km_s: rotation
+                        .rotate(ApparentFrame::TrueEquatorOfDate, s.velocity_km_s),
+                })
+            }
+        };
         let gast = self.greenwich_apparent_sidereal_time(ut1, tt);
         let (e, [dx, dy]) = instantaneous_route(states, gast)?;
         let frame = Frame::at(&e, gast);
@@ -547,8 +596,8 @@ impl Ephemeris {
         near_tt: JulianDate,
         samples: usize,
     ) -> Result<Option<SolarEclipsePath>, Error> {
-        self.solar_route_event(near_tt, samples)?
-            .map(|eclipse| self.solar_route_curves(eclipse, samples))
+        self.solar_route_event(near_tt, samples, None)?
+            .map(|eclipse| self.solar_route_curves(eclipse, samples, None))
             .transpose()
     }
 
@@ -556,19 +605,26 @@ impl Ephemeris {
         &mut self,
         near_tt: JulianDate,
         samples: usize,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<Option<SolarEclipse>, Error> {
         if !(32..=4096).contains(&samples) {
             return Err(Error::InvalidSolarRouteSampleCount);
         }
-        self.solve_solar_eclipse_at_tt(near_tt)
+        match corrections {
+            None => self.solve_solar_eclipse_at_tt(near_tt),
+            Some(corrections) => {
+                self.solve_solar_eclipse_at_tt_with_corrections(near_tt, corrections)
+            }
+        }
     }
 
     fn solar_route_curves(
         &mut self,
         eclipse: SolarEclipse,
         samples: usize,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<SolarEclipsePath, Error> {
-        self.solar_route_layers(eclipse, samples, None)
+        self.solar_route_layers(eclipse, samples, None, corrections)
     }
 
     fn solar_route_layers(
@@ -576,6 +632,7 @@ impl Ephemeris {
         eclipse: SolarEclipse,
         samples: usize,
         mut map: Option<&mut MapLayers>,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<SolarEclipsePath, Error> {
         let peak = eclipse.maximum;
         let (start, end) = match (eclipse.contacts.c1, eclipse.contacts.c4) {
@@ -595,7 +652,7 @@ impl Ephemeris {
             .max(days_from(wide_end, peak).abs());
         let span_hours = 6.0_f64.max(2.0 * (max_offset * 24.0) + 2.0);
         let polynomial = Polynomial::fit_for_path(peak, span_hours, |tt| {
-            let pair = exact_pair(self, tt)?;
+            let pair = seed_pair(self, tt, corrections)?;
             let ut1 = self.tt_to_ut1(tt)?;
             Ok((pair, self.greenwich_apparent_sidereal_time(ut1, tt)))
         })?;
@@ -731,6 +788,29 @@ impl Ephemeris {
         samples: usize,
     ) -> Result<Option<SolarEclipsePath>, Error> {
         self.solar_eclipse_path_tt(self.ut1_to_tt(near_ut1)?, samples)
+    }
+
+    /// Build the TT route from contacts and Besselian samples using the
+    /// same explicit optics. Uses the ordinary circular-limb route solver.
+    pub fn solar_eclipse_path_tt_with_corrections(
+        &mut self,
+        near_tt: JulianDate,
+        samples: usize,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<Option<SolarEclipsePath>, Error> {
+        self.solar_route_event(near_tt, samples, Some(corrections))?
+            .map(|eclipse| self.solar_route_curves(eclipse, samples, Some(corrections)))
+            .transpose()
+    }
+
+    /// As [`Self::solar_eclipse_path_tt_with_corrections`], with a UT1 anchor.
+    pub fn solar_eclipse_path_ut1_with_corrections(
+        &mut self,
+        near_ut1: JulianDate,
+        samples: usize,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<Option<SolarEclipsePath>, Error> {
+        self.solar_eclipse_path_tt_with_corrections(self.ut1_to_tt(near_ut1)?, samples, corrections)
     }
 }
 

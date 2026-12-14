@@ -158,8 +158,8 @@ impl Ephemeris {
         near_tt: JulianDate,
         samples: usize,
     ) -> Result<Option<SolarEclipseMap>, Error> {
-        self.solar_route_event(near_tt, samples)?
-            .map(|eclipse| self.solar_route_map(eclipse, samples))
+        self.solar_route_event(near_tt, samples, None)?
+            .map(|eclipse| self.solar_route_map(eclipse, samples, None))
             .transpose()
     }
 
@@ -172,14 +172,37 @@ impl Ephemeris {
         self.solar_eclipse_map_tt(self.ut1_to_tt(near_ut1)?, samples)
     }
 
+    /// Build the closed rings with the same explicit optics as the TT path.
+    pub fn solar_eclipse_map_tt_with_corrections(
+        &mut self,
+        near_tt: JulianDate,
+        samples: usize,
+        corrections: crate::ApparentCorrections<'_>,
+    ) -> Result<Option<SolarEclipseMap>, Error> {
+        self.solar_route_event(near_tt, samples, Some(corrections))?
+            .map(|eclipse| self.solar_route_map(eclipse, samples, Some(corrections)))
+            .transpose()
+    }
+
+    /// As [`Self::solar_eclipse_map_tt_with_corrections`], with a UT1 anchor.
+    pub fn solar_eclipse_map_ut1_with_corrections(
+        &mut self,
+        near_ut1: JulianDate,
+        samples: usize,
+        corrections: crate::ApparentCorrections<'_>,
+    ) -> Result<Option<SolarEclipseMap>, Error> {
+        self.solar_eclipse_map_tt_with_corrections(self.ut1_to_tt(near_ut1)?, samples, corrections)
+    }
+
     pub(super) fn solar_route_map(
         &mut self,
         eclipse: SolarEclipse,
         samples: usize,
+        corrections: Option<crate::ApparentCorrections<'_>>,
     ) -> Result<SolarEclipseMap, Error> {
         use SolarEclipseMapEdge::*;
         let mut layers = MapLayers::default();
-        let path = self.solar_route_layers(eclipse, samples, Some(&mut layers))?;
+        let path = self.solar_route_layers(eclipse, samples, Some(&mut layers), corrections)?;
         let core_parts: [RingPart<'_>; 4] = [
             (&path.north_limit, NorthLimit, false),
             (&layers.core_end, EndHorizon, false),

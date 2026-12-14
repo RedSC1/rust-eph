@@ -70,6 +70,24 @@ pub struct UtcTimeScales {
 }
 
 impl Ephemeris {
+    pub(crate) fn precise_observer_time(
+        &self,
+        utc: UtcDateTime,
+    ) -> Result<(JulianDate, JulianDate, super::EarthOrientationMotion), Error> {
+        let eop = self
+            .utc_policy
+            .eop
+            .as_deref()
+            .ok_or(Error::MissingEopTable)?;
+        let leaps = self
+            .utc_policy
+            .leaps
+            .as_deref()
+            .ok_or(Error::MissingLeapSecondTable)?;
+        let motion = eop.orientation_motion(utc, leaps)?;
+        Ok((eop.utc_to_ut1(utc, leaps)?, leaps.utc_to_tt(utc)?, motion))
+    }
+
     /// Attach explicitly loaded tables, or pass `None` to remove either one.
     /// The data is immutable and can be shared by multiple instances.
     pub fn set_utc_tables(&mut self, leaps: Option<Arc<LeapSeconds>>, eop: Option<Arc<EopTable>>) {

@@ -1,7 +1,9 @@
 // Compares the geographic curves, or the closed map polygons with --map.
+#include "taiyin/apparent_position.h"
 #include "taiyin/body_id.h"
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"
+#include "taiyin/physical_constants.h"
 #include "taiyin/runtime/eclipse_search.h"
 #include "taiyin/runtime/runtime.h"
 #include "runtime/eclipse/eclipse_time.h"
@@ -14,16 +16,24 @@
 int main(int argc, char** argv) {
     using namespace taiyin;
     using namespace taiyin::runtime;
-    const bool map_mode = argc == 3 && std::string(argv[2]) == "--map";
-    if (argc != 2 && !map_mode) return 2;
+    bool map_mode = false;
+    bool corrections = false;
+    if (argc < 2 || argc > 4) return 2;
+    for (int i = 2; i < argc; ++i) {
+        const std::string option(argv[i]);
+        if (option == "--map" && !map_mode) map_mode = true;
+        else if (option == "--corrections" && !corrections) corrections = true;
+        else return 2;
+    }
     const std::string root(argv[1]);
     const std::string sun = root + "/sun.opm2";
     const std::string emb = root + "/emb.opm2";
     const std::string moon = root + "/moon.opm2";
-    const char* paths[] = {sun.c_str(), emb.c_str(), moon.c_str()};
+    const std::string jupiter = root + "/jupiter.opm2";
+    const char* paths[] = {sun.c_str(), emb.c_str(), moon.c_str(), jupiter.c_str()};
     EphemerisRuntimeConfig config;
     config.source_paths = paths;
-    config.source_path_count = 3;
+    config.source_path_count = corrections ? 4 : 3;
     config.load_packaged_data = false;
     config.load_builtin_eop = false;
     config.strict_discovery = true;
@@ -36,6 +46,15 @@ int main(int argc, char** argv) {
         || native_context_set_delta_t_model(&context, dispatch::DELTA_T_ESTIMATED_DEFAULT,
             dispatch::EPHEMERIS_FAMILY_DE441) != TAIYIN_STATUS_OK) return 4;
     context.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
+    ApparentDeflector deflectors[] = {*native_solar_deflector(), ApparentDeflector()};
+    if (corrections) {
+        deflectors[0].limit = TAIYIN_SOLAR_DEFLECTION_LIMIT;
+        deflectors[1].body_id = 5;
+        deflectors[1].schwarzschild_radius_au = 2.819e-3 / TAIYIN_AU_KM;
+        deflectors[1].limit = 1e-9;
+        if (native_context_set_deflectors(&context, deflectors, 2, 0) != TAIYIN_STATUS_OK) return 4;
+        context.apparent_options.flags |= TAIYIN_APPARENT_SHAPIRO_DELAY;
+    }
     context.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
     context.model_context.precession_model_id = dispatch::PRECESSION_VONDRAK2011;
     context.model_context.nutation_model_id = dispatch::NUTATION_IAU2000B;

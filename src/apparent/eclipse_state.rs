@@ -1,6 +1,7 @@
 //! Position and analytic velocity in the frozen true equator of date.
 //! Port of the fast C++ eclipse snapshot in runtime/apparent/fast_apparent.cpp.
 
+use super::relativity::deflection_profile;
 use super::*;
 
 pub(super) fn unit_rate(
@@ -19,28 +20,55 @@ pub(super) fn deflect(
     source: State,
     from_sun: State,
 ) -> Result<(Vector, Vector), Error> {
-    let (e, de, em, dem) = unit_rate(from_sun.position_km, from_sun.velocity_km_s)?;
+    deflect_from_body(
+        p,
+        dp,
+        source,
+        from_sun,
+        Deflector::SUN,
+        DeflectionModel::Erfa,
+    )
+}
+
+#[inline]
+pub(super) fn deflect_from_body(
+    p: Vector,
+    dp: Vector,
+    source: State,
+    from_deflector: State,
+    deflector: Deflector,
+    model: DeflectionModel,
+) -> Result<(Vector, Vector), Error> {
+    let (e, de, em, dem) = unit_rate(from_deflector.position_km, from_deflector.velocity_km_s)?;
     let (q, dq, _, _) = unit_rate(
-        add(from_sun.position_km, source.position_km),
-        add(from_sun.velocity_km_s, source.velocity_km_s),
+        add(from_deflector.position_km, source.position_km),
+        add(from_deflector.velocity_km_s, source.velocity_km_s),
     )?;
     let pe = dot(p, e);
     let dpe = dot(dp, e) + dot(p, de);
     let pq = dot(p, q);
     let dpq = dot(dp, q) + dot(p, dq);
     let raw_den = 1.0 + dot(q, e);
-    let (den, dden) = if raw_den < SOLAR_DEFLECTION_LIMIT {
-        (SOLAR_DEFLECTION_LIMIT, 0.0)
-    } else {
-        (raw_den, dot(dq, e) + dot(q, de))
-    };
+    let profile = deflection_profile(
+        deflector,
+        model,
+        (raw_den, dot(dq, e) + dot(q, de)),
+        (em, dem),
+        (pe, dpe),
+    );
+    let den = profile.denominator;
     let numerator = sub(scale(e, pq), scale(q, pe));
     let dnumerator = sub(
         add(scale(de, pq), scale(e, dpq)),
         add(scale(dq, pe), scale(q, dpe)),
     );
-    let factor = SOLAR_SCHWARZSCHILD_KM / (em * den);
-    let dfactor = -factor * (dem / em + dden / den);
+    if den == 0.0 {
+        return Err(Error::UndefinedDirection);
+    }
+    let base_factor = deflector.schwarzschild_radius_km / (em * den);
+    let base_rate = -base_factor * (dem / em + profile.denominator_rate / den);
+    let factor = base_factor * profile.mass_fraction;
+    let dfactor = base_rate * profile.mass_fraction + base_factor * profile.mass_fraction_rate;
     let (unit, rate, _, _) = unit_rate(
         add(p, scale(numerator, factor)),
         add(

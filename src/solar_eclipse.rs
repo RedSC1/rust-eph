@@ -24,10 +24,12 @@ use std::f64::consts::PI;
 use std::ops::ControlFlow;
 
 use crate::apparent::{ApparentDeltas, ECLIPSE_TARGETS};
-use crate::eclipse_search::EclipseWindow;
+use crate::eclipse_search::{EclipseModels, EclipseWindow};
 use crate::event_root::require_interval;
 use crate::frames::{dot, equator_at, j2000_days, Matrix, Vector};
-use crate::{EclipseSearchDirection, Ephemeris, Error, JulianDate, LunarLimbModel};
+use crate::{
+    ApparentCorrections, EclipseSearchDirection, Ephemeris, Error, JulianDate, LunarLimbModel,
+};
 
 use geometry::{axis_distance2, Shadow};
 
@@ -111,21 +113,26 @@ struct CorrectionSample<const N: usize> {
 }
 
 impl<const N: usize> CorrectionSample<N> {
-    fn at(eph: &mut Ephemeris, tt: JulianDate, targets: [i32; N]) -> Result<Self, Error> {
+    fn at(
+        eph: &mut Ephemeris,
+        tt: JulianDate,
+        targets: [i32; N],
+        corrections: Option<ApparentCorrections<'_>>,
+    ) -> Result<Self, Error> {
         Ok(Self {
             tt,
             frame: equator_at(j2000_days(tt), eph.precession_model(), eph.nutation_model()).equator,
-            bodies: eph.eclipse_deltas(tt, targets)?,
+            bodies: eph.eclipse_deltas(tt, targets, corrections)?,
         })
     }
 }
 
-/// The position-only linear FastApparentCorrectionSeries from Taiyin:
-/// start with ±12 h at 3 h spacing, extend by a whole sample when needed;
-/// interpolate correction deltas and the output matrix, not body positions.
+/// Taiyin's position-only linear series. Interpolates correction deltas
+/// and the output matrix, not body positions.
 struct CorrectionSeries<'a, const N: usize = 2> {
     eph: &'a mut Ephemeris,
     samples: VecDeque<CorrectionSample<N>>,
+    corrections: Option<ApparentCorrections<'a>>,
     targets: [i32; N],
 }
 
@@ -139,7 +146,7 @@ impl<'a> CorrectionSeries<'a, 2> {
         seed: JulianDate,
         radius: i32,
     ) -> Result<Self, Error> {
-        Self::for_targets(eph, seed, radius, ECLIPSE_TARGETS)
+        Self::for_targets(eph, seed, radius, ECLIPSE_TARGETS, None)
     }
 }
 
@@ -149,6 +156,7 @@ impl<'a, const N: usize> CorrectionSeries<'a, N> {
         seed: JulianDate,
         radius: i32,
         targets: [i32; N],
+        corrections: Option<ApparentCorrections<'a>>,
     ) -> Result<Self, Error> {
         let mut samples = VecDeque::with_capacity((2 * radius + 1) as usize);
         for i in -radius..=radius {
@@ -156,35 +164,45 @@ impl<'a, const N: usize> CorrectionSeries<'a, N> {
                 eph,
                 seed.add_seconds(f64::from(i) * CORRECTION_STEP_S)?,
                 targets,
+                corrections,
             )?);
         }
         Ok(Self {
             eph,
             samples,
+            corrections,
             targets,
         })
     }
 
     fn at(&mut self, tt: JulianDate) -> Result<[Vector; N], Error> {
+        let (samples, corrections) = (&mut self.samples, self.corrections);
         let required_start = tt.add_seconds(-CORRECTION_STEP_S)?;
         let required_end = tt.add_seconds(CORRECTION_STEP_S)?;
-        while required_start < self.samples[0].tt {
-            let t = self.samples[0].tt.add_seconds(-CORRECTION_STEP_S)?;
-            self.samples
-                .push_front(CorrectionSample::at(self.eph, t, self.targets)?);
+        while required_start < samples[0].tt {
+            let t = samples[0].tt.add_seconds(-CORRECTION_STEP_S)?;
+            samples.push_front(CorrectionSample::at(
+                self.eph,
+                t,
+                self.targets,
+                corrections,
+            )?);
         }
-        while required_end > self.samples.back().expect("initialized samples").tt {
-            let t = self
-                .samples
+        while required_end > samples.back().expect("initialized samples").tt {
+            let t = samples
                 .back()
                 .expect("initialized samples")
                 .tt
                 .add_seconds(CORRECTION_STEP_S)?;
-            self.samples
-                .push_back(CorrectionSample::at(self.eph, t, self.targets)?);
+            samples.push_back(CorrectionSample::at(
+                self.eph,
+                t,
+                self.targets,
+                corrections,
+            )?);
         }
-        let upper = self.samples.partition_point(|sample| sample.tt < tt);
-        let (lo, hi) = (&self.samples[upper - 1], &self.samples[upper]);
+        let upper = samples.partition_point(|sample| sample.tt < tt);
+        let (lo, hi) = (&samples[upper - 1], &samples[upper]);
         // C++'s two-point Lagrange interpolation, evaluated at x=0 after
         // translating both sample epochs to the query.
         let (a, b) = (lo.tt.seconds_since(tt) / DAY, hi.tt.seconds_since(tt) / DAY);
@@ -389,9 +407,15 @@ impl Ephemeris {
         window: Option<EclipseWindow>,
         use_ut1: bool,
         filter: SolarEclipseFilter<'_>,
-        limb: Option<&LunarLimbModel>,
+        models: EclipseModels<'_>,
     ) -> Result<Option<SolarEclipse>, Error> {
-        let mut series = CorrectionSeries::new(self, seed)?;
+        let mut series = match models.corrections {
+            Some(corrections) => {
+                CorrectionSeries::for_targets(self, seed, 4, ECLIPSE_TARGETS, Some(corrections))?
+            }
+            None => CorrectionSeries::new(self, seed)?,
+        };
+        let limb = models.limb;
         let maximum = greatest(seed, |t| axis_distance2(series.at(t)?))?;
         let at_peak = series.shadow(maximum)?;
         let penumbra = if let Some(model) = limb {
@@ -492,7 +516,7 @@ impl Ephemeris {
         ut1: bool,
         direction: EclipseSearchDirection,
         filter: SolarEclipseFilter<'_>,
-        limb: Option<&LunarLimbModel>,
+        models: EclipseModels<'_>,
         mut visit: impl FnMut(SolarEclipse) -> ControlFlow<T>,
     ) -> Result<Option<T>, Error> {
         let (start, end) = (window.start, window.end);
@@ -530,7 +554,7 @@ impl Ephemeris {
                 continue;
             }
             if let Some(event) =
-                self.solve_filtered_solar_seed(seed, Some(window), ut1, filter, limb)?
+                self.solve_filtered_solar_seed(seed, Some(window), ut1, filter, models)?
             {
                 if let ControlFlow::Break(value) = visit(event) {
                     return Ok(Some(value));
@@ -548,16 +572,80 @@ impl Ephemeris {
         ut1: bool,
         direction: EclipseSearchDirection,
         filter: SolarEclipseFilter<'_>,
-        limb: Option<&LunarLimbModel>,
+        models: EclipseModels<'_>,
     ) -> Result<Option<SolarEclipse>, Error> {
         self.visit_global_solar_eclipses(
             EclipseWindow::for_direction(start, end, direction),
             ut1,
             direction,
             filter,
-            limb,
+            models,
             ControlFlow::Break,
         )
+    }
+
+    /// Search with independently selected lunar limb and apparent optics (TT).
+    pub fn search_solar_eclipse_tt_with_models(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        direction: EclipseSearchDirection,
+        filter: SolarEclipseFilter<'_>,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.search_global_solar_eclipse(start, end, false, direction, filter, models)
+    }
+
+    /// List all eclipses in the inclusive interval with the selected models (TT).
+    pub fn search_solar_eclipses_tt_with_models(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        filter: SolarEclipseFilter<'_>,
+        models: EclipseModels<'_>,
+    ) -> Result<Vec<SolarEclipse>, Error> {
+        self.collect_global_solar_eclipses(start, end, false, filter, models)
+    }
+
+    /// Solve one lunation with the selected models (TT).
+    pub fn solve_solar_eclipse_at_tt_with_models(
+        &mut self,
+        near: JulianDate,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.solve_solar_eclipse_near(near, false, models)
+    }
+
+    /// Search with independently selected lunar limb and apparent optics (UT1).
+    pub fn search_solar_eclipse_ut1_with_models(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        direction: EclipseSearchDirection,
+        filter: SolarEclipseFilter<'_>,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.search_global_solar_eclipse(start, end, true, direction, filter, models)
+    }
+
+    /// List all eclipses in the inclusive interval with the selected models (UT1).
+    pub fn search_solar_eclipses_ut1_with_models(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        filter: SolarEclipseFilter<'_>,
+        models: EclipseModels<'_>,
+    ) -> Result<Vec<SolarEclipse>, Error> {
+        self.collect_global_solar_eclipses(start, end, true, filter, models)
+    }
+
+    /// Solve one lunation with the selected models (UT1).
+    pub fn solve_solar_eclipse_at_ut1_with_models(
+        &mut self,
+        near: JulianDate,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.solve_solar_eclipse_near(self.ut1_to_tt(near)?, true, models)
     }
 
     fn collect_global_solar_eclipses(
@@ -566,7 +654,7 @@ impl Ephemeris {
         end: JulianDate,
         ut1: bool,
         filter: SolarEclipseFilter<'_>,
-        limb: Option<&LunarLimbModel>,
+        models: EclipseModels<'_>,
     ) -> Result<Vec<SolarEclipse>, Error> {
         let mut events = Vec::new();
         self.visit_global_solar_eclipses(
@@ -574,7 +662,7 @@ impl Ephemeris {
             ut1,
             EclipseSearchDirection::Next,
             filter,
-            limb,
+            models,
             |event| {
                 events.push(event);
                 ControlFlow::<()>::Continue(())
@@ -628,7 +716,14 @@ impl Ephemeris {
         direction: EclipseSearchDirection,
         filter: SolarEclipseFilter<'_>,
     ) -> Result<Option<SolarEclipse>, Error> {
-        self.search_global_solar_eclipse(start, end, false, direction, filter, None)
+        self.search_global_solar_eclipse(
+            start,
+            end,
+            false,
+            direction,
+            filter,
+            EclipseModels::default(),
+        )
     }
 
     /// As [`Self::search_solar_eclipse_tt_with_filter`], with UT1 input and output.
@@ -639,7 +734,54 @@ impl Ephemeris {
         direction: EclipseSearchDirection,
         filter: SolarEclipseFilter<'_>,
     ) -> Result<Option<SolarEclipse>, Error> {
-        self.search_global_solar_eclipse(start, end, true, direction, filter, None)
+        self.search_global_solar_eclipse(
+            start,
+            end,
+            true,
+            direction,
+            filter,
+            EclipseModels::default(),
+        )
+    }
+
+    /// Global TT search with explicit deflectors and optional Shapiro delay.
+    /// As in the default solver, interpolate the optical deltas, not the
+    /// geometric positions. The candidate filter and root solver are unchanged.
+    pub fn search_solar_eclipse_tt_with_corrections(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        direction: EclipseSearchDirection,
+        filter: SolarEclipseFilter<'_>,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.search_global_solar_eclipse(
+            start,
+            end,
+            false,
+            direction,
+            filter,
+            EclipseModels::with_corrections(corrections)?,
+        )
+    }
+
+    /// As [`Self::search_solar_eclipse_tt_with_corrections`], with UT1 times.
+    pub fn search_solar_eclipse_ut1_with_corrections(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        direction: EclipseSearchDirection,
+        filter: SolarEclipseFilter<'_>,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.search_global_solar_eclipse(
+            start,
+            end,
+            true,
+            direction,
+            filter,
+            EclipseModels::with_corrections(corrections)?,
+        )
     }
 
     /// As [`Self::search_solar_eclipse_tt_with_filter`], using TLL1 to find
@@ -653,7 +795,14 @@ impl Ephemeris {
         filter: SolarEclipseFilter<'_>,
         limb: &LunarLimbModel,
     ) -> Result<Option<SolarEclipse>, Error> {
-        self.search_global_solar_eclipse(start, end, false, direction, filter, Some(limb))
+        self.search_global_solar_eclipse(
+            start,
+            end,
+            false,
+            direction,
+            filter,
+            EclipseModels::with_limb(limb),
+        )
     }
 
     /// As [`Self::search_solar_eclipse_tt_with_limb`], with UT1 input and output.
@@ -665,7 +814,14 @@ impl Ephemeris {
         filter: SolarEclipseFilter<'_>,
         limb: &LunarLimbModel,
     ) -> Result<Option<SolarEclipse>, Error> {
-        self.search_global_solar_eclipse(start, end, true, direction, filter, Some(limb))
+        self.search_global_solar_eclipse(
+            start,
+            end,
+            true,
+            direction,
+            filter,
+            EclipseModels::with_limb(limb),
+        )
     }
 
     /// All global solar eclipses with greatest eclipse in `[start, end]` (TT),
@@ -695,7 +851,7 @@ impl Ephemeris {
         end: JulianDate,
         filter: SolarEclipseFilter<'_>,
     ) -> Result<Vec<SolarEclipse>, Error> {
-        self.collect_global_solar_eclipses(start, end, false, filter, None)
+        self.collect_global_solar_eclipses(start, end, false, filter, EclipseModels::default())
     }
 
     /// As [`Self::search_solar_eclipses_tt_with_filter`], with UT1 input and output.
@@ -705,7 +861,7 @@ impl Ephemeris {
         end: JulianDate,
         filter: SolarEclipseFilter<'_>,
     ) -> Result<Vec<SolarEclipse>, Error> {
-        self.collect_global_solar_eclipses(start, end, true, filter, None)
+        self.collect_global_solar_eclipses(start, end, true, filter, EclipseModels::default())
     }
 
     /// As [`Self::search_solar_eclipses_tt_with_filter`], with TLL1
@@ -717,7 +873,13 @@ impl Ephemeris {
         filter: SolarEclipseFilter<'_>,
         limb: &LunarLimbModel,
     ) -> Result<Vec<SolarEclipse>, Error> {
-        self.collect_global_solar_eclipses(start, end, false, filter, Some(limb))
+        self.collect_global_solar_eclipses(
+            start,
+            end,
+            false,
+            filter,
+            EclipseModels::with_limb(limb),
+        )
     }
 
     /// As [`Self::search_solar_eclipses_tt_with_limb`], with UT1 input and output.
@@ -728,14 +890,14 @@ impl Ephemeris {
         filter: SolarEclipseFilter<'_>,
         limb: &LunarLimbModel,
     ) -> Result<Vec<SolarEclipse>, Error> {
-        self.collect_global_solar_eclipses(start, end, true, filter, Some(limb))
+        self.collect_global_solar_eclipses(start, end, true, filter, EclipseModels::with_limb(limb))
     }
 
     fn solve_solar_eclipse_near(
         &mut self,
         near: JulianDate,
         use_ut1: bool,
-        limb: Option<&LunarLimbModel>,
+        models: EclipseModels<'_>,
     ) -> Result<Option<SolarEclipse>, Error> {
         let k = meeus_index(near);
         if !meeus_filter(k) {
@@ -746,7 +908,7 @@ impl Ephemeris {
             None,
             use_ut1,
             SolarEclipseFilter::default(),
-            limb,
+            models,
         )
     }
 
@@ -757,7 +919,7 @@ impl Ephemeris {
         &mut self,
         near: JulianDate,
     ) -> Result<Option<SolarEclipse>, Error> {
-        self.solve_solar_eclipse_near(near, false, None)
+        self.solve_solar_eclipse_near(near, false, EclipseModels::default())
     }
 
     /// As [`Self::solve_solar_eclipse_at_tt`], with input and output in UT1.
@@ -765,7 +927,30 @@ impl Ephemeris {
         &mut self,
         near: JulianDate,
     ) -> Result<Option<SolarEclipse>, Error> {
-        self.solve_solar_eclipse_near(self.ut1_to_tt(near)?, true, None)
+        self.solve_solar_eclipse_near(self.ut1_to_tt(near)?, true, EclipseModels::default())
+    }
+
+    /// Solve one lunation with the same correction sampling as
+    /// [`Self::search_solar_eclipse_tt_with_corrections`].
+    pub fn solve_solar_eclipse_at_tt_with_corrections(
+        &mut self,
+        near: JulianDate,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.solve_solar_eclipse_near(near, false, EclipseModels::with_corrections(corrections)?)
+    }
+
+    /// As [`Self::solve_solar_eclipse_at_tt_with_corrections`], with UT1 times.
+    pub fn solve_solar_eclipse_at_ut1_with_corrections(
+        &mut self,
+        near: JulianDate,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        self.solve_solar_eclipse_near(
+            self.ut1_to_tt(near)?,
+            true,
+            EclipseModels::with_corrections(corrections)?,
+        )
     }
 
     /// As [`Self::solve_solar_eclipse_at_tt`], using TLL1 for the first and
@@ -777,7 +962,7 @@ impl Ephemeris {
         near: JulianDate,
         limb: &LunarLimbModel,
     ) -> Result<Option<SolarEclipse>, Error> {
-        self.solve_solar_eclipse_near(near, false, Some(limb))
+        self.solve_solar_eclipse_near(near, false, EclipseModels::with_limb(limb))
     }
 
     /// As [`Self::solve_solar_eclipse_at_tt_with_limb`], with UT1 times.
@@ -786,7 +971,7 @@ impl Ephemeris {
         near: JulianDate,
         limb: &LunarLimbModel,
     ) -> Result<Option<SolarEclipse>, Error> {
-        self.solve_solar_eclipse_near(self.ut1_to_tt(near)?, true, Some(limb))
+        self.solve_solar_eclipse_near(self.ut1_to_tt(near)?, true, EclipseModels::with_limb(limb))
     }
 }
 

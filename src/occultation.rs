@@ -16,10 +16,11 @@ pub use visibility::{
 
 use std::f64::consts::{PI, TAU};
 
-use crate::frames::{dot, Vector};
+use crate::eclipse_search::EclipseModels;
+use crate::frames::{cross, dot, Vector};
 use crate::{
-    ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate, LunarLimbModel, StarAstrometry,
-    MOON_MEAN_RADIUS_KM,
+    ApparentCorrections, ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate,
+    LunarLimbModel, StarAstrometry, MOON_MEAN_RADIUS_KM,
 };
 
 const DEG: f64 = PI / 180.0;
@@ -318,6 +319,7 @@ struct Sample {
     radius: f64,
     target_radius: f64,
     separation_acceleration: f64,
+    limb_view: Option<crate::LunarLimbView>,
     directions: [Vector; 2],
     ranges_km: [f64; 2],
 }
@@ -412,6 +414,13 @@ pub(crate) fn sphere(lon: f64, lat: f64, r: f64) -> [f64; 3] {
     let (slat, clat) = lat.sin_cos();
     let (slon, clon) = lon.sin_cos();
     [r * clat * clon, r * clat * slon, r * slat]
+}
+
+fn angular_separation(a: Vector, b: Vector) -> f64 {
+    // Unlike acos(dot), this resolves small angles even when the dot product
+    // rounds to 1. The atan2 quadrant also preserves angles near opposition.
+    let normal = cross(a, b);
+    dot(normal, normal).sqrt().atan2(dot(a, b))
 }
 
 fn minimize(
@@ -601,33 +610,34 @@ fn solve_contact(
 }
 
 impl Ephemeris {
-    fn occultation_sample<const EARTH_ORIGIN: bool>(
+    fn occultation_sample_configured<const EARTH_ORIGIN: bool>(
         &mut self,
         target: Target,
         t: JulianDate,
         observer: Option<GeodeticObserver>,
         place: OccultationPlace,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<Sample, Error> {
-        let [m, s] = self.occultation_places::<false, EARTH_ORIGIN>(
+        let [m, s] = self.occultation_places_configured::<false, EARTH_ORIGIN>(
             target,
             t,
             observer,
             ApparentFrame::TrueEquatorOfDate,
             place,
+            corrections,
         )?;
         let radius_km = target.radius_km();
         if m.range_km <= MOON_MEAN_RADIUS_KM || s.range_km <= radius_km {
             return Err(Error::ObserverOnOrInsideDisc);
         }
-        let separation = dot(sphere(m.lon, m.lat, 1.0), sphere(s.lon, s.lat, 1.0))
-            .clamp(-1.0, 1.0)
-            .acos();
+        let separation = angular_separation(sphere(m.lon, m.lat, 1.0), sphere(s.lon, s.lat, 1.0));
         Ok(Sample {
             t,
             separation,
             radius: (MOON_MEAN_RADIUS_KM / m.range_km).asin(),
             target_radius: (radius_km / s.range_km).asin(),
             separation_acceleration: f64::NAN,
+            limb_view: None,
             directions: [m.direction, s.direction],
             ranges_km: [m.range_km, s.range_km],
         })
@@ -724,8 +734,15 @@ impl Ephemeris {
         options: StarOccultationOptions,
         filter: LunarOccultationFilter,
     ) -> Result<OccultationSearch, Error> {
-        self.search_occultation(Target::Star(star), start, observer, options, filter, None)
-            .map(|s| s.map_event(star_event))
+        self.search_occultation(
+            Target::Star(star),
+            start,
+            observer,
+            options,
+            filter,
+            EclipseModels::default(),
+        )
+        .map(|s| s.map_event(star_event))
     }
 
     /// Filtered planetary counterpart of [`Self::search_lunar_star_occultation_ut1`].
@@ -744,7 +761,54 @@ impl Ephemeris {
             observer,
             options,
             filter,
-            None,
+            EclipseModels::default(),
+        )
+    }
+
+    /// Filtered star occultation with explicit deflectors. The star is
+    /// propagated to reception as usual; Shapiro delay applies only to the
+    /// Moon. `options.place` must be the default apparent place. A non-default
+    /// place is an error, since the explicit corrections replace that choice.
+    pub fn search_lunar_star_occultation_ut1_with_corrections(
+        &mut self,
+        star: StarAstrometry,
+        start: JulianDate,
+        observer: Option<GeodeticObserver>,
+        options: StarOccultationOptions,
+        filter: LunarOccultationFilter,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<OccultationSearch, Error> {
+        self.search_occultation(
+            Target::Star(star),
+            start,
+            observer,
+            options,
+            filter,
+            EclipseModels::with_corrections(corrections)?,
+        )
+        .map(|s| s.map_event(star_event))
+    }
+
+    /// As [`Self::search_lunar_star_occultation_ut1_with_corrections`], for a
+    /// solar-system body. Both bodies use the specified light propagation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_lunar_body_occultation_ut1_with_corrections(
+        &mut self,
+        body_id: i32,
+        target_radius_km: f64,
+        start: JulianDate,
+        observer: Option<GeodeticObserver>,
+        options: BodyOccultationOptions,
+        filter: LunarOccultationFilter,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<BodyOccultationSearch, Error> {
+        self.search_occultation(
+            Target::body(body_id, target_radius_km)?,
+            start,
+            observer,
+            options,
+            filter,
+            EclipseModels::with_corrections(corrections)?,
         )
     }
 
@@ -767,7 +831,7 @@ impl Ephemeris {
             observer,
             options,
             filter,
-            Some(limb),
+            EclipseModels::with_limb(limb),
         )
         .map(|s| s.map_event(star_event))
     }
@@ -791,7 +855,44 @@ impl Ephemeris {
             observer,
             options,
             filter,
-            Some(limb),
+            EclipseModels::with_limb(limb),
+        )
+    }
+
+    /// Search for a stellar occultation using the selected limb and optical
+    /// models. Explicit optics require the default apparent place.
+    pub fn search_lunar_star_occultation_ut1_with_models(
+        &mut self,
+        star: StarAstrometry,
+        start: JulianDate,
+        observer: Option<GeodeticObserver>,
+        options: StarOccultationOptions,
+        filter: LunarOccultationFilter,
+        models: EclipseModels<'_>,
+    ) -> Result<OccultationSearchResult<LunarStarOccultation>, Error> {
+        self.search_occultation(Target::Star(star), start, observer, options, filter, models)
+            .map(|out| out.map_event(star_event))
+    }
+
+    /// Planetary counterpart of the stellar search with independently
+    /// selected limb and optical models.
+    pub fn search_lunar_body_occultation_ut1_with_models(
+        &mut self,
+        body_id: i32,
+        radius_km: f64,
+        start: JulianDate,
+        observer: Option<GeodeticObserver>,
+        options: BodyOccultationOptions,
+        filter: LunarOccultationFilter,
+        models: EclipseModels<'_>,
+    ) -> Result<OccultationSearchResult<LunarBodyOccultation>, Error> {
+        self.search_occultation(
+            Target::body(body_id, radius_km)?,
+            start,
+            observer,
+            options,
+            filter,
+            models,
         )
     }
 
@@ -802,7 +903,7 @@ impl Ephemeris {
         observer: Option<GeodeticObserver>,
         options: StarOccultationOptions,
         filter: LunarOccultationFilter,
-        lunar_limb: Option<&LunarLimbModel>,
+        models: EclipseModels<'_>,
     ) -> Result<BodyOccultationSearch, Error> {
         if let Some(site) = observer {
             site.validate()?;
@@ -811,13 +912,18 @@ impl Ephemeris {
             }
         }
         let place = options.place;
+        let lunar_limb = models.limb;
+        if models.corrections.is_some() && place != OccultationPlace::default() {
+            return Err(Error::InvalidApparentCorrections);
+        }
         let eval_seed = |eph: &mut Self, t| {
-            let [m, mut s] = eph.occultation_places::<true, false>(
+            let [m, mut s] = eph.occultation_places_configured::<true, false>(
                 target,
                 t,
                 None,
                 ApparentFrame::TrueEclipticOfDate,
                 place,
+                models.corrections,
             )?;
             if !m.lon_rate_per_day.is_finite() {
                 return Err(Error::LunarOccultationDidNotConverge);
@@ -878,7 +984,13 @@ impl Ephemeris {
             let [m, s] = eval_seed(self, seed)?;
             if (m.lat - s.lat).abs() <= latitude_gate {
                 let mut evaluate = |eph: &mut Self, t| {
-                    let sample = eph.occultation_sample::<false>(target, t, observer, place)?;
+                    let sample = eph.occultation_sample_configured::<false>(
+                        target,
+                        t,
+                        observer,
+                        place,
+                        models.corrections,
+                    )?;
                     out.evaluation_count += 1;
                     Ok(sample)
                 };
@@ -898,7 +1010,23 @@ impl Ephemeris {
                 };
                 let max = if let Some(model) = lunar_limb {
                     let corrected = self.occultation_limb_sample(max, model)?;
-                    limb::maximize_margin(corrected, max, a, b, model, &mut |t| evaluate(self, t))?
+                    // Coverage lives in TDB, including the retarded sample
+                    // for a planet; a catalog star has no emission epoch.
+                    let center = crate::tt_to_tdb(self.ut1_to_tt(max.t)?, self.tdb_model)?;
+                    let guard = 2.0 * CONTACT_STEP * 86_400.0;
+                    let retarded = if target.is_star() {
+                        0.0
+                    } else {
+                        max.ranges_km[1] * crate::apparent::LIGHT_SECONDS_PER_KM
+                    };
+                    let can_scout = self.eclipse_scout_supports_corrections(models.corrections)
+                        && self.opm_stencil_safe(
+                            center.add_seconds(-guard - retarded)?,
+                            center.add_seconds(guard)?,
+                        );
+                    limb::maximize_margin(corrected, max, a, b, model, can_scout, &mut |t| {
+                        evaluate(self, t)
+                    })?
                 } else {
                     max
                 };
@@ -906,7 +1034,19 @@ impl Ephemeris {
                     let (kind, grazing) =
                         max.kind_and_grazing().ok_or(Error::UndefinedDirection)?;
                     // Taiyin filters before solving the contacts.
-                    let centrality = self.occultation_centrality(target, max.t, place);
+                    let centrality = match models.corrections {
+                        Some(corrections) => {
+                            if self
+                                .corrected_occultation_axis_point(target, max.t, corrections)?
+                                .is_some()
+                            {
+                                OccultationCentrality::Central
+                            } else {
+                                OccultationCentrality::Noncentral
+                            }
+                        }
+                        None => self.occultation_centrality(target, max.t, place),
+                    };
                     if !filter.matches(kind, grazing, centrality) {
                         if options.one_candidate {
                             break;
@@ -1012,6 +1152,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn separation_resolves_nearly_coincident_and_opposite_rays() {
+        let a = [1.0, 0.0, 0.0];
+        assert!((angular_separation(a, [1.0, 1e-10, 0.0]) - 1e-10).abs() < 1e-16);
+        assert!((PI - angular_separation(a, [-1.0, 1e-10, 0.0]) - 1e-10).abs() < 1e-15);
+    }
+
+    #[test]
     fn longitude_wrap_advances_in_both_directions() {
         let t = JulianDate::from_jd(2_451_545.0).unwrap();
         for direction in [-1.0, 1.0] {
@@ -1037,6 +1184,7 @@ mod tests {
                 radius: 0.0026,
                 target_radius: 0.0,
                 separation_acceleration: f64::NAN,
+                limb_view: None,
                 directions: [[0.0; 3]; 2],
                 ranges_km: [0.0; 2],
             })
@@ -1075,6 +1223,7 @@ mod tests {
                 radius: 0.003,
                 target_radius: 0.0004,
                 separation_acceleration: f64::NAN,
+                limb_view: None,
                 directions: [[0.0; 3]; 2],
                 ranges_km: [0.0; 2],
             })

@@ -6,7 +6,8 @@ mod fairhead;
 mod policy;
 mod utc;
 
-pub use eop::{Dut1Sample, EopTable};
+pub(crate) use eop::EarthOrientationMotion;
+pub use eop::{Dut1Sample, EarthOrientationSample, EopTable};
 pub(crate) use policy::UtcPolicy;
 pub use policy::{UtcConversion, UtcEstimateReason, UtcTimeScales, UtcTimeSource};
 pub use utc::{tai_to_tt, tt_to_tai, LeapSeconds, UtcDateTime};

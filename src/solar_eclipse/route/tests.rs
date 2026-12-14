@@ -199,7 +199,7 @@ fn geographic_route_curves_match_cpp() {
                 None,
                 false,
                 Default::default(),
-                None,
+                crate::eclipse_search::EclipseModels::default(),
             )
             .unwrap()
             .unwrap();
@@ -249,7 +249,7 @@ fn geographic_route_curves_match_cpp() {
         }
 
         // Separately isolate geometric differences with the same event epochs.
-        let path = eph.solar_route_curves(reference, samples).unwrap();
+        let path = eph.solar_route_curves(reference, samples, None).unwrap();
         if name == "2023 hybrid" {
             // This route crosses the antimeridian; compare longitudes
             // with a signed angular difference, not raw subtraction.

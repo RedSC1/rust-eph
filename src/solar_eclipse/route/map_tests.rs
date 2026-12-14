@@ -64,6 +64,28 @@ fn assert_core_junctions(core: &SolarEclipsePolygon) {
 #[test]
 #[ignore = "requires DE441 OPM2 and the separately built Taiyin path oracle"]
 fn map_polygons_match_cpp() {
+    compare_map_polygons(None);
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2 and the separately built Taiyin path oracle"]
+fn corrected_map_polygons_match_cpp() {
+    let deflectors = [
+        crate::Deflector::SUN,
+        crate::Deflector {
+            body_id: 5,
+            schwarzschild_radius_km: 2.819e-3,
+            deflection_limit: 1e-9,
+        },
+    ];
+    compare_map_polygons(Some(ApparentCorrections {
+        deflectors: &deflectors,
+        shapiro_delay: true,
+        ..Default::default()
+    }));
+}
+
+fn compare_map_polygons(corrections: Option<ApparentCorrections<'_>>) {
     use SolarEclipseKind::*;
     let cases = [
         ("2024 total", 2_460_409.26, false, 400, Some(Total)),
@@ -100,7 +122,10 @@ fn map_polygons_match_cpp() {
         ("ordinary 2024 new moon", 2_460_439.0, false, 32, None),
     ];
     let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").expect("set DE441_OPM2_SHARD"));
-    let paths = ["sun", "emb", "moon"].map(|name| root.join(format!("{name}.opm2")));
+    let names = ["sun", "emb", "moon", "jupiter"];
+    let paths = names[..3 + usize::from(corrections.is_some())]
+        .iter()
+        .map(|name| root.join(format!("{name}.opm2")));
     let mut eph = Ephemeris::load_opm2_parts(paths, JplRelease::De441).unwrap();
     let mut request = String::new();
     for &(_, seed, ut1, samples, _) in &cases {
@@ -112,6 +137,7 @@ fn map_polygons_match_cpp() {
     )
     .arg(root)
     .arg("--map")
+    .args(corrections.is_some().then_some("--corrections"))
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .spawn()
@@ -138,7 +164,13 @@ fn map_polygons_match_cpp() {
         let flags = summary.next().unwrap().parse::<u32>().unwrap();
         let counts: [usize; 3] = std::array::from_fn(|_| summary.next().unwrap().parse().unwrap());
         let bounds: [f64; 4] = std::array::from_fn(|_| summary.next().unwrap().parse().unwrap());
-        let independent = if ut1 {
+        let independent = if let Some(optics) = corrections {
+            if ut1 {
+                eph.solar_eclipse_map_ut1_with_corrections(seed, samples, optics)
+            } else {
+                eph.solar_eclipse_map_tt_with_corrections(seed, samples, optics)
+            }
+        } else if ut1 {
             eph.solar_eclipse_map_ut1(seed, samples)
         } else {
             eph.solar_eclipse_map_tt(seed, samples)
@@ -173,7 +205,9 @@ fn map_polygons_match_cpp() {
                 p4: p4.unwrap(),
             },
         };
-        let shared = eph.solar_route_map(reference, samples).unwrap();
+        let shared = eph
+            .solar_route_map(reference, samples, corrections)
+            .unwrap();
         for map in [&shared, &independent] {
             if let Some(core) = &map.core {
                 assert_core_junctions(core);

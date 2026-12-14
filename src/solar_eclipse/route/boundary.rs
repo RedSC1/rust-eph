@@ -6,7 +6,10 @@ use super::{path_point_at, rotate_x, shift_days, Frame, SolarEclipsePathPoint};
 use crate::apparent::ECLIPSE_TARGETS;
 use crate::frames::Vector;
 use crate::observer::WGS84_A_M;
-use crate::{ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate, SolarEclipseKind};
+use crate::{
+    ApparentCorrections, ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate,
+    SolarEclipseKind,
+};
 
 const EARTH_KM: f64 = WGS84_A_M / 1000.0;
 const PENUMBRAL_MOON_RATIO: f64 = 0.2725076;
@@ -55,11 +58,21 @@ struct ShadowAxis {
     sun_distance_minus_moon: f64,
 }
 
-fn shadow_axis(eph: &mut Ephemeris, tt: JulianDate) -> Result<ShadowAxis, Error> {
+fn shadow_axis(
+    eph: &mut Ephemeris,
+    tt: JulianDate,
+    corrections: Option<ApparentCorrections<'_>>,
+) -> Result<ShadowAxis, Error> {
     let [moon_id, sun_id] = ECLIPSE_TARGETS;
     let frame = ApparentFrame::TrueEquatorOfDate;
-    let sun = to_spherical(eph.apparent_tt_in_frame(sun_id, tt, frame)?.position_km);
-    let moon = to_spherical(eph.apparent_tt_in_frame(moon_id, tt, frame)?.position_km);
+    let [m, s] = if let Some(corrections) = corrections {
+        eph.eclipse_corrected(tt, frame, ECLIPSE_TARGETS, None, corrections)?
+    } else {
+        let sun = eph.apparent_tt_in_frame(sun_id, tt, frame)?.position_km;
+        let moon = eph.apparent_tt_in_frame(moon_id, tt, frame)?.position_km;
+        [moon, sun]
+    };
+    let (sun, moon) = (to_spherical(s), to_spherical(m));
     let s = to_cartesian(sun);
     let m = to_cartesian(moon);
     let axis = to_spherical([s[0] - m[0], s[1] - m[1], s[2] - m[2]]);
@@ -94,7 +107,13 @@ impl Ephemeris {
         longitude_deg: f64,
         latitude_deg: f64,
     ) -> Result<LocalSolarEclipseBoundary, Error> {
-        self.local_solar_eclipse_boundary(tt, self.tt_to_ut1(tt)?, longitude_deg, latitude_deg)
+        self.local_solar_eclipse_boundary(
+            tt,
+            self.tt_to_ut1(tt)?,
+            longitude_deg,
+            latitude_deg,
+            None,
+        )
     }
 
     /// As [`Self::local_solar_eclipse_boundary_tt`], with the instant supplied in UT1.
@@ -104,7 +123,49 @@ impl Ephemeris {
         longitude_deg: f64,
         latitude_deg: f64,
     ) -> Result<LocalSolarEclipseBoundary, Error> {
-        self.local_solar_eclipse_boundary(self.ut1_to_tt(ut1)?, ut1, longitude_deg, latitude_deg)
+        self.local_solar_eclipse_boundary(
+            self.ut1_to_tt(ut1)?,
+            ut1,
+            longitude_deg,
+            latitude_deg,
+            None,
+        )
+    }
+
+    /// Compute the standalone TT boundary with specified apparent optics.
+    pub fn local_solar_eclipse_boundary_tt_with_corrections(
+        &mut self,
+        tt: JulianDate,
+        longitude_deg: f64,
+        latitude_deg: f64,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<LocalSolarEclipseBoundary, Error> {
+        corrections.validate()?;
+        self.local_solar_eclipse_boundary(
+            tt,
+            self.tt_to_ut1(tt)?,
+            longitude_deg,
+            latitude_deg,
+            Some(corrections),
+        )
+    }
+
+    /// As the TT boundary query, with the instant supplied in UT1.
+    pub fn local_solar_eclipse_boundary_ut1_with_corrections(
+        &mut self,
+        ut1: JulianDate,
+        longitude_deg: f64,
+        latitude_deg: f64,
+        corrections: ApparentCorrections<'_>,
+    ) -> Result<LocalSolarEclipseBoundary, Error> {
+        corrections.validate()?;
+        self.local_solar_eclipse_boundary(
+            self.ut1_to_tt(ut1)?,
+            ut1,
+            longitude_deg,
+            latitude_deg,
+            Some(corrections),
+        )
     }
 
     fn local_solar_eclipse_boundary(
@@ -113,6 +174,7 @@ impl Ephemeris {
         ut1: JulianDate,
         longitude_deg: f64,
         latitude_deg: f64,
+        corrections: Option<ApparentCorrections<'_>>,
     ) -> Result<LocalSolarEclipseBoundary, Error> {
         let site =
             GeodeticObserver::wgs84(longitude_deg * PI / 180.0, latitude_deg * PI / 180.0, 0.0);
@@ -122,7 +184,7 @@ impl Ephemeris {
             pole,
             moon: [x, y, zeta],
             sun_distance_minus_moon: distance,
-        } = shadow_axis(self, tt)?;
+        } = shadow_axis(self, tt, corrections)?;
         let frame = Frame {
             ra_offset,
             pole,
@@ -133,7 +195,8 @@ impl Ephemeris {
             .shadow_axis(axis)
             .map(|(geo, _)| path_point_at(tt, ut1, geo));
         let center_kind = if center_line.is_some() {
-            let circumstances = self.local_solar_eclipse_circumstances(tt, ut1, site)?;
+            let circumstances =
+                self.local_solar_eclipse_circumstances_configured(tt, ut1, site, corrections)?;
             Some(
                 if circumstances.moon_angular_radius_deg >= circumstances.sun_angular_radius_deg {
                     SolarEclipseKind::Total
@@ -145,8 +208,8 @@ impl Ephemeris {
             None
         };
 
-        let before = shadow_axis(self, shift_days(tt, -AXIS_STEP_DAYS)?)?.moon;
-        let after = shadow_axis(self, shift_days(tt, AXIS_STEP_DAYS)?)?.moon;
+        let before = shadow_axis(self, shift_days(tt, -AXIS_STEP_DAYS)?, corrections)?.moon;
+        let after = shadow_axis(self, shift_days(tt, AXIS_STEP_DAYS)?, corrections)?.moon;
         let velocity = std::array::from_fn(|i| (after[i] - before[i]) / (2.0 * AXIS_STEP_DAYS));
         let penumbra = PENUMBRAL_MOON_RATIO + (SUN_RATIO + PENUMBRAL_MOON_RATIO) / distance * zeta;
         let core = UMBRAL_MOON_RATIO - (SUN_RATIO - UMBRAL_MOON_RATIO) / distance * zeta;

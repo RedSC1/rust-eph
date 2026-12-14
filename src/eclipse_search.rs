@@ -1,6 +1,43 @@
 use std::ops::RangeInclusive;
 
-use crate::JulianDate;
+use crate::{ApparentCorrections, Error, JulianDate, LunarLimbModel};
+
+/// Optional lunar terrain and apparent-place corrections for an event
+/// query. Both are borrowed for the duration of the call.
+#[derive(Clone, Copy, Default)]
+pub struct EclipseModels<'a> {
+    pub(crate) limb: Option<&'a LunarLimbModel>,
+    pub(crate) corrections: Option<ApparentCorrections<'a>>,
+}
+
+impl<'a> EclipseModels<'a> {
+    /// Use a TLL1 profile and the ordinary apparent-place calculation.
+    pub fn with_limb(limb: &'a LunarLimbModel) -> Self {
+        Self {
+            limb: Some(limb),
+            corrections: None,
+        }
+    }
+
+    /// Use the specified optics and a circular limb.
+    pub fn with_corrections(corrections: ApparentCorrections<'a>) -> Result<Self, Error> {
+        corrections.validate()?;
+        Ok(Self {
+            limb: None,
+            corrections: Some(corrections),
+        })
+    }
+
+    /// Apply both a TLL1 profile and the specified optics.
+    pub fn with_limb_and_corrections(
+        limb: &'a LunarLimbModel,
+        corrections: ApparentCorrections<'a>,
+    ) -> Result<Self, Error> {
+        let mut models = Self::with_corrections(corrections)?;
+        models.limb = Some(limb);
+        Ok(models)
+    }
+}
 
 /// Scan a bounded, chronologically ordered window from its early or late end.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -23,35 +23,36 @@ pub(super) fn propose(
     site: &Site,
     limb: &LunarLimbModel,
     time: JulianDate,
-    fine: &mut scout::Grid,
+    fine: &mut scout::Grid<'_>,
 ) -> Result<Option<(Hit, usize)>, Error> {
     let radii = limb.radius_bounds_km();
     if radii[0] <= 0.0 || !radii[1].is_finite() {
         return Ok(None);
     }
+    let coarse = scout::Grid::for_shells(time, fine.corrections);
     Scout {
         eph,
         site,
         limb,
         fine,
-        coarse: scout::Grid::for_shells(time),
+        coarse,
         radii,
         pa_step: limb.position_angle_step_deg(),
     }
     .propose(time)
 }
 
-struct Scout<'a, 'g> {
+struct Scout<'a, 'g, 'c> {
     eph: &'a mut Ephemeris,
     site: &'a Site,
     limb: &'a LunarLimbModel,
-    fine: &'g mut scout::Grid,
-    coarse: scout::ShellGrid,
+    fine: &'g mut scout::Grid<'c>,
+    coarse: scout::ShellGrid<'c>,
     radii: [f64; 2],
     pa_step: f64,
 }
 
-impl Scout<'_, '_> {
+impl Scout<'_, '_, '_> {
     fn sample(&mut self, t: JulianDate) -> Result<Sample, Error> {
         self.fine.sample(self.eph, self.site, t, self.limb)
     }

@@ -190,6 +190,10 @@ impl LunarLimbModel {
     pub(crate) fn position_angle_step_deg(&self) -> f64 {
         self.angle.step
     }
+
+    pub(crate) fn grid_steps_deg(&self) -> [f64; 3] {
+        [self.lon.step, self.lat.step, self.angle.step]
+    }
 }
 
 fn wrap_deg(x: f64) -> f64 {

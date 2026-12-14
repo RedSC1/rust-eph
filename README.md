@@ -349,10 +349,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   in the rounded historical spline. No alternate model is selected if a
   conversion fails, or if the reception or emission epoch is outside the BSP.
 
+### Output frames and velocities
+
+`ApparentFrame` supports ICRF, true equator/ecliptic of date, mean
+equator/ecliptic of date, J2000 mean equator/ecliptic, and CIRS. The
+position selector also works for stars, sites, and TKC1 targets. In mean
+frames, the selected precession model supplies the mean equator and
+obliquity; changing nutation does not change the axes. J2000 frames
+evaluate that model at J2000 TT, not at the reception date. CIRS uses
+the selected pole and CIO without an observed dX/dY correction.
+
+```rust
+use rust_eph::ApparentFrame;
+
+let frame = ApparentFrame::MeanEclipticOfDate;
+let moon = eph.apparent_tt_in_frame(301, tt, frame)?;
+let state = eph.apparent_state_in_frame_tt(301, tt, frame)?; // km and km/s
+let rotation = eph.apparent_frame_matrix_tt(tt, frame); // ICRF to frame, row-major
+```
+
+Changing axes does not change the physical corrections. The native
+Cartesian velocity includes the motion of date-dependent axes; the
+fixed ICRF and J2000 frames add no frame-rotation velocity. Use
+`apparent_state_from_body_tt_in_frame_with_corrections` to specify a body
+observer or non-default relativistic corrections. The matrix-only API
+does not evaluate a planetary ephemeris.
+
 ### Optional time and apparent-position corrections
 
 ```rust
-use rust_eph::{ApparentCorrections, ApparentFrame, Deflector, TdbModel};
+use rust_eph::{ApparentCorrections, ApparentFrame, DeflectionModel, Deflector, TdbModel};
 
 eph.set_tdb_model(TdbModel::SofaFull); // full geocentric Fairhead series
 let tdb = rust_eph::tt_to_tdb(tt, TdbModel::SofaFull)?;
@@ -366,19 +392,125 @@ let deflectors = [
         deflection_limit: 1e-9,
     },
 ];
-let moon = eph.apparent_tt_with_corrections(
-    301, tt, ApparentFrame::TrueEquatorOfDate,
-    ApparentCorrections { deflectors: &deflectors, shapiro_delay: true },
-)?;
+let corrections = ApparentCorrections {
+    deflectors: &deflectors, shapiro_delay: true, ..Default::default()
+};
+let moon = eph.apparent_tt_with_corrections(301, tt, ApparentFrame::TrueEquatorOfDate, corrections)?;
+let moon_icrf = eph.apparent_state_tt_with_corrections(301, tt, corrections)?; // km and km/s
+let (moon_ecliptic, longitude_rate) =
+    eph.apparent_ecliptic_tt_with_longitude_rate_and_corrections(301, tt, corrections)?;
 ```
 
 `SofaFull` is the full geocentric series, not a numerical time ephemeris or
 a site-dependent TT/TDB model. The instance setting also applies to
 TT-to-TDB conversion inside queries. The deflector list is per call, is
 applied in order, and requires coverage for each active body; no model is
-substituted on failure. The correction-enabled calls return positions only
-and do not change the algorithms or correction settings of event searches
-or analytical rates. They also support body observers and topocentric sites.
+substituted on failure. For Earth-center or other body-center observers,
+the explicit speed calls also propagate the analytic light-time, deflection
+and aberration derivatives. The ecliptic rate is in radians per day and uses
+the same moving-frame matrix derivative as the existing rate API. Use
+`observed_motion_at` or `observed_motion_utc` for a site. The default rate
+and event-search APIs retain their original algorithms and corrections.
+
+Opt in to Taiyin's solar-disc deflection with
+`corrections.with_deflection_model(DeflectionModel::SolarDisk)`. The
+default `Erfa` model remains point-mass. Solar-disc deflection uses the
+same 696,000 km optical-model radius and enclosed-mass prescription as
+Taiyin C++; it does not change the Sun's disc radius in visibility or
+eclipse calculations, and does not switch Shapiro delay on. Deflectors
+with other Schwarzschild radii still use point-mass deflection. The
+model affects the computed ray only; it does not decide whether a
+source is visible through the Sun.
+
+For Cartesian acceleration (km/s²), use
+`eph.apparent_kinematics_tt(301, tt, frame, corrections)?`,
+`apparent_kinematics_from_body_tt`, or `topocentric_kinematics_at` with
+explicit UT1 and TT. Light time and optional Shapiro delay are
+differentiated analytically. As in Taiyin C++, the deflection and
+aberration second derivatives use the local constant-acceleration
+stencil at ±8.64 s. It does not sample the ephemeris at those two offsets.
+Moving axes also include both matrix derivatives. Missing accelerations
+are errors, not a request to estimate a custom orbit's derivatives.
+
+For global eclipses, opt in to the same corrections per call:
+
+```rust
+use rust_eph::{EclipseSearchDirection, SolarEclipseFilter};
+
+let next_solar = eph.search_solar_eclipse_tt_with_corrections(
+    start_tt, end_tt, EclipseSearchDirection::Next, SolarEclipseFilter::default(), corrections,
+)?;
+let lunar = eph.solve_lunar_eclipse_at_tt_with_corrections(near_tt, corrections)?;
+```
+
+Both events have TT and UT1 search and single-lunation methods with
+`_with_corrections`. As in Taiyin C++, the solar search interpolates only
+the optical deltas and the output matrix between three-hour samples;
+geometric positions are still evaluated at every trial epoch. The lunar
+search uses direct apparent-position samples. Candidate selection, lunar
+contact fitting and root solvers are unchanged. This option does not change
+lunar or solar radii. Missing required ephemeris coverage is an error;
+there is no retry with fewer corrections.
+
+For an identified solar eclipse, use
+`solve_local_solar_eclipse_tt_with_corrections(near_tt, site, corrections)`
+or the UT1 equivalent. For a date range, use
+`search_next_local_solar_eclipse_tt_with_corrections(start_tt, end_tt, site, visibility, corrections)`
+(also available in UT1). The seed stages use geocentric rays; maximum,
+contacts, and unrefracted upper-limb horizon crossings use the station's
+barycentric reception state. For circular-limb contacts the local solver
+uses a correction window centered on the refined maximum to seed the
+contacts before solving with exact station rays. With explicit optics it uses the precise
+horizon solver. The instantaneous solar circumstances, boundary, and
+shadow queries, sampled path and closed map all offer TT and UT1
+`_with_corrections` variants.
+
+Use `search_next_local_lunar_eclipse_ut1_with_corrections` (or the TT
+equivalent) to apply the same optics to the global event and the local
+Moon directions and horizon crossings. The
+`local_lunar_eclipse_visibility_ut1_with_corrections` projection takes
+an already-solved event and leaves its contact times unchanged.
+
+For lunar occultations, use `search_lunar_star_occultation_ut1_with_corrections` or
+`search_lunar_body_occultation_ut1_with_corrections` with the default
+apparent place in the search options. Pass `None` for a geocentric search
+or `Some(site)` for a local search. A catalog star receives the configured
+deflection but no extra light-time or Shapiro term. The star and planet
+`*_occultation_visibility_ut1_with_corrections` queries use those optics for
+horizontal directions and visible/dark windows without changing contact times.
+The `*_occultation_where_ut1_with_corrections` and
+`*_occultation_ground_track_ut1_with_corrections` methods also apply the
+optics to the center line and both limits. Call `visible_region_polygon()`
+on the track to stitch those same limits; the footprint remains circular
+as in Taiyin C++.
+
+To combine TLL1 and explicit optics, pass the same model selection to the
+`_with_models` eclipse or occultation solvers. Both choices are per-call:
+
+```rust
+use rust_eph::{EclipseModels, LunarLimbModel};
+
+let limb = LunarLimbModel::load_tll1("kaguya_lalt_16ppd.tll1")?;
+let models = EclipseModels::with_limb_and_corrections(&limb, corrections)?;
+let result = eph.solve_local_solar_eclipse_tt_with_models(near_tt, site, models)?;
+```
+
+TLL1 occultations search neighboring peaks of the modeled limb separately
+when lunar position angle changes rapidly. On a continuous OPM2 window the
+search may shortlist peaks with interpolated smooth geometry, checked at
+withheld epochs. The terrain grid is not fitted. Finalists and contacts use
+exact ephemeris samples. If the shortlist cannot be verified, the full scan
+uses the same source and models.
+
+The external acceleration regression can be reproduced with a built
+Taiyin C++ static library and the DE441 OPM2 shard:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" -I "$TAIYIN_SRC/src" \
+    tests/apparent_acceleration_oracle.cpp "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rusteph-acceleration
+APPARENT_ACCELERATION_ORACLE=/tmp/rusteph-acceleration DE441_OPM2_SHARD=/path/to/de441-opm2 \
+    cargo test --release --test apparent_acceleration -- --include-ignored --nocapture
+```
 
 For direct horizontal positions, use
 `eph.horizontal_at_with_refraction(target, ut1, tt, site, model)?` or call
@@ -455,8 +587,12 @@ fn main() -> Result<(), rust_eph::Error> {
 - UT1 conversions use Bulletin A DUT1 only. `eop.dut1(utc, &leaps)` reports
   whether any contributing row is predicted. Interpolation uses continuous
   UT1−TAI between adjacent daily records, including on leap-second days.
-  Missing days, uncovered dates and expired leap data are errors. Polar
-  motion, LOD and celestial pole offsets are not applied by this table.
+  Missing days, uncovered dates and expired leap data are errors.
+  `eop.earth_orientation(utc, &leaps)` also exposes polar motion, LOD and
+  celestial pole offsets. It uses Bulletin A polar motion and LOD, and
+  the Bulletin B dX/dY pair when present (otherwise Bulletin A), as indexed
+  in the [USNO format specification](https://maia.usno.navy.mil/ser7/readme.finals2000A).
+  The DUT1-only APIs still work where the additional columns are blank.
 - The existing `Ephemeris::*_ut1` calls still use their historical ΔT model
   when they need TT. To use your loaded data, pass `tt` to a `_tt` method or
   both `ut1` and `tt` to an explicit-pair call such as `horizontal_at`.
@@ -581,13 +717,37 @@ let corrected = GeodeticObserver {
 let horizon = eph.horizontal_at(301, ut1, tt, corrected)?;
 ```
 
-The sample values illustrate units only. For real corrections supply the
-sample for the query epoch. `GeodeticObserver::wgs84` uses zero corrections
-intentionally; the library does not fetch, interpolate, or substitute EOP,
-apply observed celestial-pole offsets, or differentiate polar motion. Site
-velocity uses the instantaneous spin rate. Earth orientation still follows
-the selected precession/nutation pair. Invalid input, missing SPK data, or
-failed light-time iteration returns an error, with no geocentric fallback.
+The sample values illustrate units only. The existing snapshot APIs shown
+above do not read the attached EOP tables. For rates or table-backed station
+motion, use the explicit APIs below.
+
+### Station motion and observed rates
+
+```rust
+use rust_eph::{ApparentCorrections, ObservedOptions, Refraction};
+
+let opts = ObservedOptions {
+    apparent: ApparentCorrections::default(),
+    refraction: Refraction::Bennett { pressure_hpa: 1010.0, temperature_c: 10.0 },
+};
+let observed = eph.observed_motion_at(301, ut1, tt, site, opts)?;
+println!("{:?} rad/day", observed.refracted_rates.altitude_rad_per_day);
+
+// Requires the leap and full EOP tables attached with set_utc_tables().
+let precise = eph.observed_motion_utc(301, utc, site, opts)?;
+let station = eph.station_motion_utc(utc, site)?; // ICRF km, km/s, km/s²
+```
+
+The rates include site motion, light time, the selected deflection and
+Shapiro options, and aberration. Refraction affects only altitude and its
+rate. Angular rates are undefined at zenith/nadir and are then `None`.
+For UTC station motion, polar motion, LOD and dX/dY come from the loaded
+table and are not combined with manually supplied station corrections.
+Queries with missing EOP fields or coverage fail even if the instance's
+UTC estimate policy is enabled. The geodetic horizon projection follows
+Taiyin's true-equator convention; the observed celestial pole correction
+is applied to the station transform, not to the public equator of date.
+These API additions do not change the snapshot or event-search paths.
 
 ## Rise, set and meridian transit
 

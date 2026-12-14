@@ -320,7 +320,7 @@ impl Ephemeris {
         options: HorizonOptions,
     ) -> Result<RiseSetOutcome, Error> {
         self.search_rise_set_with_samples_ut1(
-            target, start, end, observer, direction, options, true, None,
+            target, start, end, observer, direction, options, true, None, None,
         )
     }
 
@@ -333,6 +333,7 @@ impl Ephemeris {
         observer: GeodeticObserver,
         options: HorizonOptions,
         mode: crate::VisibilitySearchMode,
+        corrections: Option<crate::ApparentCorrections<'_>>,
     ) -> Result<[RiseSetOutcome; 2], Error> {
         let mut samples = Vec::new();
         let mut solve = |direction| {
@@ -345,6 +346,7 @@ impl Ephemeris {
                 options,
                 false,
                 (mode == crate::VisibilitySearchMode::Fast).then_some(&mut samples),
+                corrections,
             )
         };
         Ok([solve(RiseSet::Rise)?, solve(RiseSet::Set)?])
@@ -361,6 +363,7 @@ impl Ephemeris {
         options: HorizonOptions,
         allow_daily_prediction: bool,
         mut samples: Option<&mut Vec<(JulianDate, f64)>>,
+        corrections: Option<crate::ApparentCorrections<'_>>,
     ) -> Result<RiseSetOutcome, Error> {
         let threshold = options.geometric_threshold()?;
         let bracket = if allow_daily_prediction {
@@ -376,7 +379,7 @@ impl Ephemeris {
                     return Ok(*f);
                 }
             }
-            let center = self.horizontal_ut1(target, ut1, observer)?;
+            let center = self.horizontal_ut1_configured(target, ut1, observer, corrections)?;
             let f = options.geometric_limb(center)? - threshold;
             if let Some(cache) = samples.as_deref_mut() {
                 if cache.len() < 128 {
@@ -396,7 +399,7 @@ impl Ephemeris {
             None => search_crossing(start, end, direction, &mut altitude)?,
         };
         let event_at = |eph: &mut Self, ut1| -> Result<HorizonEvent, Error> {
-            let center = eph.horizontal_ut1(target, ut1, observer)?;
+            let center = eph.horizontal_ut1_configured(target, ut1, observer, corrections)?;
             let geometric = options.geometric_limb(center)?;
             // Roundoff near the lowest supported refracted horizon is not a
             // reason to switch refraction off at the reported result.
@@ -654,7 +657,7 @@ fn extremum(
 }
 
 #[derive(Debug, PartialEq)]
-enum Crossing {
+pub(crate) enum Crossing {
     Found(JulianDate),
     Above,
     Below,
@@ -662,7 +665,7 @@ enum Crossing {
     OtherDirection,
 }
 
-fn search_crossing(
+pub(crate) fn search_crossing(
     start: JulianDate,
     end: JulianDate,
     direction: RiseSet,
