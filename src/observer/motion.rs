@@ -6,7 +6,7 @@ use crate::frames::{cross, Matrix};
 use crate::time::EarthOrientationMotion;
 use crate::{
     iers, ApparentCorrections, EarthOrientationSample, NutationModel, PrecessionModel, Refraction,
-    StarAstrometry, StarMotionOptions, UtcDateTime,
+    StarAstrometry, StarMotionOptions, StarTarget, UtcDateTime,
 };
 
 const H: f64 = 0.001; // Taiyin's coordinate transform derivative step, in days.
@@ -41,6 +41,13 @@ pub struct ObservedMotion {
 pub struct ObservedOptions<'a> {
     pub apparent: ApparentCorrections<'a>,
     pub refraction: Refraction,
+}
+
+struct HorizonProjection {
+    equator: Matrix,
+    equator_rate: Matrix,
+    gast: f64,
+    sidereal_rate: f64,
 }
 
 impl Default for ObservedOptions<'_> {
@@ -80,6 +87,33 @@ impl Ephemeris {
         refraction: Refraction,
     ) -> Result<ObservedMotion, Error> {
         self.star_observed_motion_at(star, ut1, self.ut1_to_tt(ut1)?, site, options, refraction)
+    }
+
+    /// Fixed stars with one observer, epoch, and output-frame transform.
+    /// Unknown names are reported at their input indices.
+    pub fn star_observed_motions_ut1(
+        &mut self,
+        stars: &[StarTarget<'_>],
+        ut1: JulianDate,
+        site: GeodeticObserver,
+        options: StarMotionOptions,
+        refraction: Refraction,
+    ) -> Result<Vec<Result<ObservedMotion, Error>>, Error> {
+        if stars.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tt = self.ut1_to_tt(ut1)?;
+        refraction.validate()?;
+        let offset = self.simple_observer_station(ut1, tt, site)?;
+        let projection = self.horizon_projection(ut1, tt)?;
+        Ok(stars
+            .iter()
+            .map(|&star| {
+                let state =
+                    self.star_icrf_motion(star.resolve(self)?, tt, Some(offset), options)?;
+                projection.project(site, state, 0.0, refraction, None)
+            })
+            .collect())
     }
 
     pub(crate) fn simple_observer_station(
@@ -177,6 +211,62 @@ impl Ephemeris {
     ) -> Result<ObservedMotion, Error> {
         let (ut1, tt, eop) = self.precise_observer_time(utc)?;
         self.observed_motion(target, ut1, tt, site, opts, Some(&eop))
+    }
+
+    /// Same-site batch; resolve the common UT1 and prepare the station once.
+    pub fn observed_motions_ut1(
+        &mut self,
+        targets: &[i32],
+        ut1: JulianDate,
+        site: GeodeticObserver,
+        opts: ObservedOptions<'_>,
+    ) -> Result<Vec<Result<ObservedMotion, Error>>, Error> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.observed_motions(targets, ut1, self.ut1_to_tt(ut1)?, site, opts, None)
+    }
+
+    /// Same-site UTC batch. Requires full EOP, just like the scalar call.
+    pub fn observed_motions_utc(
+        &mut self,
+        targets: &[i32],
+        utc: UtcDateTime,
+        site: GeodeticObserver,
+        opts: ObservedOptions<'_>,
+    ) -> Result<Vec<Result<ObservedMotion, Error>>, Error> {
+        let (ut1, tt, eop) = self.precise_observer_time(utc)?;
+        self.observed_motions(targets, ut1, tt, site, opts, Some(&eop))
+    }
+
+    fn observed_motions(
+        &mut self,
+        targets: &[i32],
+        ut1: JulianDate,
+        tt: JulianDate,
+        site: GeodeticObserver,
+        opts: ObservedOptions<'_>,
+        eop: Option<&EarthOrientationMotion>,
+    ) -> Result<Vec<Result<ObservedMotion, Error>>, Error> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        opts.refraction.validate()?;
+        let station = self.observation_station(ut1, tt, site, eop)?;
+        let projection = self.horizon_projection(ut1, tt)?;
+        Ok(targets
+            .iter()
+            .map(|&target| {
+                let (apparent, delay) = self.corrected_observer_motion(
+                    target,
+                    EARTH,
+                    tt,
+                    Some((station.icrf, station.acceleration_km_s2)),
+                    opts.apparent,
+                )?;
+                projection.project(site, apparent, delay, opts.refraction, eop)
+            })
+            .collect())
     }
 
     fn observation_station(
@@ -341,6 +431,15 @@ impl Ephemeris {
         refraction: Refraction,
         eop: Option<&EarthOrientationMotion>,
     ) -> Result<ObservedMotion, Error> {
+        self.horizon_projection(ut1, tt)?
+            .project(site, apparent, delay, refraction, eop)
+    }
+
+    fn horizon_projection(
+        &mut self,
+        ut1: JulianDate,
+        tt: JulianDate,
+    ) -> Result<HorizonProjection, Error> {
         let mut equator = |dt: f64| -> Result<(Matrix, f64), Error> {
             let r = self.of_date_rotations(tt.add_seconds(dt * DAY_SECONDS)?);
             Ok((
@@ -351,21 +450,38 @@ impl Ephemeris {
         let (before, g0) = equator(-H)?;
         let (after, g1) = equator(H)?;
         let (at, gast) = equator(0.0)?;
-        let m1: Matrix = std::array::from_fn(|i| d1(before[i], after[i]));
-        let p = apply(at, apparent.position_km);
-        let v = plus(
-            times(apply(at, apparent.velocity_km_s), DAY_SECONDS),
-            apply(m1, apparent.position_km),
-        );
         // The observed-place projection follows Taiyin's true-equator,
         // geodetic longitude/latitude horizon convention even in UTC mode.
         let sidereal_rate = ERA_RATE_RAD_S * DAY_SECONDS
             + ((g1 - g0 + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI) / (2.0 * H);
+        Ok(HorizonProjection {
+            equator: at,
+            equator_rate: std::array::from_fn(|i| d1(before[i], after[i])),
+            gast,
+            sidereal_rate,
+        })
+    }
+}
+
+impl HorizonProjection {
+    fn project(
+        &self,
+        site: GeodeticObserver,
+        apparent: State,
+        delay: f64,
+        refraction: Refraction,
+        eop: Option<&EarthOrientationMotion>,
+    ) -> Result<ObservedMotion, Error> {
+        let p = apply(self.equator, apparent.position_km);
+        let v = plus(
+            times(apply(self.equator, apparent.velocity_km_s), DAY_SECONDS),
+            apply(self.equator_rate, apparent.position_km),
+        );
         let (horizontal, rates) = project(
             p,
             v,
-            gast + site.longitude_rad,
-            sidereal_rate,
+            self.gast + site.longitude_rad,
+            self.sidereal_rate,
             site.latitude_rad,
             delay,
         )?;

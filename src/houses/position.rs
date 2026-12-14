@@ -85,13 +85,17 @@ pub(super) fn geometric(
     system: HouseSystem,
     longitude: f64,
     beta: f64,
-) -> Option<HousePosition> {
+    options: HousePositionOptions,
+) -> Option<GeometricHousePosition> {
     use HouseSystem::*;
     let (sl, cl) = unsigned(longitude).sin_cos();
     let (se, ce) = g.eps.sin_cos();
     if system == Morinus {
         let grid_ra = sl.atan2(ce * cl);
-        return Some(make_position(9.0 + signed(grid_ra - g.armc) / FRAC_PI_6));
+        return Some(GeometricHousePosition {
+            position: make_position(9.0 + signed(grid_ra - g.armc) / FRAC_PI_6),
+            used_koch_approximation: false,
+        });
     }
 
     let (sb, cb) = beta.sin_cos();
@@ -102,6 +106,7 @@ pub(super) fn geometric(
     let (x, y) = (ex * ca + ey * sa, ey * ca - ex * sa);
     let rho = x.hypot(y);
     let east = y.atan2(x);
+    let mut used_koch_approximation = false;
     let sectors = match system {
         Campanus | Regiomontanus => {
             let up = cf * x + sf * z;
@@ -125,8 +130,24 @@ pub(super) fn geometric(
                 PolichPage => polich_page(x, y, z, cf, sf),
                 Placidus => semi_arc_sectors(east, semidiurnal(-(sf * z) / (cf * rho))?),
                 Koch => {
-                    let target_arc = semidiurnal(-(sf * z) / (cf * rho))?;
-                    let mc_arc = semidiurnal(-sf * sa * se / (cf * ce))?;
+                    let target_cosine = -(sf * z) / (cf * rho);
+                    let mc_cosine = -sf * sa * se / (cf * ce);
+                    let (target_arc, mc_arc) =
+                        match (semidiurnal(target_cosine), semidiurnal(mc_cosine)) {
+                            (Some(target), Some(mc)) => (target, mc),
+                            (target, mc)
+                                if options.allow_koch_approximation
+                                    && target_cosine.is_finite()
+                                    && mc_cosine.is_finite() =>
+                            {
+                                used_koch_approximation = true;
+                                (
+                                    target.unwrap_or_else(|| target_cosine.clamp(-1.0, 1.0).acos()),
+                                    mc.unwrap_or_else(|| mc_cosine.clamp(-1.0, 1.0).acos()),
+                                )
+                            }
+                            _ => return None,
+                        };
                     let hour = if y.abs() > SMALL * rho {
                         east
                     } else if x >= 0.0 {
@@ -149,5 +170,8 @@ pub(super) fn geometric(
         }
         _ => return None,
     };
-    sectors.is_finite().then(|| make_position(sectors))
+    sectors.is_finite().then(|| GeometricHousePosition {
+        position: make_position(sectors),
+        used_koch_approximation,
+    })
 }

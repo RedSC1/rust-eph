@@ -3,7 +3,10 @@
 use std::f64::consts::PI;
 
 use crate::apparent::direction;
+use crate::body_id::{EARTH, MOON};
 use crate::frames::{cross, dot};
+use crate::observer::WGS84_A_M;
+use crate::time::tdb_from_tt;
 use crate::{Ephemeris, Error, JulianDate};
 
 const SUN: i32 = 10;
@@ -19,6 +22,9 @@ pub struct BodyPhenomena {
     pub solar_elongation_rad: f64,
     /// Angular diameter for the caller's spherical radius, in radians.
     pub apparent_diameter_rad: f64,
+    /// Equatorial horizontal parallax from the instantaneous geocentric
+    /// distance, not the retarded apparent range. Only provided for the Moon.
+    pub horizontal_parallax_rad: Option<f64>,
 }
 
 pub(crate) fn angle_between(a: [f64; 3], b: [f64; 3]) -> Result<f64, Error> {
@@ -50,6 +56,23 @@ fn diameter(radius_km: f64, range_km: f64) -> Result<f64, Error> {
 }
 
 impl Ephemeris {
+    /// Equatorial horizontal parallax of the Moon, in radians.
+    /// Uses only the simultaneous Earth–Moon vector and WGS84 equatorial radius.
+    pub fn lunar_horizontal_parallax_tt(&mut self, tt: JulianDate) -> Result<f64, Error> {
+        let moon = self.state_at_epoch(MOON, EARTH, tdb_from_tt(tt, self.tdb_model))?;
+        let (_, range_km) = direction(moon.position_km)?;
+        let sin_parallax = (WGS84_A_M / 1000.0) / range_km;
+        if sin_parallax > 1.0 {
+            return Err(Error::ObserverOnOrInsideDisc);
+        }
+        Ok(sin_parallax.asin())
+    }
+
+    /// Same parallax at UT1, using this instance's ΔT policy.
+    pub fn lunar_horizontal_parallax_ut1(&mut self, ut1: JulianDate) -> Result<f64, Error> {
+        self.lunar_horizontal_parallax_tt(self.ut1_to_tt(ut1)?)
+    }
+
     /// Geocentric phase, illuminated fraction, solar elongation and diameter
     /// at the supplied TT. The radius is explicitly supplied in kilometers;
     /// it changes only the diameter. The target is a NAIF ID, not a planet
@@ -85,6 +108,11 @@ impl Ephemeris {
             illuminated_fraction,
             solar_elongation_rad,
             apparent_diameter_rad,
+            horizontal_parallax_rad: if target == MOON {
+                Some(self.lunar_horizontal_parallax_tt(tt)?)
+            } else {
+                None
+            },
         })
     }
 

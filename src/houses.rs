@@ -198,13 +198,31 @@ impl HouseGeometry {
         longitude_rad: f64,
         latitude_rad: f64,
     ) -> Result<HousePosition, Error> {
+        self.geometric_position_with_options(
+            system,
+            longitude_rad,
+            latitude_rad,
+            HousePositionOptions::default(),
+        )
+        .map(|result| result.position)
+    }
+
+    /// Allows the Koch horizon-tangency limit only when explicitly requested.
+    /// Undefined geometry still returns an error; no house system is substituted.
+    pub fn geometric_position_with_options(
+        self,
+        system: HouseSystem,
+        longitude_rad: f64,
+        latitude_rad: f64,
+        options: HousePositionOptions,
+    ) -> Result<GeometricHousePosition, Error> {
         if !longitude_rad.is_finite() || !(-FRAC_PI_2..=FRAC_PI_2).contains(&latitude_rad) {
             return Err(Error::InvalidHouseInput);
         }
         if !system.supports_geometric_position() {
             return Err(Error::UnsupportedGeometricHouse(system));
         }
-        position::geometric(self, system, longitude_rad, latitude_rad)
+        position::geometric(self, system, longitude_rad, latitude_rad, options)
             .ok_or(Error::UndefinedHouse(system))
     }
 
@@ -220,6 +238,17 @@ impl HouseGeometry {
         }
         Some((asc, mc))
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HousePositionOptions {
+    pub allow_koch_approximation: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeometricHousePosition {
+    pub position: HousePosition,
+    pub used_koch_approximation: bool,
 }
 
 impl Ephemeris {

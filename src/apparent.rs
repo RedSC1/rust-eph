@@ -2,6 +2,8 @@ use crate::body_id::{EARTH, MOON, SSB};
 use crate::time::{tdb_from_tt, Epoch};
 use crate::{ApparentFrame, Ephemeris, Error, JulianDate, State};
 
+mod batch;
+mod barycenter;
 mod eclipse_state;
 mod kinematics;
 mod longitude_rate;
@@ -10,6 +12,7 @@ mod relativity;
 mod small_body;
 
 pub(crate) use crate::body_id::SUN;
+pub use barycenter::PlanetResolution;
 pub(crate) use kinematics::Motion;
 pub use relativity::{
     ApparentCorrections, ApparentKinematics, DeflectionModel, Deflector, PositionMode,
@@ -537,7 +540,7 @@ impl Ephemeris {
         validate_apparent_body_observer(target, observer)?;
         self.apparent_cartesian_from(
             observer,
-            tt,
+            (tt, tdb_from_tt(tt, self.tdb_model)),
             frame,
             offset,
             target == SUN,
@@ -556,10 +559,29 @@ impl Ephemeris {
         offset: Option<State>,
         options: PositionOptions<'_>,
     ) -> Result<ApparentCartesian, Error> {
+        self.body_position_cartesian_at(
+            target,
+            observer,
+            (tt, tdb_from_tt(tt, self.tdb_model)),
+            frame,
+            offset,
+            options,
+        )
+    }
+
+    fn body_position_cartesian_at(
+        &mut self,
+        target: i32,
+        observer: i32,
+        epoch: (JulianDate, Epoch),
+        frame: ApparentFrame,
+        offset: Option<State>,
+        options: PositionOptions<'_>,
+    ) -> Result<ApparentCartesian, Error> {
         validate_body_position_observer(target, observer, options.mode, options.corrections)?;
         self.apparent_cartesian_from(
             observer,
-            tt,
+            epoch,
             frame,
             offset,
             target == SUN,
@@ -572,7 +594,7 @@ impl Ephemeris {
     fn apparent_cartesian_from(
         &mut self,
         observer_id: i32,
-        tt: JulianDate,
+        (tt, reception): (JulianDate, Epoch),
         frame: ApparentFrame,
         offset: Option<State>,
         is_sun: bool,
@@ -585,7 +607,6 @@ impl Ephemeris {
                 options.validate()?;
             }
         }
-        let reception = tdb_from_tt(tt, self.tdb_model);
         let body = self.state_at_epoch(observer_id, SSB, reception)?;
         let observer = match offset {
             None => body,

@@ -1,22 +1,61 @@
 //! Taiyin's exact-time route rows and center-line-normal path width.
 
-use super::super::local::route_inner_contact_duration;
+use super::super::local::{route_inner_contact_duration, route_sun_angles};
 use super::profiled::{offset, EARTH_KM};
 use super::*;
 
 const DAY: f64 = 86_400.0;
 
+/// Sea-level route point with the unrefracted horizontal direction of the Sun.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarEclipseRoutePoint {
+    pub jd_tt: JulianDate,
+    pub jd_ut1: JulianDate,
+    /// WGS84 latitude in degrees, positive north.
+    pub latitude_deg: f64,
+    /// East-positive longitude in degrees, in `[-180, 180)`.
+    pub longitude_deg: f64,
+    /// Solar center altitude in degrees, positive above the horizon.
+    pub sun_altitude_deg: f64,
+    /// Degrees eastward from north, in `[0, 360)`.
+    pub sun_azimuth_deg: f64,
+}
+
+impl SolarEclipseRoutePoint {
+    fn new(p: SolarEclipsePathPoint, (sun_altitude_deg, sun_azimuth_deg): (f64, f64)) -> Self {
+        Self {
+            jd_tt: p.jd_tt,
+            jd_ut1: p.jd_ut1,
+            latitude_deg: p.latitude_deg,
+            longitude_deg: p.longitude_deg,
+            sun_altitude_deg,
+            sun_azimuth_deg,
+        }
+    }
+}
+
+impl From<SolarEclipseRoutePoint> for SolarEclipsePathPoint {
+    fn from(p: SolarEclipseRoutePoint) -> Self {
+        Self {
+            jd_tt: p.jd_tt,
+            jd_ut1: p.jd_ut1,
+            latitude_deg: p.latitude_deg,
+            longitude_deg: p.longitude_deg,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolarEclipseRouteRow {
     pub jd_tt: JulianDate,
     pub jd_ut1: JulianDate,
-    pub center_line: Option<SolarEclipsePathPoint>,
-    pub penumbral_north_limit: Option<SolarEclipsePathPoint>,
-    pub penumbral_south_limit: Option<SolarEclipsePathPoint>,
-    pub north_limit: Option<SolarEclipsePathPoint>,
-    pub south_limit: Option<SolarEclipsePathPoint>,
-    pub half_magnitude_north_limit: Option<SolarEclipsePathPoint>,
-    pub half_magnitude_south_limit: Option<SolarEclipsePathPoint>,
+    pub center_line: Option<SolarEclipseRoutePoint>,
+    pub penumbral_north_limit: Option<SolarEclipseRoutePoint>,
+    pub penumbral_south_limit: Option<SolarEclipseRoutePoint>,
+    pub north_limit: Option<SolarEclipseRoutePoint>,
+    pub south_limit: Option<SolarEclipseRoutePoint>,
+    pub half_magnitude_north_limit: Option<SolarEclipseRoutePoint>,
+    pub half_magnitude_south_limit: Option<SolarEclipseRoutePoint>,
     /// Width measured perpendicular to the ground track, including horizon caps.
     pub path_width_km: Option<f64>,
     /// Duration of the central phase at the site; refined with TLL1 when selected.
@@ -83,7 +122,8 @@ fn polygon_width(poly: &SolarEclipsePolygon, center: Geo, track: PlanePoint) -> 
     (lo < 0.0 && hi > 0.0).then_some(hi - lo)
 }
 
-fn as_geo(point: SolarEclipsePathPoint) -> Geo {
+fn as_geo(point: impl Into<SolarEclipsePathPoint>) -> Geo {
+    let point = point.into();
     Geo {
         lon: point.longitude_deg.to_radians(),
         lat: point.latitude_deg.to_radians(),
@@ -242,9 +282,15 @@ impl Ephemeris {
         let core_radius = sample.core_radius(center);
         let away = core_radius < 0.0;
         let limit = |r, side, kind, away| -> Result<_, Error> {
-            Ok(sample
-                .instantaneous_limit(r, side, kind, away, radius, limb.as_ref())?
-                .map(|p| path_point_at(tt, ut1, p)))
+            let Some(p) = sample.instantaneous_limit(r, side, kind, away, radius, limb.as_ref())?
+            else {
+                return Ok(None);
+            };
+            let angles = route_sun_angles(pair[1], sample.frame.gast, observer(p))?;
+            Ok(Some(SolarEclipseRoutePoint::new(
+                path_point_at(tt, ut1, p),
+                angles,
+            )))
         };
         let nside = if away { -1.0 } else { 1.0 };
         let half = 0.5 * (sample.e.l1 + sample.e.l2);
@@ -279,7 +325,13 @@ impl Ephemeris {
         if circumstances.sun_altitude_deg < 0.0 {
             return Ok(row);
         }
-        row.center_line = Some(path_point_at(tt, ut1, center));
+        row.center_line = Some(SolarEclipseRoutePoint::new(
+            path_point_at(tt, ut1, center),
+            (
+                circumstances.sun_altitude_deg,
+                circumstances.sun_azimuth_deg,
+            ),
+        ));
         let a = self.route_center_at(tt.add_seconds(-10.0)?, models)?;
         let b = self.route_center_at(tt.add_seconds(10.0)?, models)?;
         if let Some(track) = a

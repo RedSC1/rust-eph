@@ -126,6 +126,7 @@ covering file wins for overlapping data from the same solution.
 There is no directory discovery, SPK fallback or automatic physical-center
 substitution. Earth is reconstructed from the supplied EMB and geocentric Moon
 when a direct Earth entry is absent, as in the Taiyin major-body OPM2 products.
+Gzip-wrapped OPM2 files must be decompressed before loading.
 
 ## Shared named ephemeris sources
 
@@ -307,6 +308,18 @@ DE442_OPM2_BUNDLE="$TAIYIN_SRC/data/ephemerides/opm2/major-bodies/de442-full" \
     cargo test --release --test tkc1 tkc1_apparent_places_match -- --ignored --nocapture
 ```
 
+### Single-object TKE1 text files
+
+Use `KeplerFile::load_tke1(path)` to query an orbit directly (or
+`KeplerFile::from_tke1(text)` for an in-memory file). The state is relative to
+the file's center in ICRF/J2000 equatorial axes;
+`state_with_acceleration_tdb_jd` also returns analytic acceleration.
+To use the orbit in geocentric or apparent calculations, mount it explicitly
+with `load_with_options(path, FileType::Tke1, LoadOptions { id: Some("my-source") })`
+under the ID of a source that supplies the required center and observer states.
+TKE1 does not implicitly discover files, replace an existing mount, or supply
+an alternate orbit outside its declared coverage.
+
 ## TT, UT1 and geocentric apparent position
 
 ```rust
@@ -430,6 +443,24 @@ let ra_rate = state.spherical()?.longitude_rad_per_day;
 Use `position_tt_with_options` for position only. The explicit site variants
 use Taiyin's simple WGS84 observer, without observed polar motion; as with
 Taiyin's native planetary `TRUEPOS` flag, geometric mode omits the site offset.
+
+For multiple geocentric targets at the same instant, use
+`positions_tt_with_options` or `states_tt_with_position_options` (also
+`_ut1`, `_utc`, or explicit `_tdb` with a separate frame TT). The batch computes the
+common time once and preserves the order and duplicates of its inputs. Each
+row is a `Result`; a missing target does not stop the remaining rows. The
+state batch also shares the output rotation and its derivative while still
+solving each light time independently.
+The UTC methods return a `UtcConversion` with ordered rows and the source of
+the time conversion (EOP or an explicitly allowed estimate), including for
+fixed-star batches.
+
+Use `position_tt_allow_barycenter_approximation` or
+`state_tt_allow_barycenter_approximation` (also in UT1) to allow a missing or
+out-of-coverage physical Mars through Pluto to use its system barycenter.
+The return value records which NAIF target was evaluated and whether the
+approximation was used. Data stays in the selected source, ambiguity and
+numerical errors still fail, and the ordinary position methods are strict.
 
 Opt in to Taiyin's solar-disc deflection with
 `corrections.with_deflection_model(DeflectionModel::SolarDisk)`. The
@@ -775,6 +806,11 @@ UTC estimate policy is enabled. The geodetic horizon projection follows
 Taiyin's true-equator convention; the observed celestial pole correction
 is applied to the station transform, not to the public equator of date.
 These API additions do not change the snapshot or event-search paths.
+
+`observed_motions_ut1` and `observed_motions_utc` evaluate multiple targets
+with a shared station and horizon transform. `star_observed_motions_ut1` does
+the same for fixed stars, using the simple WGS84 station as in the scalar
+fixed-star API. UTC body batches still require full EOP.
 
 ## Rise, set and meridian transit
 
@@ -1349,10 +1385,12 @@ variants accept the same lunar radius, optical corrections, and TLL1 profile
 as the path and map methods.
 
 Use `solar_eclipse_route_row_tt(tt, models)` or its UT1 counterpart when
-you also need half-magnitude limits, the center's solar altitude and azimuth,
-and central-phase width and duration. Width is measured across the track,
-not simply between the two longitudes. Partial rows can have penumbral
-limits without a central width or duration. Use
+you also need half-magnitude limits, solar altitude and azimuth, and
+central-phase width and duration. Each available `SolarEclipseRoutePoint`
+contains the unrefracted direction of the Sun at that sea-level position,
+including at a boundary when the center line is absent. Width is measured
+across the track, not simply between the two longitudes. Partial rows can
+have penumbral limits without a central width or duration. Use
 `solar_eclipse_route_rows_tt(start, end, step_minutes, models)` or
 `solar_eclipse_route_rows_ut1` for a table over an interval.
 
@@ -1548,8 +1586,12 @@ the different shortcut in Swiss's `swe_house_pos()`.
 No fallback: Placidus and Koch cusp requests at or beyond the polar circle
 return `UndefinedHouse`. A circumpolar target or missing semi-arc in a geometric
 method also fails when that arc is required. Other house systems still work at
-high latitude wherever their own geometry is defined. Koch's optional
-approximation from Taiyin was not ported.
+high latitude wherever their own geometry is defined. To opt in to Taiyin's
+Koch-only horizon-tangency approximation, call `geometric_position_with_options`
+with `HousePositionOptions { allow_koch_approximation: true }`. A successful
+approximation is marked by `used_koch_approximation`; undefined sectors still
+fail. For Placidus, handle `UndefinedHouse(Placidus)` and select a different
+system explicitly if desired.
 
 ## Sidereal positions, houses and ayanamsha
 
@@ -1628,6 +1670,10 @@ sidereal coordinates are on its **mean** ecliptic. `TrueEquator` and
 equatorial selector. `State` holds Cartesian position and velocity, and
 `spherical()` gives longitude, latitude, distance and all three rates.
 `sidereal_houses_at_with_definition` accepts the same zodiac definition.
+Use `sidereal_houses_tt_with_definition_and_rates` or its UT1 variant for
+all cusp and axis rates, sampled ±1 s in the input time scale. A Whole Sign
+jump or unavailable neighboring sample leaves the central chart valid and
+returns `None` for the rates.
 These calls do not change the instance's models or the simpler sidereal APIs.
 
 ### Explicit reference-epoch projection
@@ -1735,6 +1781,11 @@ counterpart of Taiyin's observed UT1 API, use `star_observed_motion_ut1`,
 which returns the horizon and refracted rates for a simple WGS84 site.
 `StarMotionOptions` selects the stellar corrections independently; unlike
 planets, no mode applies another light-time delay to a catalogue star.
+
+The `star_apparent_positions_tt` and `star_apparent_states_tt` batches
+(also UT1 and explicit TDB) accept both `StarTarget::Astrometry` and
+`StarTarget::Name` in the same slice. Name lookup uses the mounted catalog;
+failed lookups are kept in their original rows.
 
 Use `search_star_rise_set_ut1` for the first rise or set in a UT1 window.
 It accepts the same `HorizonOptions` as the body search, with `Disc::Center`:
@@ -1973,6 +2024,11 @@ Invalid radii, an observer on or inside the sphere, missing targets, and
 out-of-coverage times are errors. A target such as `499` (Mars center) is
 never silently substituted with `4` (Mars system barycenter).
 
+For the Moon, `horizontal_parallax_rad` is the WGS84 equatorial horizontal
+parallax from the instantaneous geometric Earth–Moon distance. The apparent
+diameter still uses the light-time-corrected range. For parallax alone, use
+`lunar_horizontal_parallax_tt` or `_ut1`; these do not need a solar state.
+
 ## Choosing precession and nutation
 
 Set either model on the existing `Ephemeris` instance before computing houses
@@ -2036,6 +2092,11 @@ DE441_OPM2_SHARD=/path/to/600y TAIYIN_LITE_TSC1=/path/to/stars-bright-v5.tsc1 \
 ```
 
 Set `TLL1_PATH` to the Kaguya profile to add the profiled hybrid map case.
+The same suite checks lunar horizontal parallax, ordered body/star batches
+with a failed row, and advanced sidereal cusp and axis rates at Whole Sign
+boundaries against Taiyin. It also checks Koch's explicit approximation,
+observed batches, a physical-planet/barycenter pair, and a two-element TKE1
+orbit at both sides of its element switch.
 
 To compare cusp and axis rates, lunar phase batches, fast solar meridian
 transits, partial solar eclipse contact curves, historical calendar dates,

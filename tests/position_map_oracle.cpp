@@ -4,15 +4,19 @@
 #include "taiyin/body_id.h"
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"
+#include "taiyin/internal/kepler.h"
+#include "taiyin/internal/kepler_file.h"
 #include "taiyin/lunar_limb_tll1.h"
 #include "taiyin/runtime/eclipse_search.h"
 #include "taiyin/runtime/observed_position.h"
+#include "taiyin/runtime/phenomena.h"
 #include "taiyin/runtime/runtime.h"
 #include "taiyin/runtime/star_position.h"
 
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -90,6 +94,77 @@ int main(int argc, char** argv) {
                 : calc_position_ut(&ctx, std::stoi(key), t, flags, v, nullptr);
             if (st != TAIYIN_STATUS_OK) return failed("body or star state", st);
             values(v);
+        } else if (op == 'Q') {
+            double armc, phi, eps, lon, lat;
+            int koch;
+            uint32_t options, notes = 0;
+            if (!(std::cin >> armc >> phi >> eps >> lon >> lat >> koch >> options)) return 17;
+            HousePositionResult result;
+            const Status st = calc_house_position_from_ecliptic(
+                armc, phi, eps, koch ? TAIYIN_HOUSE_SYSTEM_KOCH : TAIYIN_HOUSE_SYSTEM_PLACIDUS,
+                lon, lat, options, &result, &notes);
+            std::cout << st << ' ' << (bool)(notes & kResultFlagKochApprox) << ' '
+                << result.continuous_house_position << '\n';
+        } else if (op == 'Y') {
+            int target;
+            uint32_t flags, notes = 0;
+            if (!(std::cin >> target >> flags)) return 18;
+            ctx.apparent_options.output_frame_id = TAIYIN_APPARENT_FRAME_ICRF;
+            double v[6]{};
+            EphemerisEvalDiagnostic diag;
+            const Status st = calc_position_tt(&ctx, target, t,
+                flags | TAIYIN_NATIVE_POSITION_XYZ | TAIYIN_NATIVE_POSITION_SPEED,
+                v, &diag, &notes);
+            std::cout << st << ' ' << (bool)(notes & kResultFlagBarycenterApprox);
+            values(v);
+        } else if (op == 'F') {
+            std::string path;
+            std::vector<internal::KeplerElements> elements;
+            internal::EphemerisBlockDescriptor desc;
+            internal::KeplerEphemerisData* compiled = nullptr;
+            if (!std::getline(std::cin >> std::ws, path)
+                || !internal::load_kepler_file(path, &elements, &desc)
+                || !internal::compile_kepler_ephemeris_data(
+                    elements.data(), elements.size(), desc.jd_tdb_start, desc.jd_tdb_end,
+                    &compiled)) return 19;
+            std::unique_ptr<internal::KeplerEphemerisData,
+                decltype(&internal::kepler_ephemeris_data_destroy)> data(
+                    compiled, internal::kepler_ephemeris_data_destroy);
+            CartesianState state;
+            const bool ok = internal::calc_kepler_state(t, data.get(), &state);
+            const auto p = state.position_au, v = state.velocity_au_per_day, a = state.acceleration_au_per_day2;
+            std::cout << ok << ' ' << p.x << ' ' << p.y << ' ' << p.z << ' '
+                << v.x << ' ' << v.y << ' ' << v.z << ' ' << a.x << ' ' << a.y << ' ' << a.z << '\n';
+        } else if (op == 'V' || op == 'v') {
+            double lon, lat, height;
+            size_t count;
+            if (!(std::cin >> lon >> lat >> height >> count) || count > 100) return 20;
+            auto st = native_context_set_observer_location(
+                &ctx, native_observer_location_degrees(lon, lat, height));
+            if (st != TAIYIN_STATUS_OK) return failed("observer location", st);
+            const uint64_t flags =
+                TAIYIN_OBSERVED_SPEED | TAIYIN_OBSERVED_TOPOCENTRIC | TAIYIN_OBSERVED_HORIZONTAL;
+            std::vector<ObservedPosition> results(count);
+            if (op == 'V') {
+                std::vector<int> ids(count);
+                for (auto& id : ids) if (!(std::cin >> id)) return 21;
+                st = calc_observed_ut(&ctx, t, ids.data(), count, flags, results.data(), nullptr);
+            } else {
+                std::vector<std::string> names(count);
+                std::vector<const char*> keys(count);
+                for (size_t i = 0; i < count; ++i) {
+                    if (!(std::cin >> names[i])) return 21;
+                    keys[i] = names[i].c_str();
+                }
+                st = calc_observed_stars_ut(&ctx, keys.data(), count, t, flags, results.data(), nullptr);
+            }
+            std::cout << st << '\n';
+            for (const auto& out : results) {
+                std::cout << out.status << ' ' << out.horizontal.azimuth_rad << ' '
+                    << out.horizontal.altitude_rad << ' '
+                    << out.horizontal_rates.azimuth_rate_rad_per_day << ' '
+                    << out.horizontal_rates.altitude_rate_rad_per_day << '\n';
+            }
         } else if (op == 'O') {
             std::string key;
             double lon, lat, height;
@@ -115,7 +190,58 @@ int main(int argc, char** argv) {
                 << out.horizontal.azimuth_rad << ' ' << out.horizontal.altitude_rad << ' '
                 << out.horizontal_rates.azimuth_rate_rad_per_day << ' ' << out.horizontal_rates.altitude_rate_rad_per_day << ' '
                 << out.refracted_horizontal.altitude_rad << ' ' << out.refracted_horizontal_rates.altitude_rate_rad_per_day << '\n';
-        } else if (op == 'Z' || op == 'z' || op == 'H') {
+        } else if (op == 'P' || op == 'p') {
+            int body;
+            if (!(std::cin >> body)) return 13;
+            BodyPhenomena out;
+            auto fn = op == 'P' ? calc_body_phenomena_tt : calc_body_phenomena_ut;
+            const auto st = fn(&ctx, body, t, 0, &out, nullptr);
+            if (st != TAIYIN_STATUS_OK) return failed("horizontal parallax", st);
+            std::cout << out.horizontal_parallax_rad << '\n';
+        } else if (op == 'N' || op == 'n' || op == 'D' || op == 'K' || op == 'k' || op == 'J') {
+            const bool stars = op == 'K' || op == 'k' || op == 'J';
+            int frame;
+            uint32_t flags;
+            size_t count;
+            if (!(std::cin >> frame >> flags >> count) || count > 100) return 14;
+            ctx.apparent_options.output_frame_id = frame;
+            flags |= TAIYIN_NATIVE_POSITION_XYZ;
+            std::vector<int> ids(count);
+            std::vector<std::string> names(count);
+            std::vector<const char*> keys(count);
+            SplitJulianDate tdb;
+            if (op == 'D' || op == 'J') {
+                int64_t n;
+                double f;
+                if (!(std::cin >> n >> f)) return 15;
+                tdb = SplitJulianDate(n, f);
+            }
+            for (size_t i = 0; i < count; ++i) {
+                if (stars) {
+                    if (!(std::cin >> names[i])) return 16;
+                    keys[i] = names[i].c_str();
+                } else if (!(std::cin >> ids[i])) return 16;
+            }
+            std::vector<double> out(count*6);
+            std::vector<EphemerisEvalDiagnostic> diag(count);
+            Status st;
+            if (op == 'D') st = calc_positions_tdb(&ctx, ids.data(), count, tdb, t, flags, out.data(), diag.data());
+            else if (op == 'J') st = calc_star_positions_tdb(&ctx, keys.data(), count, tdb, t, flags, out.data(), diag.data());
+            else if (stars) {
+                auto fn = op == 'K' ? calc_star_positions_tt : calc_star_positions_ut;
+                st = fn(&ctx, keys.data(), count, t, flags, out.data(), diag.data());
+            } else {
+                // The two original body functions expose an optional seventh output.
+                auto fn = op == 'N' ? calc_positions_tt : calc_positions_ut;
+                st = fn(&ctx, ids.data(), count, t, flags, out.data(), diag.data(), nullptr);
+            }
+            std::cout << st << '\n';
+            for (size_t i = 0; i < count; ++i) {
+                std::cout << diag[i].status;
+                for (size_t j = 0; j < 6; ++j) std::cout << ' ' << out[i*6+j];
+                std::cout << '\n';
+            }
+        } else if (op == 'Z' || op == 'z' || op == 'H' || op == 'R' || op == 'r') {
             int body, id, plane, policy, axes, epoch_ut1;
             uint32_t optical;
             if (!(std::cin >> body >> id >> plane >> policy >> axes >> epoch_ut1 >> optical)) return 7;
@@ -127,15 +253,25 @@ int main(int argc, char** argv) {
             const SplitJulianDate epoch = (plane == 2 || plane == 3)
                 ? SplitJulianDate(2435553, 0.735) : SplitJulianDate(0, NAN);
             if (id < 0) id = custom;
-            if (op == 'H') {
-                auto st = native_context_set_observer_location(&ctx, native_observer_location_degrees(105.8, 23.6, 0.0));
+            if (op == 'H' || op == 'R' || op == 'r') {
+                int system = TAIYIN_HOUSE_SYSTEM_PLACIDUS;
+                double lon = 105.8, lat = 23.6;
+                if (op != 'H' && !(std::cin >> system >> lon >> lat)) return 17;
+                auto st = native_context_set_observer_location(&ctx, native_observer_location_degrees(lon, lat, 0.0));
                 if (st != TAIYIN_STATUS_OK) return failed("house site", st);
                 HouseResult h;
-                st = calc_sidereal_houses_ut_ex(&ctx, t, TAIYIN_HOUSE_SYSTEM_PLACIDUS, id, flags, epoch, &h);
+                const auto fn = op == 'R' ? calc_sidereal_houses_tt_ex : calc_sidereal_houses_ut_ex;
+                st = fn(&ctx, t, system, id, flags, epoch, &h);
                 if (st != TAIYIN_STATUS_OK) return failed("advanced houses", st);
                 std::cout << h.ascendant_rad << ' ' << h.midheaven_rad << ' ' << h.vertex_rad << ' ' << h.east_point_rad;
                 for (double cusp : h.cusp_longitude_rad) std::cout << ' ' << cusp;
                 std::cout << '\n';
+                if (op != 'H') {
+                    std::cout << h.flags << ' ' << h.armc_rate_rad_per_day << ' ' << h.ascendant_rate_rad_per_day
+                        << ' ' << h.midheaven_rate_rad_per_day << ' ' << h.vertex_rate_rad_per_day << ' ' << h.east_point_rate_rad_per_day;
+                    for (double rate : h.cusp_longitude_rate_rad_per_day) std::cout << ' ' << rate;
+                    std::cout << '\n';
+                }
             } else {
                 flags |= TAIYIN_NATIVE_POSITION_SPEED | TAIYIN_NATIVE_POSITION_RADIANS;
                 if (axes) flags |= TAIYIN_NATIVE_POSITION_EQUATORIAL;

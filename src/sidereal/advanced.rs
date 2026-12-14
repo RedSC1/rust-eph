@@ -3,7 +3,7 @@
 use super::*;
 use crate::apparent::{annual_aberration, rotate_state, Deflector};
 use crate::frames::OfDateRotations;
-use crate::{PositionOptions, SphericalState, State};
+use crate::{HouseRates, PositionOptions, SphericalState, State};
 
 const ZERO: Matrix = [[0.0; 3]; 3];
 const RATE_STEP_DAYS: f64 = 0.001;
@@ -313,6 +313,25 @@ impl Ephemeris {
         definition: SiderealDefinition,
     ) -> Result<SiderealHouseChart, Error> {
         let zodiac = Zodiac::new(self, definition)?;
+        let fixed = self.fixed_house_rotation(zodiac)?;
+        self.sidereal_house_sample((ut1, tt), (lon, lat), system, zodiac, fixed)
+    }
+
+    fn fixed_house_rotation(&mut self, zodiac: Zodiac) -> Result<Option<(Matrix, f64)>, Error> {
+        zodiac
+            .fixed_epoch
+            .map(|epoch| zodiac.rotation(self, epoch, PositionOptions::default()))
+            .transpose()
+    }
+
+    fn sidereal_house_sample(
+        &mut self,
+        (ut1, tt): (JulianDate, JulianDate),
+        (lon, lat): (f64, f64),
+        system: HouseSystem,
+        zodiac: Zodiac,
+        fixed: Option<(Matrix, f64)>,
+    ) -> Result<SiderealHouseChart, Error> {
         let orientation = OfDateRotations::at_cached(
             tt,
             zodiac.model,
@@ -321,14 +340,14 @@ impl Ephemeris {
         );
         let (gast, eps) = orientation.house_angles(ut1);
         let geometry = HouseGeometry::from_armc(gast + lon, lat, eps)?;
-        let (rotation, offset) = zodiac.rotation(self, tt, PositionOptions::default())?;
-        let (geometry, shift, true_rad) = if zodiac.fixed_epoch.is_some() {
+        let (geometry, shift, offset, true_rad) = if let Some((rotation, offset)) = fixed {
             let true_equator = orientation.rotation_matrix(ApparentFrame::TrueEquatorOfDate);
             let (geometry, shift) = fixed_plane_house_geometry(geometry, true_equator, rotation)?;
-            (geometry, shift, offset)
+            (geometry, shift, offset, offset)
         } else {
+            let offset = zodiac.mean_offset(self, tt, PositionOptions::default())?;
             let true_rad = unsigned(offset + orientation.longitude_nutation_rad);
-            (geometry, -true_rad, true_rad)
+            (geometry, -true_rad, offset, true_rad)
         };
         Ok(SiderealHouseChart::from_geometry(
             geometry.houses(system)?,
@@ -339,6 +358,57 @@ impl Ephemeris {
             shift,
             zodiac.fixed_epoch.is_none(),
         ))
+    }
+
+    /// Advanced sidereal chart and centered ±1 s rates in radians per TT day.
+    /// At a Whole Sign jump or an unavailable neighboring sample, only the
+    /// chart is returned. The fixed-reference plane is evaluated once.
+    pub fn sidereal_houses_tt_with_definition_and_rates(
+        &mut self,
+        tt: JulianDate,
+        lon: f64,
+        lat: f64,
+        system: HouseSystem,
+        definition: SiderealDefinition,
+    ) -> Result<(SiderealHouseChart, Option<HouseRates>), Error> {
+        self.sidereal_house_rates(tt, (lon, lat), system, definition, false)
+    }
+
+    /// Same chart and rates, sampling in UT1 rather than TT.
+    pub fn sidereal_houses_ut1_with_definition_and_rates(
+        &mut self,
+        ut1: JulianDate,
+        lon: f64,
+        lat: f64,
+        system: HouseSystem,
+        definition: SiderealDefinition,
+    ) -> Result<(SiderealHouseChart, Option<HouseRates>), Error> {
+        self.sidereal_house_rates(ut1, (lon, lat), system, definition, true)
+    }
+
+    fn sidereal_house_rates(
+        &mut self,
+        instant: JulianDate,
+        location: (f64, f64),
+        system: HouseSystem,
+        definition: SiderealDefinition,
+        is_ut1: bool,
+    ) -> Result<(SiderealHouseChart, Option<HouseRates>), Error> {
+        let zodiac = Zodiac::new(self, definition)?;
+        let fixed = self.fixed_house_rotation(zodiac)?;
+        let mut sample = |time| {
+            let epochs = if is_ut1 {
+                (time, self.ut1_to_tt(time)?)
+            } else {
+                (self.tt_to_ut1(time)?, time)
+            };
+            self.sidereal_house_sample(epochs, location, system, zodiac, fixed)
+        };
+        let chart = sample(instant)?;
+        let rates = crate::houses::house_rates(instant, system, fixed.is_some(), |time| {
+            sample(time).map(SiderealHouseChart::rate_sample)
+        });
+        Ok((chart, rates))
     }
 
     pub fn sidereal_houses_ut1_with_definition(

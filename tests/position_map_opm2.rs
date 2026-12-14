@@ -9,6 +9,11 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+#[path = "position_map/batch_parallax_houses.rs"]
+mod batch_parallax_houses;
+#[path = "position_map/compatibility.rs"]
+mod compatibility;
+
 const AU: f64 = 149_597_870.7;
 const DAY: f64 = 86400.0;
 const MANUAL: &str = concat!(

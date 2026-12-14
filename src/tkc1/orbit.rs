@@ -10,6 +10,7 @@ const DAY: f64 = 86_400.0;
 const MAX_ITERATIONS: usize = 32;
 const ANOMALY_TOLERANCE: f64 = 1e-14;
 
+#[derive(Debug)]
 pub(super) struct Elements {
     epoch: JulianDate,
     mu: f64,
@@ -24,10 +25,16 @@ pub(super) struct Elements {
 impl Elements {
     pub(super) fn parse(row: &[u8]) -> Result<Self, Error> {
         span(f64_at(row, 0), f64_at(row, 8))?;
-        let invalid = || Error::InvalidTkc1("invalid elliptic elements");
-        let epoch = JulianDate::from_jd(f64_at(row, 16)).map_err(|_| invalid())?;
-        let [mu, a, e, inclination, node, periapsis, mean]: [f64; 7] =
-            std::array::from_fn(|i| f64_at(row, 24 + i * 8));
+        Self::from_values(
+            f64_at(row, 16),
+            std::array::from_fn(|i| f64_at(row, 24 + i * 8)),
+        )
+        .ok_or(Error::InvalidTkc1("invalid elliptic elements"))
+    }
+
+    pub(super) fn from_values(epoch: f64, values: [f64; 7]) -> Option<Self> {
+        let epoch = JulianDate::from_jd(epoch).ok()?;
+        let [mu, a, e, inclination, node, periapsis, mean] = values;
         if ![mu, a, e, inclination, node, periapsis, mean]
             .into_iter()
             .all(f64::is_finite)
@@ -35,9 +42,9 @@ impl Elements {
             || a <= 0.0
             || !(0.0..1.0).contains(&e)
         {
-            return Err(invalid());
+            return None;
         }
-        Ok(Self {
+        Some(Self {
             epoch,
             mu,
             a,

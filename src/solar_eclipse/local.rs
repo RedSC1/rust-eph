@@ -293,6 +293,30 @@ fn horizontal_components([x, y, z]: Vector, lst: f64, latitude: f64) -> (f64, f6
     (east, north, up)
 }
 
+fn horizontal_angles_deg((east, north, up): (f64, f64, f64)) -> (f64, f64) {
+    let horizontal = (east * east + north * north).sqrt();
+    (
+        degrees(up.atan2(horizontal)),
+        degrees(east.atan2(north).rem_euclid(2.0 * PI)),
+    )
+}
+
+pub(super) fn route_sun_angles(
+    geocentric_sun_km: Vector,
+    gast: f64,
+    observer: GeodeticObserver,
+) -> Result<(f64, f64), Error> {
+    let site = Site::new(observer)?;
+    // Match the route geometry: translate the same geocentric apparent ray
+    // to the site, without another ephemeris lookup or refraction.
+    let sun_au = sub(geocentric_sun_km, site.position_km(gast)).map(|km| km / AU_KM);
+    Ok(horizontal_angles_deg(horizontal_components(
+        sun_au,
+        gast + site.lon,
+        site.lat,
+    )))
+}
+
 pub(super) fn circumstances_from_pair(
     pair: [Vector; 2],
     gast: f64,
@@ -318,8 +342,8 @@ fn circumstances_at_site(
     ut1: JulianDate,
     site: &Site,
 ) -> LocalSolarEclipseCircumstances {
-    let (east, north, up) = g.horizontal_components(site.lat);
-    let horizontal = (east * east + north * north).sqrt();
+    let (sun_altitude_deg, sun_azimuth_deg) =
+        horizontal_angles_deg(g.horizontal_components(site.lat));
     LocalSolarEclipseCircumstances {
         jd_tt: tt,
         jd_ut1: ut1,
@@ -328,8 +352,8 @@ fn circumstances_at_site(
         center_separation_deg: g.separation,
         sun_angular_radius_deg: g.sr,
         moon_angular_radius_deg: g.mr,
-        sun_altitude_deg: degrees(up.atan2(horizontal)),
-        sun_azimuth_deg: degrees(east.atan2(north).rem_euclid(2.0 * PI)),
+        sun_altitude_deg,
+        sun_azimuth_deg,
     }
 }
 

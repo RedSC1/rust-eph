@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use crate::file_store::Access;
 use crate::time::TidalOverride;
 use crate::{
-    opm2, spk, EopTable, Ephemeris, Epoch, Error, JplRelease, JulianDate, LeapSeconds,
+    opm2, spk, EopTable, Ephemeris, Epoch, Error, JplRelease, JulianDate, KeplerFile, LeapSeconds,
     NutationModel, PrecessionModel, Source, StarAstrometry, StarCatalog, State,
 };
 
@@ -27,6 +27,7 @@ pub enum FileType {
     Spk,
     Tsc1,
     Tsf1,
+    Tke1,
 }
 
 impl FileType {
@@ -36,6 +37,7 @@ impl FileType {
             Self::Spk => "spk",
             Self::Tsc1 => "tsc1",
             Self::Tsf1 => "tsf1",
+            Self::Tke1 => "tke1",
         }
     }
 }
@@ -75,6 +77,7 @@ enum Mount {
     SpkDirectory(Arc<SpkDirectory>),
     Spk(Arc<spk::Kernel>),
     Orbit(Arc<Orbit>),
+    Kepler(Arc<KeplerFile>),
 }
 
 #[derive(Clone, Default)]
@@ -237,6 +240,7 @@ fn mount_path(
         FileType::Spk => Mount::Spk(Arc::new(spk::Kernel::open_with_access(&path, access)?)),
         FileType::Opm2 if path.is_dir() => Mount::Package(Arc::new(Package::new(path, access)?)),
         FileType::Opm2 => Mount::Opm(Arc::new(opm2::File::open(&path, None, access)?)),
+        FileType::Tke1 => Mount::Kepler(Arc::new(KeplerFile::load_tke1(path)?)),
         FileType::Tsc1 | FileType::Tsf1 => {
             let catalog = Arc::new(if format == FileType::Tsf1 {
                 StarCatalog::load_tsf1(&path)?
@@ -464,6 +468,7 @@ enum Leg {
     Opm(Arc<opm2::File>),
     Spk(Arc<spk::Kernel>, spk::Segment),
     Orbit(Arc<Orbit>),
+    Kepler(Arc<KeplerFile>),
 }
 
 impl Leg {
@@ -472,6 +477,7 @@ impl Leg {
             Self::Opm(f) => f.center,
             Self::Spk(_, s) => s.center,
             Self::Orbit(o) => o.center,
+            Self::Kepler(f) => f.center,
         }
     }
 
@@ -486,6 +492,7 @@ impl Leg {
         match self {
             Self::Opm(f) => f.evaluate::<ACCEL>(tdb, opm),
             Self::Spk(f, s) => f.evaluate::<ACCEL>(*s, et, spk),
+            Self::Kepler(f) => f.evaluate::<ACCEL>(tdb),
             Self::Orbit(o) => {
                 if ACCEL {
                     return Err(Error::CustomOrbitNeedsAcceleration(o.target));
@@ -534,6 +541,7 @@ impl Group {
                         .iter()
                         .all(|&id| matches!(d.kernel(cache, id), Ok(None))) => {}
                 Mount::Orbit(o) if !LEGS.contains(&o.target) => {}
+                Mount::Kepler(f) if !LEGS.contains(&f.target) => {}
                 // Stay on the ordinary geometry path if a mount could
                 // change any of the light-time legs under this stencil.
                 _ => return false,
@@ -585,6 +593,11 @@ impl Group {
                         && o.start <= tdb
                         && tdb <= o.end)
                         .then(|| Leg::Orbit(o.clone()))
+                }
+                Mount::Kepler(f) => {
+                    *known |= f.target == target;
+                    (f.target == target && center.is_none_or(|c| c == f.center) && f.covers(tdb))
+                        .then(|| Leg::Kepler(f.clone()))
                 }
             };
             if let Some(leg) = found {

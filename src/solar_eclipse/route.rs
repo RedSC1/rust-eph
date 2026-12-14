@@ -11,7 +11,7 @@ mod row;
 pub use boundary::LocalSolarEclipseBoundary;
 pub use contacts::SolarEclipsePartialContactCurves;
 pub use horizon::SolarEclipseHorizonCurves;
-pub use row::SolarEclipseRouteRow;
+pub use row::{SolarEclipseRoutePoint, SolarEclipseRouteRow};
 use horizon::{HorizonProjections, HorizonSweep};
 use map::MapLayers;
 pub use map::{

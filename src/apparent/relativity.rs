@@ -499,9 +499,25 @@ impl Ephemeris {
         offset: Option<(State, Vector)>,
         options: PositionOptions<'_>,
     ) -> Result<(Motion, f64), Error> {
+        self.motion_with_position_options_at::<ACCEL>(
+            target,
+            observer_id,
+            tdb_from_tt(tt, self.tdb_model),
+            offset,
+            options,
+        )
+    }
+
+    pub(super) fn motion_with_position_options_at<const ACCEL: bool>(
+        &mut self,
+        target: i32,
+        observer_id: i32,
+        reception: Epoch,
+        offset: Option<(State, Vector)>,
+        options: PositionOptions<'_>,
+    ) -> Result<(Motion, f64), Error> {
         let PositionOptions { mode, corrections } = options;
         validate_body_position_observer(target, observer_id, mode, corrections)?;
-        let reception = tdb_from_tt(tt, self.tdb_model);
         let (mut observer, mut observer_acceleration) = if ACCEL || mode.aberration() {
             self.state_at_epoch_with_derivatives::<true>(observer_id, SSB, reception)?
         } else {

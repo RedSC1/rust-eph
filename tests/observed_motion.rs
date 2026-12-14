@@ -1,6 +1,7 @@
 use rust_eph::{
-    ApparentCorrections, Deflector, EopTable, Ephemeris, Error, GeodeticObserver, JplRelease,
-    LeapSeconds, NutationModel, ObservedOptions, PrecessionModel, Refraction, UtcDateTime,
+    ApparentCorrections, ApparentFrame, Deflector, EopTable, Ephemeris, Error, GeodeticObserver,
+    JplRelease, LeapSeconds, NutationModel, ObservedOptions, PositionOptions, PrecessionModel,
+    Refraction, StarCatalog, StarMotionOptions, StarTarget, UtcDateTime, UtcTimeSource,
 };
 use std::{
     io::Write,
@@ -109,6 +110,15 @@ fn station_state_and_observed_rates_match_taiyin() {
         eph.station_motion_utc(UtcDateTime::new(2024, 4, 16, 0, 0, 0.0).unwrap(), site),
         Err(Error::EopOutOfCoverage)
     ));
+    assert!(matches!(
+        eph.observed_motions_utc(
+            &[10],
+            UtcDateTime::new(2024, 4, 16, 0, 0, 0.0).unwrap(),
+            site,
+            ObservedOptions::default(),
+        ),
+        Err(Error::EopOutOfCoverage)
+    ));
     let deflectors = [
         Deflector::SUN,
         Deflector {
@@ -170,7 +180,16 @@ fn station_state_and_observed_rates_match_taiyin() {
                         refraction: BENNETT,
                     };
                     let v = if precise {
-                        eph.observed_motion_utc(body, utc, site, obs)
+                        let batch = eph
+                            .observed_motions_utc(&[98_765, body], utc, site, obs)
+                            .unwrap();
+                        assert!(matches!(batch[0], Err(Error::MissingTarget(98_765))));
+                        let batch = *batch[1].as_ref().unwrap();
+                        assert_eq!(
+                            batch,
+                            eph.observed_motion_utc(body, utc, site, obs).unwrap()
+                        );
+                        Ok(batch)
                     } else {
                         eph.observed_motion_at(body, ut1, tt, site, obs)
                     }
@@ -250,4 +269,98 @@ fn station_state_and_observed_rates_match_taiyin() {
         rust.len(),
         max.map(|x| format!("{x:.3e}"))
     );
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2 and a TSC1 catalog"]
+fn utc_geocentric_batches_share_the_resolved_time_and_report_its_source() {
+    let data = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["sun", "emb", "moon", "mars"].map(|name| data.join(format!("{name}.opm2"))),
+        JplRelease::De441,
+    )
+    .unwrap();
+    let leap = UtcDateTime::new(2016, 12, 31, 23, 59, 60.25).unwrap();
+    let bodies = [10, 98_765, 301];
+    let frame = ApparentFrame::TrueEquatorOfDate;
+    let optics = PositionOptions::default();
+    assert!(matches!(
+        eph.positions_utc_with_options(&bodies, leap, frame, optics),
+        Err(Error::MissingEopTable | Error::MissingLeapSecondTable)
+    ));
+    let catalog = StarCatalog::load_tsc1(std::env::var_os("TAIYIN_LITE_TSC1").unwrap()).unwrap();
+    let stars = [
+        StarTarget::Astrometry(catalog.find("Spica").unwrap().astrometry),
+        StarTarget::Name("not-mounted"),
+        StarTarget::Astrometry(catalog.find("Sirius").unwrap().astrometry),
+    ];
+    let star_options = StarMotionOptions::default();
+    eph.set_utc_tables(
+        Some(Arc::new(LeapSeconds::from_iers_list(LEAPS).unwrap())),
+        Some(Arc::new(
+            EopTable::from_finals2000a(
+                &[
+                    eop_row(57753, 0, true, true, false, Some(-0.407)),
+                    eop_row(57754, 1, false, true, true, Some(0.592)),
+                    eop_row(57755, 2, false, true, true, Some(0.591)),
+                ]
+                .join("\n"),
+            )
+            .unwrap(),
+        )),
+    );
+    eph.set_allow_utc_out_of_range_estimate(true);
+    for utc in [leap, UtcDateTime::new(2024, 4, 8, 18, 17, 0.0).unwrap()] {
+        let time = eph.scales_from_utc(utc).unwrap();
+        assert_eq!(
+            matches!(time.source, UtcTimeSource::Eop { .. }),
+            utc == leap
+        );
+        let positions = eph
+            .positions_utc_with_options(&bodies, utc, frame, optics)
+            .unwrap();
+        let states = eph
+            .states_utc_with_position_options(&bodies, utc, frame, optics)
+            .unwrap();
+        let sp = eph.star_apparent_positions_utc(&stars, utc, frame).unwrap();
+        let ss = eph
+            .star_apparent_states_utc(&stars, utc, frame, star_options)
+            .unwrap();
+        for source in [positions.source, states.source, sp.source, ss.source] {
+            assert_eq!(source, time.source);
+        }
+        assert!(matches!(
+            positions.value[1],
+            Err(Error::MissingTarget(98_765))
+        ));
+        assert!(matches!(states.value[1], Err(Error::MissingTarget(98_765))));
+        assert!(matches!(sp.value[1], Err(Error::MissingStarCatalog)));
+        assert!(matches!(ss.value[1], Err(Error::MissingStarCatalog)));
+        let expected_p = eph.positions_tdb_with_options(&bodies, time.tdb, time.tt, frame, optics);
+        let expected_s = eph
+            .states_tdb_with_position_options(&bodies, time.tdb, time.tt, frame, optics)
+            .unwrap();
+        let expected_sp = eph.star_apparent_positions_tdb(&stars, time.tdb, time.tt, frame);
+        let expected_ss = eph
+            .star_apparent_states_tdb(&stars, time.tdb, time.tt, frame, star_options)
+            .unwrap();
+        for i in [0, 2] {
+            assert_eq!(
+                positions.value[i].as_ref().unwrap(),
+                expected_p[i].as_ref().unwrap()
+            );
+            assert_eq!(
+                states.value[i].as_ref().unwrap(),
+                expected_s[i].as_ref().unwrap()
+            );
+            assert_eq!(
+                sp.value[i].as_ref().unwrap(),
+                expected_sp[i].as_ref().unwrap()
+            );
+            assert_eq!(
+                ss.value[i].as_ref().unwrap(),
+                expected_ss[i].as_ref().unwrap()
+            );
+        }
+    }
 }

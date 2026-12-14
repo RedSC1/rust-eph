@@ -1,7 +1,9 @@
 //! Fixed stars: Taiyin's linear barycentric space motion and apparent place.
 
+mod batch;
 mod catalog;
 mod visibility;
+pub use batch::StarTarget;
 #[cfg(test)]
 pub(crate) use catalog::tests::sample as sample_catalog;
 pub use catalog::{CatalogStar, StarCatalog};
@@ -248,7 +250,16 @@ impl Ephemeris {
         frame: ApparentFrame,
         offset: Option<State>,
     ) -> Result<FramedApparentPosition, Error> {
-        let tdb = tdb_from_tt(tt, self.tdb_model);
+        self.star_apparent_at_reception(star, (tt, tdb_from_tt(tt, self.tdb_model)), frame, offset)
+    }
+
+    fn star_apparent_at_reception(
+        &mut self,
+        star: StarAstrometry,
+        (tt, tdb): (JulianDate, Epoch),
+        frame: ApparentFrame,
+        offset: Option<State>,
+    ) -> Result<FramedApparentPosition, Error> {
         let barycentric = star.state_at_epoch(tdb)?;
         let mut observer = self.state_at_epoch(EARTH, SSB, tdb)?;
         if let Some(offset) = offset {

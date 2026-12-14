@@ -77,23 +77,61 @@ fn points(points: impl IntoIterator<Item = Option<SolarEclipsePathPoint>>, cpp: 
     }
 }
 
-fn compare_row(row: SolarEclipseRouteRow, epoch: JulianDate, cpp: &[f64]) {
+#[derive(Default)]
+struct RouteAngleComparison {
+    count: usize,
+    without_center: usize,
+    type_mask: u8,
+    max_altitude_deg: f64,
+    max_azimuth_deg: f64,
+}
+
+fn compare_row(
+    row: SolarEclipseRouteRow,
+    epoch: JulianDate,
+    cpp: &[f64],
+    angles: &mut RouteAngleComparison,
+) {
     near(row.jd_tt.seconds_since(epoch), cpp[0], 1e-5, "TT");
     near(row.jd_ut1.seconds_since(epoch), cpp[1], 1e-5, "UT1");
     optional(row.path_width_km, cpp[2], 1e-3, "width km");
     optional(row.duration_seconds, cpp[3], 0.002, "duration seconds");
-    points(
-        [
-            row.center_line,
-            row.penumbral_north_limit,
-            row.penumbral_south_limit,
-            row.north_limit,
-            row.south_limit,
-            row.half_magnitude_north_limit,
-            row.half_magnitude_south_limit,
-        ],
-        &cpp[6..],
-    );
+    let route_points = [
+        row.center_line,
+        row.penumbral_north_limit,
+        row.penumbral_south_limit,
+        row.north_limit,
+        row.south_limit,
+        row.half_magnitude_north_limit,
+        row.half_magnitude_south_limit,
+    ];
+    assert_eq!(cpp.len(), 6 + route_points.len() * 4);
+    for (i, (point, reference)) in route_points
+        .into_iter()
+        .zip(cpp[6..].chunks_exact(4))
+        .enumerate()
+    {
+        points([point.map(Into::into)], &reference[..2]);
+        if let Some(p) = point {
+            near(
+                p.sun_altitude_deg,
+                reference[2],
+                5e-7,
+                "route point solar altitude",
+            );
+            let az = (p.sun_azimuth_deg - reference[3] + 180.0).rem_euclid(360.0) - 180.0;
+            near(az, 0.0, 5e-7, "route point solar azimuth");
+            angles.count += 1;
+            angles.without_center += usize::from(row.center_line.is_none());
+            angles.type_mask |= 1 << i;
+            angles.max_altitude_deg = angles
+                .max_altitude_deg
+                .max((p.sun_altitude_deg - reference[2]).abs());
+            angles.max_azimuth_deg = angles.max_azimuth_deg.max(az.abs());
+        } else {
+            assert!(reference[2..].iter().all(|v| v.is_nan()));
+        }
+    }
     optional(row.sun_altitude_deg, cpp[4], 5e-7, "solar altitude");
     optional(row.sun_azimuth_deg, cpp[5], 5e-7, "solar azimuth");
 }
@@ -109,6 +147,7 @@ fn modeled_where_and_route_rows_match_cpp() {
         ('w', 1, 2_460_054, 0.678), // Hybrid in UT1.
         ('R', 1, 2_460_409, 0.262), // Profiled central duration.
         ('r', 2, 2_460_232, 0.247), // Annular, Almanac radius.
+        ('r', 0, 2_460_054, 0.678), // Hybrid, in UT1.
         ('R', 0, 2_460_409, 0.196), // Closed core width at low solar altitude.
         ('R', 0, 2_460_763, 0.95),  // Partial event has no central duration or width.
         ('B', 0, 2_460_409, 0.2),   // An incomplete final step.
@@ -129,6 +168,7 @@ fn modeled_where_and_route_rows_match_cpp() {
         request,
     );
     let mut rows = rows.iter();
+    let mut angles = RouteAngleComparison::default();
     for (mode, opts, day, f) in cases {
         let epoch = JulianDate::from_parts(day, f).unwrap();
         let models = (if opts & 1 == 0 {
@@ -179,7 +219,7 @@ fn modeled_where_and_route_rows_match_cpp() {
                     r.sun_altitude_deg.is_some_and(|alt| alt < 12.0) && r.path_width_km.is_some()
                 );
             }
-            compare_row(r, epoch, rows.next().unwrap());
+            compare_row(r, epoch, rows.next().unwrap(), &mut angles);
         } else {
             let end = epoch.add_seconds(1234.0).unwrap();
             let result = if mode == 'B' {
@@ -198,11 +238,20 @@ fn modeled_where_and_route_rows_match_cpp() {
                 end
             );
             for row in result {
-                compare_row(row, epoch, rows.next().unwrap());
+                compare_row(row, epoch, rows.next().unwrap(), &mut angles);
             }
         }
     }
     assert!(rows.next().is_none());
+    assert_eq!(
+        angles.type_mask, 0b111_1111,
+        "all route point kinds exercised"
+    );
+    assert!(angles.without_center > 0, "boundary angles with no center");
+    eprintln!(
+        "{} route points ({} with no center): max altitude/azimuth differences {:.6e}°/{:.6e}°",
+        angles.count, angles.without_center, angles.max_altitude_deg, angles.max_azimuth_deg,
+    );
 }
 
 #[test]

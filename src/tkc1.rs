@@ -1,6 +1,8 @@
 //! Explicit Taiyin TKC1 v1 catalogs and their elliptic two-body propagation.
 
 mod orbit;
+mod tke1;
+pub use tke1::KeplerFile;
 
 use std::ops::Range;
 use std::path::Path;

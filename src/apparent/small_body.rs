@@ -84,7 +84,7 @@ impl Ephemeris {
     ) -> Result<ApparentCartesian, Error> {
         self.apparent_cartesian_from(
             EARTH,
-            tt,
+            (tt, crate::time::tdb_from_tt(tt, self.tdb_model)),
             frame,
             offset,
             false,

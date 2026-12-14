@@ -1,0 +1,30 @@
+# Reversed row order to exercise runtime coverage sorting.
+TKE1
+version = 1
+target_id = 2000001
+center_id = 10
+method_id = 3001
+frame_id = 1
+jd_tdb_start = 2451545
+jd_tdb_end = 2451555
+element_count = 2
+element.0.jd_tdb_start = 2451550
+element.0.jd_tdb_end = 2451555
+element.0.epoch_jd_tdb = 2451550
+element.0.mu_au3_day2 = 0.0002959122082855911
+element.0.semi_major_axis_au = 2.78
+element.0.eccentricity = 0.092
+element.0.inclination_rad = 0.185
+element.0.longitude_ascending_node_rad = 1.40
+element.0.argument_periapsis_rad = 1.27
+element.0.mean_anomaly_at_epoch_rad = 0.40
+element.1.jd_tdb_start = 2451545
+element.1.jd_tdb_end = 2451550
+element.1.epoch_jd_tdb = 2451545
+element.1.mu_au3_day2 = 0.0002959122082855911
+element.1.semi_major_axis_au = 2.77
+element.1.eccentricity = 0.090
+element.1.inclination_rad = 0.187
+element.1.longitude_ascending_node_rad = 1.41
+element.1.argument_periapsis_rad = 1.26
+element.1.mean_anomaly_at_epoch_rad = 0.35

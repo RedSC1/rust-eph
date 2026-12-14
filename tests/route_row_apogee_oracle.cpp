@@ -29,6 +29,7 @@ void print_row(const SolarEclipseRouteRow& row, SplitJulianDate origin) {
             &row.north_limit, &row.south_limit, &row.half_magnitude_north_limit,
             &row.half_magnitude_south_limit}) {
         print_point(*point);
+        std::cout << ' ' << point->sun_altitude_deg << ' ' << point->sun_azimuth_deg;
     }
     std::cout << '\n';
 }

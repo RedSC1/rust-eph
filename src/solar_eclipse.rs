@@ -19,7 +19,7 @@ pub use route::{
     LocalSolarEclipseBoundary, SolarEclipseHorizonCurves, SolarEclipseMap, SolarEclipseMapBounds,
     SolarEclipseMapEdge, SolarEclipseMapProduct, SolarEclipseMapVertex, SolarEclipseMagnitudeCurves,
     SolarEclipsePartialContactCurves, SolarEclipsePath,
-    SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseRouteRow,
+    SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseRoutePoint, SolarEclipseRouteRow,
     SolarEclipseWhere,
 };
 

@@ -183,7 +183,16 @@ impl Ephemeris {
         offset: Option<crate::StationMotion>,
         options: StarMotionOptions,
     ) -> Result<State, Error> {
-        let reception = tdb_from_tt(tt, self.tdb_model);
+        self.star_icrf_motion_at(star, tdb_from_tt(tt, self.tdb_model), offset, options)
+    }
+
+    pub(crate) fn star_icrf_motion_at(
+        &mut self,
+        star: StarAstrometry,
+        reception: Epoch,
+        offset: Option<crate::StationMotion>,
+        options: StarMotionOptions,
+    ) -> Result<State, Error> {
         let (earth, a) = if options.mode.aberration() {
             self.state_at_epoch_with_derivatives::<true>(EARTH, SSB, reception)?
         } else {
