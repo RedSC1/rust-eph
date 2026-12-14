@@ -7,6 +7,9 @@ use super::{StarAstrometry, JULIAN_YEAR_DAYS};
 use crate::file_store::{Access, CatalogBytes};
 use crate::{Error, JulianDate};
 
+#[path = "tsf1.rs"]
+mod tsf1;
+
 const HEADER_BYTES: usize = 132;
 const STAR_BYTES: usize = 92;
 const ALIAS_BYTES: usize = 16;
@@ -35,6 +38,16 @@ pub struct CatalogStar<'a> {
 impl StarCatalog {
     pub fn load_tsc1(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open(path.as_ref(), Access::Read)
+    }
+
+    /// Load an explicit TSF1 v1 text file using the same in-memory catalog as TSC1.
+    pub fn load_tsf1(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::from_tsf1(&std::fs::read_to_string(path)?)
+    }
+
+    /// Parse a TSF1 v1 document. No discovery or file-system writes.
+    pub fn from_tsf1(text: &str) -> Result<Self, Error> {
+        Self::from_tsc1_bytes(tsf1::compile(text)?)
     }
 
     pub(crate) fn open(path: &Path, access: Access) -> Result<Self, Error> {

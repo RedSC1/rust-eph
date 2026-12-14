@@ -1,0 +1,19 @@
+# Independent user-defined catalog for compatibility testing.
+TSF1
+version=1
+star_count=2
+star.0.id=Barnard-Star
+star.0.name=Barnard's Star
+star.0.aliases=Barnard, HIP 87937
+star.0.ra_deg=269.452075
+star.0.dec_deg=4.693391
+star.0.pm_ra_mas_yr=-802.33
+star.0.pm_dec_mas_yr=10362.53
+star.0.parallax_mas=548.31
+star.0.radial_velocity_km_s=-110.47
+star.0.reference_epoch=2016.0
+star.0.magnitude=9.54
+star.1.id=TEST_DIRECTION
+star.1.aliases=测试星, DIR
+star.1.ra_deg=12.5
+star.1.dec_deg=-51.5

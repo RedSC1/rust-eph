@@ -128,7 +128,7 @@ impl HorizonGeometry {
 
 pub(crate) struct ObserverAtEpoch {
     pub(crate) icrf: State,
-    position_equator_km: Vector,
+    pub(crate) position_equator_km: Vector,
     pub(crate) east_north_up: [Vector; 3], // local basis expressed in the true equator
 }
 

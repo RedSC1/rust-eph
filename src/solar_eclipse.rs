@@ -2,6 +2,7 @@
 mod geometry;
 mod limb;
 mod local;
+mod meridian;
 mod route;
 
 pub use local::besselian::{
@@ -13,11 +14,12 @@ pub use local::{
     LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum,
     SolarEclipseContactAngles, VisibleLocalSolarContacts,
 };
+pub use meridian::SolarMeridianTransitFast;
 pub use route::{
-    SolarEclipseRouteRow,
     LocalSolarEclipseBoundary, SolarEclipseHorizonCurves, SolarEclipseMap, SolarEclipseMapBounds,
-    SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint,
-    SolarEclipsePolygon, SolarEclipseWhere,
+    SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePartialContactCurves, SolarEclipsePath,
+    SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseRouteRow,
+    SolarEclipseWhere,
 };
 
 use std::collections::VecDeque;

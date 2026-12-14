@@ -56,7 +56,7 @@ pub use heliacal::{
     HeliacalWeather,
 };
 pub use heliacal_search::{HeliacalEvent, HeliacalEventKind, HeliacalSearchResult};
-pub use houses::{HouseChart, HouseGeometry, HousePosition, HouseSystem};
+pub use houses::{HouseChart, HouseGeometry, HousePosition, HouseRates, HouseSystem};
 pub use lunar_eclipse::{
     LocalLunarEclipse, LocalLunarEclipseContact, LocalLunarEclipseContacts, LunarEclipse,
     LunarEclipseContacts, LunarEclipseGeometry, LunarEclipseKind,
@@ -95,15 +95,15 @@ pub use sidereal::{
     Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition, SiderealProjection,
 };
 pub use solar_eclipse::{
-    SolarEclipseRouteRow,
     LocalSolarEclipse, LocalSolarEclipseBoundary, LocalSolarEclipseCircumstances,
     LocalSolarEclipseContacts, LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult,
     LocalSolarVisibleMaximum, SolarBesselianCoefficients, SolarBesselianElements,
     SolarBesselianFitOptions, SolarBesselianPolynomial, SolarBesselianResiduals, SolarEclipse,
     SolarEclipseCentrality, SolarEclipseContactAngles, SolarEclipseContacts, SolarEclipseFilter,
     SolarEclipseGeometry, SolarEclipseHorizonCurves, SolarEclipseKind, SolarEclipseMap,
-    SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePath,
-    SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseWhere, VisibleLocalSolarContacts,
+    SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePartialContactCurves,
+    SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon,
+    SolarEclipseRouteRow, SolarEclipseWhere, SolarMeridianTransitFast, VisibleLocalSolarContacts,
 };
 pub use solar_time::EquationOfTime;
 pub use solar_transit::{
@@ -117,8 +117,8 @@ pub use sources::{
 };
 pub use stars::{CatalogStar, StarAstrometry, StarCatalog};
 pub use time::{
-    tai_to_tt, tdb_to_tt, tt_to_tai, tt_to_tdb, Dut1Sample, EarthOrientationSample, EopTable,
-    JulianDate, LeapSeconds, TdbModel, UtcConversion, UtcDateTime, UtcEstimateReason,
+    tai_to_tt, tdb_to_tt, tt_to_tai, tt_to_tdb, CalendarDateTime, Dut1Sample, EarthOrientationSample,
+    EopTable, JulianDate, LeapSeconds, TdbModel, UtcConversion, UtcDateTime, UtcEstimateReason,
     UtcTimeScales, UtcTimeSource,
 };
 pub use tkc1::{CatalogSmallBody, SmallBodyCatalog};
@@ -206,6 +206,7 @@ pub enum Error {
     InvalidSpk(&'static str),
     InvalidOpm2(&'static str),
     InvalidTsc1(&'static str),
+    InvalidTsf1,
     InvalidTkc1(&'static str),
     InvalidTll1(&'static str),
     InvalidLunarLimbView,
@@ -283,6 +284,7 @@ impl fmt::Display for Error {
             Self::InvalidSpk(reason) => write!(f, "invalid SPK: {reason}"),
             Self::InvalidOpm2(reason) => write!(f, "invalid OPM2: {reason}"),
             Self::InvalidTsc1(reason) => write!(f, "invalid TSC1: {reason}"),
+            Self::InvalidTsf1 => write!(f, "invalid TSF1 star catalog"),
             Self::InvalidTkc1(reason) => write!(f, "invalid TKC1: {reason}"),
             Self::InvalidTll1(reason) => write!(f, "invalid TLL1: {reason}"),
             Self::InvalidLunarLimbView => f.write_str("invalid lunar libration or limb direction"),

@@ -232,6 +232,44 @@ impl Ephemeris {
         self.search_lunar_solar_event(start, end, EpochScale::Ut1, Event::Phase(phase))
     }
 
+    /// All directional crossings of Moon minus Sun apparent longitude in
+    /// `[start, end]`, at any phase angle in radians. Uses Taiyin's one-day
+    /// default maximum step when none is given.
+    pub fn search_lunar_phase_crossings_tt(
+        &mut self,
+        phase_rad: f64,
+        start: JulianDate,
+        end: JulianDate,
+        max_step_days: Option<f64>,
+    ) -> Result<Vec<JulianDate>, Error> {
+        self.search_body_aspect_crossings_tt(
+            MOON,
+            SUN,
+            phase_rad,
+            start,
+            end,
+            Some(max_step_days.unwrap_or(1.0)),
+        )
+    }
+
+    /// As [Self::search_lunar_phase_crossings_tt], in UT1.
+    pub fn search_lunar_phase_crossings_ut1(
+        &mut self,
+        phase_rad: f64,
+        start: JulianDate,
+        end: JulianDate,
+        max_step_days: Option<f64>,
+    ) -> Result<Vec<JulianDate>, Error> {
+        self.search_body_aspect_crossings_ut1(
+            MOON,
+            SUN,
+            phase_rad,
+            start,
+            end,
+            Some(max_step_days.unwrap_or(1.0)),
+        )
+    }
+
     /// First crossing of the specified direction in `(start, end]` at TT.
     /// Solves zero apparent geocentric lunar latitude in the true ecliptic
     /// of date. This is an event, not an instantaneous osculating node.

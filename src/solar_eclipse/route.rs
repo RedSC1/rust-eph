@@ -1,6 +1,7 @@
 //! Geographic curves of Taiyin's solar eclipse routes.
 
 mod boundary;
+mod contacts;
 mod core_horizon;
 mod horizon;
 mod map;
@@ -8,6 +9,7 @@ mod profiled;
 mod row;
 
 pub use boundary::LocalSolarEclipseBoundary;
+pub use contacts::SolarEclipsePartialContactCurves;
 pub use horizon::SolarEclipseHorizonCurves;
 pub use row::SolarEclipseRouteRow;
 use horizon::{HorizonProjections, HorizonSweep};
@@ -351,6 +353,22 @@ enum GridSpacing {
     DenseAtEnds,
 }
 
+fn route_sample_ranges(
+    eclipse: SolarEclipse,
+) -> Result<([JulianDate; 2], [JulianDate; 2]), Error> {
+    let peak = eclipse.maximum;
+    let core = match (eclipse.contacts.c1, eclipse.contacts.c4) {
+        (Some(start), Some(end)) if end > start => [start, end],
+        _ => [shift_days(peak, -3.0 / 24.0)?, shift_days(peak, 3.0 / 24.0)?],
+    };
+    let wide = if eclipse.contacts.p4 > eclipse.contacts.p1 {
+        [eclipse.contacts.p1, eclipse.contacts.p4]
+    } else {
+        core
+    };
+    Ok((core, wide))
+}
+
 fn padded_epochs(
     start: JulianDate,
     end: JulianDate,
@@ -687,18 +705,7 @@ impl Ephemeris {
         models: EclipseModels<'_>,
     ) -> Result<SolarEclipsePath, Error> {
         let peak = eclipse.maximum;
-        let (start, end) = match (eclipse.contacts.c1, eclipse.contacts.c4) {
-            (Some(start), Some(end)) if end > start => (start, end),
-            _ => (
-                shift_days(peak, -3.0 / 24.0)?,
-                shift_days(peak, 3.0 / 24.0)?,
-            ),
-        };
-        let (wide_start, wide_end) = if eclipse.contacts.p4 > eclipse.contacts.p1 {
-            (eclipse.contacts.p1, eclipse.contacts.p4)
-        } else {
-            (start, end)
-        };
+        let ([start, end], [wide_start, wide_end]) = route_sample_ranges(eclipse)?;
         let max_offset = days_from(wide_start, peak)
             .abs()
             .max(days_from(wide_end, peak).abs());

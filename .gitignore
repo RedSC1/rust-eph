@@ -34,6 +34,7 @@ __pycache__/
 *.opc
 *.tsc1
 *.tsf1
+!/tests/fixtures/manual-stars.tsf1
 *.se1
 *.se3
 *.bsp.gz

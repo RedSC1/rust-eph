@@ -26,6 +26,7 @@ pub enum FileType {
     Opm2,
     Spk,
     Tsc1,
+    Tsf1,
 }
 
 impl FileType {
@@ -34,6 +35,7 @@ impl FileType {
             Self::Opm2 => "opm2",
             Self::Spk => "spk",
             Self::Tsc1 => "tsc1",
+            Self::Tsf1 => "tsf1",
         }
     }
 }
@@ -202,6 +204,7 @@ pub fn load_with_options(
 }
 
 /// Mount a file or package using shared, read-only file-backed mappings.
+/// TSF1 text catalogs are parsed into an owned buffer instead.
 ///
 /// # Safety
 ///
@@ -234,8 +237,12 @@ fn mount_path(
         FileType::Spk => Mount::Spk(Arc::new(spk::Kernel::open_with_access(&path, access)?)),
         FileType::Opm2 if path.is_dir() => Mount::Package(Arc::new(Package::new(path, access)?)),
         FileType::Opm2 => Mount::Opm(Arc::new(opm2::File::open(&path, None, access)?)),
-        FileType::Tsc1 => {
-            let catalog = Arc::new(StarCatalog::open(&path, access)?);
+        FileType::Tsc1 | FileType::Tsf1 => {
+            let catalog = Arc::new(if format == FileType::Tsf1 {
+                StarCatalog::load_tsf1(&path)?
+            } else {
+                StarCatalog::open(&path, access)?
+            });
             let mut registry = registry().write().map_err(|_| poisoned())?;
             let group = registry.entry(id);
             if group.stars.is_some() {
@@ -400,7 +407,7 @@ impl Ephemeris {
         .map(|result| result.0)
     }
 
-    /// Look up a fixed star in the default source's TSC1 catalog. Returns
+    /// Look up a fixed star in the default source's TSC1 or TSF1 catalog. Returns
     /// owned astrometry so it can be passed straight back to this instance.
     /// Does not evaluate an orbit or use another catalog on a miss.
     pub fn star(&self, name: &str) -> Result<StarAstrometry, Error> {

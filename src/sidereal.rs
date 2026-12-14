@@ -305,6 +305,16 @@ impl StellarAnchor {
 }
 
 impl SiderealHouseChart {
+    fn rate_sample(self) -> ([f64; 12], [f64; 5]) {
+        (
+            self.cusps_rad,
+            [
+                self.geometry.armc_rad(), self.ascendant_rad, self.midheaven_rad,
+                self.vertex_rad, self.east_point_rad,
+            ],
+        )
+    }
+
     fn from_geometry(
         chart: HouseChart,
         ayanamsha: AyanamshaOffset,
@@ -556,6 +566,42 @@ impl Ephemeris {
     ) -> Result<SiderealHouseChart, Error> {
         let ut1 = self.tt_to_ut1(tt)?;
         self.sidereal_houses_at(ut1, tt, longitude_rad, latitude_rad, system, model)
+    }
+
+    /// Sidereal chart and optional centered ±1 s rates, per TT day.
+    pub fn sidereal_houses_tt_with_rates(
+        &mut self,
+        tt: JulianDate,
+        longitude_rad: f64,
+        latitude_rad: f64,
+        system: HouseSystem,
+        model: Ayanamsha,
+    ) -> Result<(SiderealHouseChart, Option<crate::HouseRates>), Error> {
+        let moving_zero = model.fixed_frame(self.precession_model())?.is_some();
+        let mut sample = |t| self.sidereal_houses_tt(t, longitude_rad, latitude_rad, system, model);
+        let chart = sample(tt)?;
+        let rates = crate::houses::house_rates(tt, system, moving_zero, |t| {
+            sample(t).map(SiderealHouseChart::rate_sample)
+        });
+        Ok((chart, rates))
+    }
+
+    /// Same as [Self::sidereal_houses_tt_with_rates], with rates per UT1 day.
+    pub fn sidereal_houses_ut1_with_rates(
+        &mut self,
+        ut1: JulianDate,
+        longitude_rad: f64,
+        latitude_rad: f64,
+        system: HouseSystem,
+        model: Ayanamsha,
+    ) -> Result<(SiderealHouseChart, Option<crate::HouseRates>), Error> {
+        let moving_zero = model.fixed_frame(self.precession_model())?.is_some();
+        let mut sample = |t| self.sidereal_houses_ut1(t, longitude_rad, latitude_rad, system, model);
+        let chart = sample(ut1)?;
+        let rates = crate::houses::house_rates(ut1, system, moving_zero, |t| {
+            sample(t).map(SiderealHouseChart::rate_sample)
+        });
+        Ok((chart, rates))
     }
 
     fn sidereal_houses_at(

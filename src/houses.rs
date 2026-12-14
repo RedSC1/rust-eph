@@ -71,6 +71,54 @@ pub struct HouseChart {
     pub geometry: HouseGeometry,
 }
 
+/// Angular derivatives in radians per day of the input time scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HouseRates {
+    pub cusps_rad_per_day: [f64; 12],
+    pub armc_rad_per_day: f64,
+    pub ascendant_rad_per_day: f64,
+    pub midheaven_rad_per_day: f64,
+    pub vertex_rad_per_day: f64,
+    pub east_point_rad_per_day: f64,
+}
+
+pub(crate) fn house_rates(
+    time: JulianDate,
+    system: HouseSystem,
+    moving_zero: bool,
+    mut sample: impl FnMut(JulianDate) -> Result<([f64; 12], [f64; 5]), Error>,
+) -> Option<HouseRates> {
+    let (before, axes_before) = sample(time.add_seconds(-1.0).ok()?).ok()?;
+    let (after, axes_after) = sample(time.add_seconds(1.0).ok()?).ok()?;
+    let delta: [f64; 12] = std::array::from_fn(|i| signed(after[i] - before[i]));
+    let limit = if moving_zero { 15_f64.to_radians() } else { 1e-12 };
+    if system == HouseSystem::WholeSign && delta.iter().any(|x| x.abs() > limit) {
+        return None;
+    }
+    let [armc, asc, mc, vertex, east]: [f64; 5] =
+        std::array::from_fn(|i| signed(axes_after[i] - axes_before[i]) * 43200.0);
+    Some(HouseRates {
+        cusps_rad_per_day: delta.map(|x| x * 43200.0),
+        armc_rad_per_day: armc,
+        ascendant_rad_per_day: asc,
+        midheaven_rad_per_day: mc,
+        vertex_rad_per_day: vertex,
+        east_point_rad_per_day: east,
+    })
+}
+
+impl HouseChart {
+    fn rate_sample(self) -> ([f64; 12], [f64; 5]) {
+        (
+            self.cusps_rad,
+            [
+                self.geometry.armc_rad(), self.ascendant_rad, self.midheaven_rad,
+                self.vertex_rad, self.east_point_rad,
+            ],
+        )
+    }
+}
+
 /// Local apparent sidereal angle (ARMC), geographic latitude, and true
 /// obliquity. Independent of any chosen house system; all angles are radians.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -219,6 +267,36 @@ impl Ephemeris {
     ) -> Result<HouseChart, Error> {
         self.house_geometry_tt(tt, longitude_rad, latitude_rad)?
             .houses(system)
+    }
+
+    /// Chart and optional centered ±1 s rates, in radians per TT day.
+    /// Whole-sign discontinuities or unavailable side samples keep the
+    /// chart valid but return no rates.
+    pub fn houses_tt_with_rates(
+        &mut self,
+        tt: JulianDate,
+        longitude_rad: f64,
+        latitude_rad: f64,
+        system: HouseSystem,
+    ) -> Result<(HouseChart, Option<HouseRates>), Error> {
+        let mut sample = |t| self.houses_tt(t, longitude_rad, latitude_rad, system);
+        let chart = sample(tt)?;
+        let rates = house_rates(tt, system, false, |t| sample(t).map(HouseChart::rate_sample));
+        Ok((chart, rates))
+    }
+
+    /// Same as [Self::houses_tt_with_rates], with rates per UT1 day.
+    pub fn houses_ut1_with_rates(
+        &mut self,
+        ut1: JulianDate,
+        longitude_rad: f64,
+        latitude_rad: f64,
+        system: HouseSystem,
+    ) -> Result<(HouseChart, Option<HouseRates>), Error> {
+        let mut sample = |t| self.houses_ut1(t, longitude_rad, latitude_rad, system);
+        let chart = sample(ut1)?;
+        let rates = house_rates(ut1, system, false, |t| sample(t).map(HouseChart::rate_sample));
+        Ok((chart, rates))
     }
 
     pub(crate) fn house_geometry_at(

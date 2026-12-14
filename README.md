@@ -219,9 +219,10 @@ onward or affects precise EOP conversion.
 - **SPK directories:** lookup opens `<NAIF target ID>.bsp` directly. A
   multi-target kernel such as `de441.bsp` can instead be mounted as a file;
   it doesn't need one copy per target.
-- **TSC1:** each group may mount one shared read-only catalog. `eph.star(name)`
+- **TSC1 / TSF1:** each group may mount one shared catalog. `eph.star(name)`
   returns astrometry without querying the group's orbit files; use
   `star_apparent_tt` for the apparent place using the same group's Sun and Earth.
+  TSF1 is a text catalog parsed once at load time; TSC1 also supports mapping.
 - **Resolution:** mounts may supply different targets or disjoint coverage.
   If multiple mounts cover the same target at the requested epoch, the
   named-source query reports an ambiguity. Keep competing DE releases in
@@ -644,6 +645,14 @@ the unadjusted model for DE442. The direct split-UT1 comparison checks all
 the named tidal presets against Taiyin, including the ancient and annual-table
 joins.
 
+For a calendar label in an already-known scale (e.g. historical UT1), use
+`JulianDate::from_calendar(CalendarDateTime { year, month, day, hour, minute, second })`
+and `jd.to_calendar()`. These use the Julian calendar through 1582-10-04 and
+the Gregorian calendar from 1582-10-15, with astronomical year numbering
+(year 0 is 1 BCE). Omitted reform dates and invalid fields are errors. This
+is a calendar conversion, not a UTC or ΔT conversion; use `UtcDateTime`
+when you need a UTC label or leap seconds.
+
 ### Geocentric apparent longitude rate
 
 ```rust
@@ -781,6 +790,13 @@ site parallax after the geocentric apparent solve. For the full topocentric
 calculation or a non-daily window, use `search_rise_set_ut1` above. Difficult
 windows use the bounded search with the same ephemeris.
 
+For the Sun's upper meridian transit near local mean noon, use
+`eph.solar_meridian_transit_fast_ut1(center_ut1, site)` or its `_tt` variant.
+It uses a three-point hour-angle predictor and topocentric refinement, and
+returns the TT and UT1 event times, unrefracted altitude and azimuth, and
+evaluation counts. This shortcut uses a WGS84 site without observed polar
+motion or LOD corrections; use the ordinary transit search for those.
+
 Searches return the first requested event in `(start, end]`. They use the
 same topocentric pipeline, supplied site and selected DE solution's TT−UT1
 preset. Sites with additional Earth rotation corrections keep that sample
@@ -898,6 +914,12 @@ ephemeris data. An evaluation failure is returned immediately; neither the
 selected precession or nutation models nor the loaded SPK are replaced. The solver
 samples only reception epochs inside the window; apparent-place light time
 still requires coverage at the corresponding emission epochs.
+
+To collect **all** directional Moon-minus-Sun crossings at a custom angle,
+use `eph.search_lunar_phase_crossings_tt(angle_rad, start, end, None)` or
+its `_ut1` variant. This separate bulk search includes both endpoints and
+defaults to a maximum grid step of one day. For example, `45_f64.to_radians()`
+selects the waxing 45° phase, not both unsigned 45° elongations.
 
 ## Planetary longitude events
 
@@ -1266,6 +1288,12 @@ and sunset edge. These use Taiyin's projected Earth limb and connect to the
 penumbral limits where present. A branch may contain a single connector.
 They are map curves, not rise/set predictions for an individual observer.
 
+Use `solar_eclipse_partial_contacts_tt(near_tt, samples, models)` or its
+`_ut1` variant for the projected-limb **partial begin and end** curves
+(`begin_a/b`, `end_a/b`). These are separate from the sunrise/sunset maximum
+curves. An uninterrupted intersection occupies only `begin_a/b`, as in
+Taiyin. Ordinary path and map calls do not compute these extra curves.
+
 A partial eclipse returns the available penumbral curves, with all three
 central curves empty. A north or south limit is empty if that side of the
 shadow does not intersect Earth. `None` means no eclipse in the selected
@@ -1476,6 +1504,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 are already known. Longitude is east-positive, all angles are radians, and
 house numbers start at 1. The chart includes ASC, MC, Vertex and East Point.
 
+Use `houses_tt_with_rates` / `houses_ut1_with_rates` or the corresponding
+`sidereal_houses_*_with_rates` when velocities are needed. They return the
+chart and optional cusp, ARMC, ASC, MC, Vertex and East Point rates in radians
+per day of the input scale. Rates use centered ±1 s samples and are absent
+at a Whole Sign discontinuity or if a neighboring chart is undefined.
+
 | Systems | Fractional position |
 | --- | --- |
 | Placidus, Koch, Regiomontanus, Campanus, Alcabitius, Polich/Page, Meridian | System-specific geometry using both ecliptic longitude and latitude |
@@ -1605,6 +1639,11 @@ Mount a TSC1 v1 catalog in a named source to use `eph.star(name)`, or load it
 directly as below. Taiyin's `stars-bright-v5.tsc1` lite catalog accepts names and
 aliases such as `Spica` and `角宿一`. RustEph neither bundles a catalog nor
 searches for one automatically.
+
+For a hand-written Taiyin TSF1 v1 catalog, use `StarCatalog::load_tsf1(path)`,
+`StarCatalog::from_tsf1(text)`, or mount the file with `FileType::Tsf1`.
+The loader compiles it into memory and uses the same alias and astrometry
+lookup as TSC1. See the [two-star TSF1 example](tests/fixtures/manual-stars.tsf1).
 
 ```rust
 use rust_eph::{ApparentFrame, Ephemeris, JplRelease, JulianDate, StarCatalog};
@@ -1925,6 +1964,18 @@ the ΔT policy, or apply observed EOP corrections.
 GitHub Actions runs the self-contained `cargo test --locked` suite on Linux,
 macOS and Windows. The external data and C++ oracles are opt-in and are not
 downloaded by that workflow.
+
+To compare cusp and axis rates, lunar phase batches, fast solar meridian
+transits, partial solar eclipse contact curves, historical calendar dates,
+and TSF1 against Taiyin:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/remaining_parity_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_astrology_extension.a" \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rusteph-remaining-parity
+DE441_OPM2_SHARD=/path/to/600y LUNA_REMAINING_PARITY_ORACLE=/tmp/rusteph-remaining-parity \
+    cargo test --release --locked --test remaining_parity_opm2 -- --include-ignored --nocapture
+```
 
 To verify the visual magnitude models on the same DE442 and physical-center
 kernels, compile the Taiyin oracle below. The satellite directory must
