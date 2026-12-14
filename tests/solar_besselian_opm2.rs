@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use rust_eph::{
-    Ephemeris, Error, JplRelease, JulianDate, SolarBesselianElements, SolarBesselianFitOptions,
-    SolarEclipseKind,
+    EclipseModels, EclipseMoonRadius, Ephemeris, Error, JplRelease, JulianDate,
+    SolarBesselianElements, SolarBesselianFitOptions, SolarEclipseKind,
 };
 
 fn env(key: &str) -> PathBuf {
@@ -58,6 +58,21 @@ fn elements(
 #[test]
 #[ignore = "requires DE441 OPM2 and the Taiyin Besselian oracle"]
 fn solar_besselian_elements_and_fits_match_taiyin() {
+    compare_elements_and_fits(false);
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2 and the Taiyin Besselian oracle"]
+fn almanac_besselian_elements_and_fits_match_taiyin() {
+    compare_elements_and_fits(true);
+}
+
+fn compare_elements_and_fits(almanac: bool) {
+    let models = EclipseModels::default().with_moon_radius(if almanac {
+        EclipseMoonRadius::Almanac
+    } else {
+        EclipseMoonRadius::Mean
+    });
     let shard = env("DE441_OPM2_SHARD");
     let paths = ["sun", "emb", "moon"].map(|key| shard.join(format!("{key}.opm2")));
     let mut eph = Ephemeris::load_opm2_parts(paths, JplRelease::De441).unwrap();
@@ -76,11 +91,16 @@ fn solar_besselian_elements_and_fits_match_taiyin() {
         let center = JulianDate::from_jd(jd).unwrap();
         for h in [-4.125, 0.0, 4.125] {
             let (d, f) = center.add_seconds(h * 3600.0).unwrap().parts();
-            writeln!(input, "E {d} {f:.17}").unwrap();
+            writeln!(input, "{} {d} {f:.17}", if almanac { 'A' } else { 'E' }).unwrap();
         }
         let (d, f) = center.parts();
         for (span, step, degree) in fits {
-            writeln!(input, "P {d} {f:.17} {span} {step} {degree}").unwrap();
+            writeln!(
+                input,
+                "{} {d} {f:.17} {span} {step} {degree}",
+                if almanac { 'Q' } else { 'P' }
+            )
+            .unwrap();
         }
     }
     let out = run_oracle(shard, input);
@@ -94,12 +114,18 @@ fn solar_besselian_elements_and_fits_match_taiyin() {
         let mut previous = None;
         for h in [-4.125, 0.0, 4.125] {
             let t = center.add_seconds(h * 3600.0).unwrap();
-            let e = eph.solar_besselian_elements_tt(t).unwrap();
+            let e = eph
+                .solar_besselian_elements_tt_with_models(t, models)
+                .unwrap();
             elements(e, &mut rows.next().unwrap(), &mut max_elements, name);
             let ut1 = eph.tt_to_ut1(t).unwrap();
-            assert_eq!(e, eph.solar_besselian_elements_at(ut1, t).unwrap());
+            assert_eq!(
+                e,
+                eph.solar_besselian_elements_at_with_models(ut1, t, models)
+                    .unwrap()
+            );
             let shifted = eph
-                .solar_besselian_elements_at(ut1.add_seconds(1.0).unwrap(), t)
+                .solar_besselian_elements_at_with_models(ut1.add_seconds(1.0).unwrap(), t, models)
                 .unwrap();
             assert_eq!(e.x, shifted.x);
             assert!(
@@ -116,10 +142,16 @@ fn solar_besselian_elements_and_fits_match_taiyin() {
                 sample_step_hours: step,
                 degree,
             };
-            let p = eph.solar_besselian_polynomial_tt(center, options).unwrap();
+            let p = eph
+                .solar_besselian_polynomial_tt_with_models(center, options, models)
+                .unwrap();
             assert_eq!(p.center_tt(), center);
             assert_eq!(p.options(), options);
-            assert_eq!(p.center(), eph.solar_besselian_elements_tt(center).unwrap());
+            assert_eq!(
+                p.center(),
+                eph.solar_besselian_elements_tt_with_models(center, models)
+                    .unwrap()
+            );
             let mut row = rows.next().unwrap();
             elements(p.center(), &mut row, &mut max_elements, &label);
             let r = p.max_residual();

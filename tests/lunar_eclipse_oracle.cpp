@@ -109,7 +109,8 @@ static double exact_offset(const NativeCalcContext& ctx,
 template <class Result>
 static void print_row(
     const NativeCalcContext& ctx, const Result& e, const SplitJulianDate& start,
-    const SplitJulianDate& maximum, const SplitJulianDate* contacts, bool direct, bool ut1
+    const SplitJulianDate& maximum, const SplitJulianDate* contacts, bool direct, bool ut1,
+    bool geometry = false
 ) {
     std::cout << e.kind << ' ' << offset_seconds(maximum, start) << ' '
               << e.penumbral_magnitude << ' ' << e.umbral_magnitude;
@@ -120,6 +121,10 @@ static void print_row(
         for (size_t j = 0; j < TAIYIN_LUNAR_ECLIPSE_CONTACT_COUNT; ++j)
             std::cout << ' ' << (j == TAIYIN_LUNAR_ECLIPSE_CONTACT_GREATEST
                 ? offset_seconds(maximum, start) : exact_offset(ctx, contacts[j], start, j, false, ut1));
+    }
+    if (geometry) {
+        std::cout << ' ' << e.axis_distance_rad << ' ' << e.umbra_radius_rad
+            << ' ' << e.penumbra_radius_rad << ' ' << e.moon_radius_rad;
     }
     std::cout << '\n';
 }
@@ -311,13 +316,13 @@ int main(int argc, char** argv) {
                 status = solve_lunar_eclipse_at(&ctx, start, flags, &r, &diagnostic);
                 count = status == TAIYIN_STATUS_OK && r.kind != TAIYIN_ECLIPSE_NONE;
                 std::cout << status << ' ' << count << '\n';
-                if (count) print_row(ctx, r, start, r.maximum_jd_tt, r.contact_jd_tt, false, false);
+                if (count) print_row(ctx, r, start, r.maximum_jd_tt, r.contact_jd_tt, false, false, mode == "--lunar-opm2-public");
             } else {
                 auto& r = ut_results[0];
                 status = solve_lunar_eclipse_at_ut(&ctx, start, flags, &r, &diagnostic);
                 count = status == TAIYIN_STATUS_OK && r.kind != TAIYIN_ECLIPSE_NONE;
                 std::cout << status << ' ' << count << '\n';
-                if (count) print_row(ctx, r, start, r.maximum_jd_ut, r.contact_jd_ut, false, true);
+                if (count) print_row(ctx, r, start, r.maximum_jd_ut, r.contact_jd_ut, false, true, mode == "--lunar-opm2-public");
             }
             continue;
         }
@@ -342,7 +347,7 @@ int main(int argc, char** argv) {
             if (status != TAIYIN_STATUS_OK) continue;
             for (size_t i = 0; i < count; ++i) {
                 auto& r = tt_results[i];
-                print_row(ctx, r, start, r.maximum_jd_tt, r.contact_jd_tt, lunar_direct, false);
+                print_row(ctx, r, start, r.maximum_jd_tt, r.contact_jd_tt, lunar_direct, false, mode == "--lunar-opm2-public");
             }
         } else if (scale == 'U') {
             const auto status = search_lunar_eclipses_ut(&ctx, start, end, kind_filter, flags,
@@ -351,7 +356,7 @@ int main(int argc, char** argv) {
             if (status != TAIYIN_STATUS_OK) continue;
             for (size_t i = 0; i < count; ++i) {
                 auto& r = ut_results[i];
-                print_row(ctx, r, start, r.maximum_jd_ut, r.contact_jd_ut, lunar_direct, true);
+                print_row(ctx, r, start, r.maximum_jd_ut, r.contact_jd_ut, lunar_direct, true, mode == "--lunar-opm2-public");
             }
         } else {
             return 4;

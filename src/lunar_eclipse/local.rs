@@ -234,18 +234,35 @@ impl Ephemeris {
         options: LocalEclipseVisibilityOptions,
         models: EclipseModels<'_>,
     ) -> Result<Option<LocalLunarEclipse>, Error> {
+        self.search_local_lunar_eclipse_direction(
+            start,
+            end,
+            observer,
+            refraction,
+            scale,
+            options,
+            models,
+            EclipseSearchDirection::Next,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_local_lunar_eclipse_direction(
+        &mut self,
+        mut start: JulianDate,
+        mut end: JulianDate,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        scale: Scale,
+        options: LocalEclipseVisibilityOptions,
+        models: EclipseModels<'_>,
+        direction: EclipseSearchDirection,
+    ) -> Result<Option<LocalLunarEclipse>, Error> {
         require_interval(start, end)?;
         let horizon = prepare(observer, refraction)?;
-        let mut cursor = start;
-        while cursor < end {
-            let Some(eclipse) = self.search_global_lunar_eclipse(
-                cursor,
-                end,
-                scale,
-                EclipseSearchDirection::Next,
-                &[],
-                models,
-            )?
+        while start < end {
+            let Some(eclipse) =
+                self.search_global_lunar_eclipse(start, end, scale, direction, &[], models)?
             else {
                 break;
             };
@@ -260,9 +277,56 @@ impl Ephemeris {
             if result.visible || options.visibility == LocalEclipseVisibility::IncludeInvisible {
                 return Ok(Some(result));
             }
-            cursor = eclipse.maximum;
+            match direction {
+                EclipseSearchDirection::Next => start = eclipse.maximum,
+                EclipseSearchDirection::Previous => end = eclipse.maximum,
+            }
         }
         Ok(None)
+    }
+
+    /// Last local lunar eclipse whose global maximum is in `[start, end)` (TT).
+    pub fn search_previous_local_lunar_eclipse_tt(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        options: LocalEclipseVisibilityOptions,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<LocalLunarEclipse>, Error> {
+        self.search_local_lunar_eclipse_direction(
+            start,
+            end,
+            observer,
+            refraction,
+            Scale::Tt,
+            options,
+            models,
+            EclipseSearchDirection::Previous,
+        )
+    }
+
+    /// As [`Self::search_previous_local_lunar_eclipse_tt`], in UT1.
+    pub fn search_previous_local_lunar_eclipse_ut1(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        refraction: Refraction,
+        options: LocalEclipseVisibilityOptions,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<LocalLunarEclipse>, Error> {
+        self.search_local_lunar_eclipse_direction(
+            start,
+            end,
+            observer,
+            refraction,
+            Scale::Ut1,
+            options,
+            models,
+            EclipseSearchDirection::Previous,
+        )
     }
 
     /// First locally visible lunar eclipse whose global maximum is in

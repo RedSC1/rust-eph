@@ -3,6 +3,7 @@
 #include "taiyin/body_id.h"
 #include "taiyin/corrections.h"
 #include "taiyin/dispatch.h"
+#include "taiyin/lunar_limb_tll1.h"
 #include "taiyin/physical_constants.h"
 #include "taiyin/runtime/eclipse_search.h"
 #include "taiyin/runtime/runtime.h"
@@ -18,11 +19,15 @@ int main(int argc, char** argv) {
     using namespace taiyin::runtime;
     bool map_mode = false;
     bool corrections = false;
-    if (argc < 2 || argc > 4) return 2;
+    bool almanac = false;
+    const char* limb = nullptr;
+    if (argc < 2) return 2;
     for (int i = 2; i < argc; ++i) {
         const std::string option(argv[i]);
         if (option == "--map" && !map_mode) map_mode = true;
         else if (option == "--corrections" && !corrections) corrections = true;
+        else if (option == "--almanac" && !almanac) almanac = true;
+        else if (option == "--limb" && !limb && i + 1 < argc) limb = argv[++i];
         else return 2;
     }
     const std::string root(argv[1]);
@@ -38,6 +43,8 @@ int main(int argc, char** argv) {
     config.load_builtin_eop = false;
     config.strict_discovery = true;
     if (!initialize_global_ephemeris_runtime(config)) return 3;
+    if (limb && load_global_lunar_limb_model(limb) != TAIYIN_STATUS_OK) return 3;
+    const uint64_t flags = limb ? uint64_t(TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION) : 0u;
 
     NativeCalcContext context;
     if (native_context_set_geocentric_observer(&context, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB) != TAIYIN_STATUS_OK
@@ -58,7 +65,7 @@ int main(int argc, char** argv) {
     context.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
     context.model_context.precession_model_id = dispatch::PRECESSION_VONDRAK2011;
     context.model_context.nutation_model_id = dispatch::NUTATION_IAU2000B;
-    context.eclipse_moon_radius_model_id = dispatch::ECLIPSE_MOON_MEAN;
+    context.eclipse_moon_radius_model_id = almanac ? dispatch::ECLIPSE_MOON_ALMANAC : dispatch::ECLIPSE_MOON_MEAN;
 
     std::cout << std::setprecision(17);
     int ut1;
@@ -73,7 +80,7 @@ int main(int argc, char** argv) {
             if (eclipse_ut_to_tt(context, seed, &tt, nullptr, nullptr) != TAIYIN_STATUS_OK) return 7;
         }
         SolarEclipseResult event;
-        auto status = solve_solar_eclipse_at(&context, tt, TAIYIN_ECLIPSE_INCLUDE_CONTACTS, &event, nullptr);
+        auto status = solve_solar_eclipse_at(&context, tt, flags | TAIYIN_ECLIPSE_INCLUDE_CONTACTS, &event, nullptr);
         if (status != TAIYIN_STATUS_OK) return 7;
         std::cout << (event.kind & TAIYIN_ECLIPSE_ALL_SOLAR);
         const SplitJulianDate epochs[] = {event.maximum_jd_tt,
@@ -84,19 +91,22 @@ int main(int argc, char** argv) {
         for (const auto& epoch : epochs) {
             std::cout << ' ' << epoch.day_number << ' ' << epoch.day_fraction;
         }
-        std::cout << '\n';
+        std::cout << ' ' << event.axis_distance_km << ' ' << event.penumbra_radius_km
+            << ' ' << event.core_radius_km << ' ' << event.penumbral_margin_km
+            << ' ' << event.central_margin_km << ' ' << event.maximum_latitude_deg
+            << ' ' << event.maximum_longitude_deg << '\n';
         if (map_mode) {
             SolarEclipseRouteProductSummary summary{};
             const auto query = ut1 ? compute_solar_eclipse_route_map_product_ut_with_options
                 : compute_solar_eclipse_route_map_product_tt_with_options;
-            status = query(&context, seed, 0, samples, nullptr, 0, &count, &summary, nullptr);
+            status = query(&context, seed, flags, samples, nullptr, 0, &count, &summary, nullptr);
             if (status != TAIYIN_STATUS_OK) {
                 std::cerr << status << " while measuring map at JD " << day << '\n';
                 return 8;
             }
             std::vector<SolarEclipseRouteProductPoint> vertices(count);
             if (count != 0) {
-                status = query(&context, seed, 0, samples, vertices.data(), vertices.size(), &count, &summary, nullptr);
+                status = query(&context, seed, flags, samples, vertices.data(), vertices.size(), &count, &summary, nullptr);
                 if (status != TAIYIN_STATUS_OK || count != vertices.size()) return 9;
             }
             std::cout << summary.flags << ' ' << summary.core_polygon_point_count << ' '
@@ -113,13 +123,13 @@ int main(int argc, char** argv) {
         }
         const auto query = ut1 ? compute_solar_eclipse_route_curves_ut_with_options
             : compute_solar_eclipse_route_curves_tt_with_options;
-        status = query(&context, seed, 0, samples, nullptr, 0, &count, nullptr);
+        status = query(&context, seed, flags, samples, nullptr, 0, &count, nullptr);
         if (status != TAIYIN_STATUS_OK) {
             std::cerr << status << " while measuring route at JD " << day << '\n';
             return 5;
         }
         std::vector<SolarEclipseRouteCurvePoint> points(count);
-        status = query(&context, seed, 0, samples, points.data(), count, &count, nullptr);
+        status = query(&context, seed, flags, samples, points.data(), count, &count, nullptr);
         if (status != TAIYIN_STATUS_OK) return 6;
         for (const auto& point : points) {
             if (point.curve_kind == TAIYIN_SOLAR_ROUTE_CURVE_CENTER_LINE

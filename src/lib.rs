@@ -59,14 +59,14 @@ pub use heliacal_search::{HeliacalEvent, HeliacalEventKind, HeliacalSearchResult
 pub use houses::{HouseChart, HouseGeometry, HousePosition, HouseSystem};
 pub use lunar_eclipse::{
     LocalLunarEclipse, LocalLunarEclipseContact, LocalLunarEclipseContacts, LunarEclipse,
-    LunarEclipseContacts, LunarEclipseKind,
+    LunarEclipseContacts, LunarEclipseGeometry, LunarEclipseKind,
 };
 pub use lunar_events::{LunarNode, LunarPhase};
 pub use lunar_limb::{
     iau2009_moon_j2000_to_mean_earth_matrix, lunar_limb_view_body_fixed, lunar_limb_view_j2000,
     LunarLimbModel, LunarLimbView,
 };
-pub use lunar_points::{LunarPoint, LunarPointFrame, LunarPointPosition};
+pub use lunar_points::{LunarApogeeModel, LunarApogeePosition, LunarPoint, LunarPointFrame, LunarPointPosition};
 pub use observer::{
     EarthRotationCorrections, GeodeticObserver, HorizontalPosition, HorizontalRates,
     ObservedMotion, ObservedOptions, StationMotion,
@@ -95,14 +95,15 @@ pub use sidereal::{
     Ayanamsha, AyanamshaOffset, SiderealHouseChart, SiderealPosition, SiderealProjection,
 };
 pub use solar_eclipse::{
+    SolarEclipseRouteRow,
     LocalSolarEclipse, LocalSolarEclipseBoundary, LocalSolarEclipseCircumstances,
     LocalSolarEclipseContacts, LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult,
     LocalSolarVisibleMaximum, SolarBesselianCoefficients, SolarBesselianElements,
     SolarBesselianFitOptions, SolarBesselianPolynomial, SolarBesselianResiduals, SolarEclipse,
     SolarEclipseCentrality, SolarEclipseContactAngles, SolarEclipseContacts, SolarEclipseFilter,
-    SolarEclipseHorizonCurves, SolarEclipseKind, SolarEclipseMap, SolarEclipseMapBounds,
-    SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint,
-    SolarEclipsePolygon, SolarEclipseWhere, VisibleLocalSolarContacts,
+    SolarEclipseGeometry, SolarEclipseHorizonCurves, SolarEclipseKind, SolarEclipseMap,
+    SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePath,
+    SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseWhere, VisibleLocalSolarContacts,
 };
 pub use solar_time::EquationOfTime;
 pub use solar_transit::{

@@ -290,11 +290,12 @@ int main(int argc, char** argv) {
                 emit_circumstances(how);
             }
             std::cout << '\n';
-        } else if (mode >= 6 && mode <= 9) {
-            const auto visibility = mode >= 8 ? LocalEclipseVisibility::IncludeInvisible
+        } else if ((mode >= 6 && mode <= 9) || (mode >= 22 && mode <= 25)) {
+            const auto visibility = (mode & 3) < 2 ? LocalEclipseVisibility::IncludeInvisible
                                               : LocalEclipseVisibility::VisibleOnly;
             const auto flags = contacts | (corrections ? TAIYIN_ECLIPSE_LOCAL_PRECISE_VISIBILITY : 0u)
-                | (limb ? TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION : 0u);
+                | (limb ? TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION : 0u)
+                | (mode >= 22 ? TAIYIN_ECLIPSE_BACKWARD : 0u);
             if (mode & 1) {
                 LocalSolarEclipseSearchResultUt out;
                 const auto status = search_next_local_solar_eclipse_ut_with_visibility(

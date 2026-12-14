@@ -1,5 +1,8 @@
 //! Lunar nodes and the conventional Delaunay mean apogee.
 
+mod apogee;
+pub use apogee::{LunarApogeeModel, LunarApogeePosition};
+
 use std::f64::consts::{PI, TAU};
 
 use crate::frames::{cross, dot, mean_ecliptic};

@@ -299,10 +299,13 @@ pub(super) fn circumstances_from_pair(
     tt: JulianDate,
     ut1: JulianDate,
     observer: GeodeticObserver,
+    moon_radius_km: f64,
 ) -> Result<LocalSolarEclipseCircumstances, Error> {
     let site = Site::new(observer)?;
+    let mut geometry = site.geometry(pair, gast)?;
+    geometry.mr = degrees(moon_radius_km.atan2(norm(geometry.moon)));
     Ok(circumstances_at_site(
-        site.geometry(pair, gast)?,
+        geometry,
         tt,
         ut1,
         &site,
@@ -619,6 +622,26 @@ fn refine_contact(
     }
     let root = shift_days(lo, 0.5 * days_from(hi, lo))?;
     Ok(correct_contact(root, &mut eval)?.unwrap_or(root))
+}
+
+pub(super) fn route_inner_contact_duration(
+    eph: &mut Ephemeris,
+    tt: JulianDate,
+    observer: GeodeticObserver,
+    seed_seconds: f64,
+    models: EclipseModels<'_>,
+) -> Result<f64, Error> {
+    if !(seed_seconds.is_finite() && seed_seconds > 0.0) {
+        return Err(FAILURE);
+    }
+    let site = Site::new(observer)?;
+    let mut evaluate = |epoch| Ok(contact_geometry(eph, &site, epoch, true, models)?.contact(true));
+    let start = refine_contact(tt.add_seconds(-0.5 * seed_seconds)?, true, &mut evaluate)?;
+    let end = refine_contact(tt.add_seconds(0.5 * seed_seconds)?, true, &mut evaluate)?;
+    if !(start <= tt && tt <= end && start < end) {
+        return Err(FAILURE);
+    }
+    Ok(end.seconds_since(start))
 }
 
 fn complete_contacts(

@@ -4,9 +4,12 @@ mod boundary;
 mod core_horizon;
 mod horizon;
 mod map;
+mod profiled;
+mod row;
 
 pub use boundary::LocalSolarEclipseBoundary;
 pub use horizon::SolarEclipseHorizonCurves;
+pub use row::SolarEclipseRouteRow;
 use horizon::{HorizonProjections, HorizonSweep};
 use map::MapLayers;
 pub use map::{
@@ -16,7 +19,7 @@ pub use map::{
 
 use std::f64::consts::{PI, TAU};
 
-use super::geometry::{rotate_x, Intersection, EARTH_RATIO, MOON_RATIO};
+use super::geometry::{rotate_x, Intersection, EARTH_RATIO};
 use super::local::besselian::{instantaneous_route, Polynomial, RouteElements};
 #[cfg(test)]
 use super::local::exact_pair;
@@ -28,8 +31,10 @@ use super::{degrees_normalized, SolarEclipse, SolarEclipseKind};
 use super::{meeus_filter, meeus_index, meeus_solar_seed};
 use crate::frames::{dot, Vector};
 use crate::{
-    ApparentCorrections, ApparentFrame, Ephemeris, Error, GeodeticObserver, JulianDate, State,
+    ApparentCorrections, ApparentFrame, EclipseModels, Ephemeris, Error, GeodeticObserver,
+    JulianDate, State,
 };
+use profiled::{Contour, ProfiledLimb};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolarEclipsePathPoint {
@@ -188,6 +193,7 @@ impl Frame {
         zeta: f64,
         radius: f64,
         side: f64,
+        moon_ratio: f64,
     ) -> Option<Geo> {
         if !radius.is_finite() || !vx.is_finite() || vx == 0.0 {
             return None;
@@ -224,24 +230,13 @@ impl Frame {
         }
         let angle = cos_angle.atan2(-sin_angle);
         let (nx, ny) = (angle.cos(), angle.sin());
-        let origin = [x + MOON_RATIO * nx, y + MOON_RATIO * ny, zeta];
+        let origin = [x + moon_ratio * nx, y + moon_ratio * ny, zeta];
         let direction = [
             x + radius * nx - origin[0],
             y + radius * ny - origin[1],
             -zeta,
         ];
         self.generator(origin, direction).map(|(geo, _)| geo)
-    }
-
-    fn shadow_limit(
-        self,
-        axis: PlanePoint,
-        velocity: PlanePoint,
-        zeta: f64,
-        radius: f64,
-        side: f64,
-    ) -> (PlanePoint, Option<Geo>) {
-        self.shadow_limit_with_moon_radius(axis, velocity, zeta, radius, side, MOON_RATIO)
     }
 
     fn shadow_limit_with_moon_radius(
@@ -393,6 +388,22 @@ struct RouteSample {
 }
 
 impl RouteSample {
+    fn instantaneous_limit(
+        &self, radius: f64, side: f64, contour: Contour, away: bool,
+        moon_ratio: f64, limb: Option<&ProfiledLimb<'_>>,
+    ) -> Result<Option<Geo>, Error> {
+        if let Some(limb) = limb {
+            return limb.boundary(self, radius, side, contour, away);
+        }
+        Ok(self.frame.instantaneous_shadow_limit(
+            self.axis, self.velocity, self.e.zeta, radius, side, moon_ratio,
+        ))
+    }
+
+    fn core_radius(&self, center: Option<(Geo, f64)>) -> f64 {
+        center.map_or(self.e.l2, |(_, depth)| self.e.l2 + self.e.tan_f2 * depth)
+    }
+
     fn at(
         eph: &mut Ephemeris,
         polynomial: &Polynomial,
@@ -419,10 +430,25 @@ impl RouteSample {
         })
     }
 
-    fn limit(&self, radius: f64, side: f64, was_valid: &mut Option<bool>) -> LimitSample {
-        let (projected, geo) =
-            self.frame
-                .shadow_limit(self.axis, self.velocity, self.e.zeta, radius, side);
+    fn shadow_limit(&self, radius: f64, side: f64, moon_ratio: f64) -> (PlanePoint, Option<Geo>) {
+        self.frame.shadow_limit_with_moon_radius(
+            self.axis,
+            self.velocity,
+            self.e.zeta,
+            radius,
+            side,
+            moon_ratio,
+        )
+    }
+
+    fn limit(
+        &self,
+        radius: f64,
+        side: f64,
+        moon_ratio: f64,
+        was_valid: &mut Option<bool>,
+    ) -> LimitSample {
+        let (projected, geo) = self.shadow_limit(radius, side, moon_ratio);
         let valid = geo.is_some();
         let endpoint = if was_valid.is_some_and(|v| v != valid) {
             self.frame.endpoint(projected, self.velocity, valid)
@@ -451,6 +477,7 @@ struct WideSweep {
 }
 
 impl WideSweep {
+    #[allow(clippy::too_many_arguments)]
     fn sample(
         &mut self,
         eph: &Ephemeris,
@@ -459,10 +486,17 @@ impl WideSweep {
         tt: JulianDate,
         peak: JulianDate,
         radius: f64,
+        moon_ratio: f64,
+        limb: Option<&ProfiledLimb<'_>>,
+        contour: Contour,
     ) -> Result<(), Error> {
         self.horizon.sample(eph, projections, tt, peak, radius)?;
-        let north = sample.limit(radius, 1.0, &mut self.north_state);
-        let south = sample.limit(radius, -1.0, &mut self.south_state);
+        let mut north = sample.limit(radius, 1.0, moon_ratio, &mut self.north_state);
+        let mut south = sample.limit(radius, -1.0, moon_ratio, &mut self.south_state);
+        if let Some(limb) = limb {
+            limb.refine(sample, radius, 1.0, contour, false, &mut north)?;
+            limb.refine(sample, radius, -1.0, contour, false, &mut south)?;
+        }
         append_limit(eph, &mut self.north, tt, north)?;
         append_limit(eph, &mut self.south, tt, south)
     }
@@ -481,12 +515,12 @@ impl Ephemeris {
     /// Compute the instantaneous geographic shadow in TT without searching
     /// for an eclipse, solving contacts, or sampling a route.
     pub fn solar_eclipse_where_tt(&mut self, tt: JulianDate) -> Result<SolarEclipseWhere, Error> {
-        self.solar_eclipse_where(tt, self.tt_to_ut1(tt)?, None)
+        self.solar_eclipse_where_tt_with_models(tt, EclipseModels::default())
     }
 
     /// Compute the instantaneous geographic shadow in UT1.
     pub fn solar_eclipse_where_ut1(&mut self, ut1: JulianDate) -> Result<SolarEclipseWhere, Error> {
-        self.solar_eclipse_where(self.ut1_to_tt(ut1)?, ut1, None)
+        self.solar_eclipse_where_ut1_with_models(ut1, EclipseModels::default())
     }
 
     /// Instantaneous TT geographic shadow with specified apparent optics.
@@ -495,8 +529,7 @@ impl Ephemeris {
         tt: JulianDate,
         corrections: ApparentCorrections<'_>,
     ) -> Result<SolarEclipseWhere, Error> {
-        corrections.validate()?;
-        self.solar_eclipse_where(tt, self.tt_to_ut1(tt)?, Some(corrections))
+        self.solar_eclipse_where_tt_with_models(tt, EclipseModels::with_corrections(corrections)?)
     }
 
     /// As [`Self::solar_eclipse_where_tt_with_corrections`], at a UT1 epoch.
@@ -505,17 +538,30 @@ impl Ephemeris {
         ut1: JulianDate,
         corrections: ApparentCorrections<'_>,
     ) -> Result<SolarEclipseWhere, Error> {
-        corrections.validate()?;
-        self.solar_eclipse_where(self.ut1_to_tt(ut1)?, ut1, Some(corrections))
+        self.solar_eclipse_where_ut1_with_models(ut1, EclipseModels::with_corrections(corrections)?)
     }
 
-    fn solar_eclipse_where(
+    /// Instantaneous TT shadow with explicit optics, circular radius and optional TLL1.
+    pub fn solar_eclipse_where_tt_with_models(
+        &mut self, tt: JulianDate, models: EclipseModels<'_>,
+    ) -> Result<SolarEclipseWhere, Error> {
+        self.solar_eclipse_where(tt, self.tt_to_ut1(tt)?, models)
+    }
+
+    /// As [`Self::solar_eclipse_where_tt_with_models`], at a UT1 epoch.
+    pub fn solar_eclipse_where_ut1_with_models(
+        &mut self, ut1: JulianDate, models: EclipseModels<'_>,
+    ) -> Result<SolarEclipseWhere, Error> {
+        self.solar_eclipse_where(self.ut1_to_tt(ut1)?, ut1, models)
+    }
+
+    fn instantaneous_route_sample(
         &mut self,
         tt: JulianDate,
         ut1: JulianDate,
-        corrections: Option<ApparentCorrections<'_>>,
-    ) -> Result<SolarEclipseWhere, Error> {
-        let states = match corrections {
+        models: EclipseModels<'_>,
+    ) -> Result<(RouteSample, [Vector; 2]), Error> {
+        let states = match models.corrections {
             None => self.solar_eclipse_equatorial_states(tt)?,
             Some(corrections) => {
                 let mut states = [State::default(); 2];
@@ -541,26 +587,38 @@ impl Ephemeris {
             }
         };
         let gast = self.greenwich_apparent_sidereal_time(ut1, tt);
-        let (e, [dx, dy]) = instantaneous_route(states, gast)?;
+        let (e, [dx, dy]) = instantaneous_route(states, gast, models.moon_radius.km())?;
         let frame = Frame::at(&e, gast);
         let axis = [-e.x, e.y];
-        let limit = |radius, side| {
-            frame
-                .instantaneous_shadow_limit(axis, [-dx, dy], e.zeta, radius, side)
-                .map(|geo| path_point_at(tt, ut1, geo))
+        Ok((RouteSample { e, axis, velocity: [-dx, dy], frame }, states.map(|s| s.position_km)))
+    }
+
+    fn solar_eclipse_where(
+        &mut self,
+        tt: JulianDate,
+        ut1: JulianDate,
+        models: EclipseModels<'_>,
+    ) -> Result<SolarEclipseWhere, Error> {
+        let (sample, pair) = self.instantaneous_route_sample(tt, ut1, models)?;
+        let limb = ProfiledLimb::at(self, tt, &sample, models)?;
+        let center = sample.frame.shadow_axis(sample.axis);
+        let away = sample.core_radius(center) < 0.0;
+        let limit = |radius, side, contour, away| -> Result<_, Error> {
+            Ok(sample.instantaneous_limit(
+                radius, side, contour, away, models.moon_radius.km() / profiled::EARTH_KM, limb.as_ref(),
+            )?.map(|geo| path_point_at(tt, ut1, geo)))
         };
-        let center = frame.shadow_axis(axis);
         let center_line = center.map(|(geo, _)| path_point_at(tt, ut1, geo));
-        let core_radius = center.map_or(e.l2, |(_, depth)| e.l2 + e.tan_f2 * depth);
-        let (mut north_limit, mut south_limit) = (limit(e.l2, 1.0), limit(e.l2, -1.0));
-        if core_radius < 0.0 {
+        let mut north_limit = limit(sample.e.l2, 1.0, Contour::Core, away)?;
+        let mut south_limit = limit(sample.e.l2, -1.0, Contour::Core, away)?;
+        if away {
             std::mem::swap(&mut north_limit, &mut south_limit);
         }
         let center_circumstances = center_line
             .map(|p| {
                 circumstances_from_pair(
-                    states.map(|state| state.position_km),
-                    gast,
+                    pair,
+                    sample.frame.gast,
                     tt,
                     ut1,
                     GeodeticObserver::wgs84(
@@ -568,6 +626,7 @@ impl Ephemeris {
                         p.latitude_deg * PI / 180.0,
                         0.0,
                     ),
+                    models.moon_radius.km(),
                 )
             })
             .transpose()?;
@@ -575,8 +634,8 @@ impl Ephemeris {
             jd_tt: tt,
             jd_ut1: ut1,
             center_line,
-            penumbral_north_limit: limit(e.l1, 1.0),
-            penumbral_south_limit: limit(e.l1, -1.0),
+            penumbral_north_limit: limit(sample.e.l1, 1.0, Contour::Outer, false)?,
+            penumbral_south_limit: limit(sample.e.l1, -1.0, Contour::Outer, false)?,
             north_limit,
             south_limit,
             center_circumstances,
@@ -596,35 +655,28 @@ impl Ephemeris {
         near_tt: JulianDate,
         samples: usize,
     ) -> Result<Option<SolarEclipsePath>, Error> {
-        self.solar_route_event(near_tt, samples, None)?
-            .map(|eclipse| self.solar_route_curves(eclipse, samples, None))
-            .transpose()
+        self.solar_eclipse_path_tt_with_models(near_tt, samples, EclipseModels::default())
     }
 
     fn solar_route_event(
         &mut self,
         near_tt: JulianDate,
         samples: usize,
-        corrections: Option<ApparentCorrections<'_>>,
+        models: EclipseModels<'_>,
     ) -> Result<Option<SolarEclipse>, Error> {
         if !(32..=4096).contains(&samples) {
             return Err(Error::InvalidSolarRouteSampleCount);
         }
-        match corrections {
-            None => self.solve_solar_eclipse_at_tt(near_tt),
-            Some(corrections) => {
-                self.solve_solar_eclipse_at_tt_with_corrections(near_tt, corrections)
-            }
-        }
+        self.solve_solar_eclipse_at_tt_with_models(near_tt, models)
     }
 
     fn solar_route_curves(
         &mut self,
         eclipse: SolarEclipse,
         samples: usize,
-        corrections: Option<ApparentCorrections<'_>>,
+        models: EclipseModels<'_>,
     ) -> Result<SolarEclipsePath, Error> {
-        self.solar_route_layers(eclipse, samples, None, corrections)
+        self.solar_route_layers(eclipse, samples, None, models)
     }
 
     fn solar_route_layers(
@@ -632,7 +684,7 @@ impl Ephemeris {
         eclipse: SolarEclipse,
         samples: usize,
         mut map: Option<&mut MapLayers>,
-        corrections: Option<ApparentCorrections<'_>>,
+        models: EclipseModels<'_>,
     ) -> Result<SolarEclipsePath, Error> {
         let peak = eclipse.maximum;
         let (start, end) = match (eclipse.contacts.c1, eclipse.contacts.c4) {
@@ -651,8 +703,10 @@ impl Ephemeris {
             .abs()
             .max(days_from(wide_end, peak).abs());
         let span_hours = 6.0_f64.max(2.0 * (max_offset * 24.0) + 2.0);
-        let polynomial = Polynomial::fit_for_path(peak, span_hours, |tt| {
-            let pair = seed_pair(self, tt, corrections)?;
+        let moon_km = models.moon_radius.km();
+        let moon_ratio = moon_km / profiled::EARTH_KM;
+        let polynomial = Polynomial::fit_for_path(peak, span_hours, moon_km, |tt| {
+            let pair = seed_pair(self, tt, models.corrections)?;
             let ut1 = self.tt_to_ut1(tt)?;
             Ok((pair, self.greenwich_apparent_sidereal_time(ut1, tt)))
         })?;
@@ -670,7 +724,18 @@ impl Ephemeris {
             let tt = tt?;
             let sample = RouteSample::at(self, &polynomial, peak, tt)?;
             let projections = HorizonProjections::at(&sample);
-            penumbra.sample(self, &sample, &projections, tt, peak, sample.e.l1)?;
+            let limb = ProfiledLimb::at(self, tt, &sample, models)?;
+            penumbra.sample(
+                self,
+                &sample,
+                &projections,
+                tt,
+                peak,
+                sample.e.l1,
+                moon_ratio,
+                limb.as_ref(),
+                Contour::Outer,
+            )?;
             if let Some(half) = &mut half {
                 half.sample(
                     self,
@@ -679,6 +744,9 @@ impl Ephemeris {
                     tt,
                     peak,
                     0.5 * (sample.e.l1 + sample.e.l2),
+                    moon_ratio,
+                    limb.as_ref(),
+                    Contour::HalfMagnitude,
                 )?;
             }
         }
@@ -740,9 +808,27 @@ impl Ephemeris {
                 }
             }
 
-            let mut north = sample.limit(e.l2, 1.0, &mut raw_north_state);
-            let mut south = sample.limit(e.l2, -1.0, &mut raw_south_state);
+            let mut north = sample.limit(e.l2, 1.0, moon_ratio, &mut raw_north_state);
+            let mut south = sample.limit(e.l2, -1.0, moon_ratio, &mut raw_south_state);
             let core_radius = center.map_or(e.l2, |(_, z)| e.l2 + e.tan_f2 * z);
+            if let Some(limb) = ProfiledLimb::at(self, tt, &sample, models)? {
+                limb.refine(
+                    &sample,
+                    e.l2,
+                    1.0,
+                    Contour::Core,
+                    core_radius < 0.0,
+                    &mut north,
+                )?;
+                limb.refine(
+                    &sample,
+                    e.l2,
+                    -1.0,
+                    Contour::Core,
+                    core_radius < 0.0,
+                    &mut south,
+                )?;
+            }
             if core_radius < 0.0 {
                 std::mem::swap(&mut north, &mut south);
             }
@@ -798,9 +884,34 @@ impl Ephemeris {
         samples: usize,
         corrections: ApparentCorrections<'_>,
     ) -> Result<Option<SolarEclipsePath>, Error> {
-        self.solar_route_event(near_tt, samples, Some(corrections))?
-            .map(|eclipse| self.solar_route_curves(eclipse, samples, Some(corrections)))
+        self.solar_eclipse_path_tt_with_models(
+            near_tt,
+            samples,
+            EclipseModels::with_corrections(corrections)?,
+        )
+    }
+
+    /// Sample the TT path with explicitly selected optics, lunar radius and
+    /// optional TLL1 profile. The horizon connectors remain circular as in C++.
+    pub fn solar_eclipse_path_tt_with_models(
+        &mut self,
+        near_tt: JulianDate,
+        samples: usize,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<SolarEclipsePath>, Error> {
+        self.solar_route_event(near_tt, samples, models)?
+            .map(|eclipse| self.solar_route_curves(eclipse, samples, models))
             .transpose()
+    }
+
+    /// As [`Self::solar_eclipse_path_tt_with_models`], with a UT1 anchor.
+    pub fn solar_eclipse_path_ut1_with_models(
+        &mut self,
+        near_ut1: JulianDate,
+        samples: usize,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<SolarEclipsePath>, Error> {
+        self.solar_eclipse_path_tt_with_models(self.ut1_to_tt(near_ut1)?, samples, models)
     }
 
     /// As [`Self::solar_eclipse_path_tt_with_corrections`], with a UT1 anchor.

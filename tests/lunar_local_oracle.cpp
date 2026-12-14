@@ -92,13 +92,14 @@ int main(int argc, char** argv) {
         const SplitJulianDate epoch(day, fraction);
         const uint64_t flags = (pressure > 0.0 ? TAIYIN_LOCAL_LUNAR_ECLIPSE_REFRACTION : 0u)
             | (limb ? TAIYIN_ECLIPSE_LUNAR_LIMB_CORRECTION : 0u)
-            | (corrections ? TAIYIN_ECLIPSE_LOCAL_PRECISE_VISIBILITY : 0u);
+            | (corrections ? TAIYIN_ECLIPSE_LOCAL_PRECISE_VISIBILITY : 0u)
+            | (supplied >= 4 ? TAIYIN_ECLIPSE_BACKWARD : 0u);
         if (native_context_set_observer_location(&ctx, native_observer_location_degrees(lon, lat, height)) != TAIYIN_STATUS_OK
             || (pressure > 0.0 && native_context_set_atmosphere_pressure_temperature(&ctx, pressure, temperature)
                 != TAIYIN_STATUS_OK)) return 4;
         Status status;
-        if (supplied == 2 || supplied == 3) {
-            const auto filter = supplied == 2 ? LocalEclipseVisibility::IncludeInvisible
+        if (supplied >= 2 && supplied <= 5) {
+            const auto filter = supplied % 2 == 0 ? LocalEclipseVisibility::IncludeInvisible
                                               : LocalEclipseVisibility::VisibleOnly;
             if (use_ut) {
                 LocalLunarEclipseResultUt local;

@@ -3,8 +3,8 @@
 use super::{
     degrees, elements, fit, normalize_degrees, shift_days, signed_degree_delta, FAILURE, FIELDS,
 };
-use crate::solar_eclipse::local::exact_pair;
-use crate::{Ephemeris, Error, JulianDate};
+use crate::solar_eclipse::local::seed_pair;
+use crate::{EclipseModels, Ephemeris, Error, JulianDate};
 
 pub(super) const MAX_DEGREE: usize = 7;
 const COEFFICIENTS: usize = MAX_DEGREE + 1;
@@ -249,9 +249,33 @@ impl Ephemeris {
         ut1: JulianDate,
         tt: JulianDate,
     ) -> Result<SolarBesselianElements, Error> {
+        self.solar_besselian_elements_at_with_models(ut1, tt, EclipseModels::default())
+    }
+
+    /// Instantaneous circular-cone elements with the selected optics and radius.
+    /// TLL1 is directional and affects evaluated contours, not these elements.
+    pub fn solar_besselian_elements_at_with_models(
+        &mut self,
+        ut1: JulianDate,
+        tt: JulianDate,
+        models: EclipseModels<'_>,
+    ) -> Result<SolarBesselianElements, Error> {
         let gast = self.greenwich_apparent_sidereal_time(ut1, tt);
-        let (fields, cone) = elements(exact_pair(self, tt)?, gast)?;
+        let (fields, cone) = elements(
+            seed_pair(self, tt, models.corrections)?,
+            gast,
+            models.moon_radius.km(),
+        )?;
         Ok(SolarBesselianElements::from_fields(0.0, fields, cone))
+    }
+
+    /// As [`Self::solar_besselian_elements_at_with_models`], deriving UT1 from TT.
+    pub fn solar_besselian_elements_tt_with_models(
+        &mut self,
+        tt: JulianDate,
+        models: EclipseModels<'_>,
+    ) -> Result<SolarBesselianElements, Error> {
+        self.solar_besselian_elements_at_with_models(self.tt_to_ut1(tt)?, tt, models)
     }
 
     /// Fit Taiyin's power polynomials around a TT epoch; at most 4096 samples.
@@ -262,12 +286,24 @@ impl Ephemeris {
         center_tt: JulianDate,
         options: SolarBesselianFitOptions,
     ) -> Result<SolarBesselianPolynomial, Error> {
+        self.solar_besselian_polynomial_tt_with_models(center_tt, options, EclipseModels::default())
+    }
+
+    /// Fit the circular-cone elements using explicit optics and lunar radius.
+    pub fn solar_besselian_polynomial_tt_with_models(
+        &mut self,
+        center_tt: JulianDate,
+        options: SolarBesselianFitOptions,
+        models: EclipseModels<'_>,
+    ) -> Result<SolarBesselianPolynomial, Error> {
         let xs = offsets(options)?;
         let mut points: Vec<[f64; FIELDS]> = Vec::with_capacity(xs.len());
         let mut center = None;
         for &hours in &xs {
-            let mut sample =
-                self.solar_besselian_elements_tt(shift_days(center_tt, hours / 24.0)?)?;
+            let mut sample = self.solar_besselian_elements_tt_with_models(
+                shift_days(center_tt, hours / 24.0)?,
+                models,
+            )?;
             sample.t_hours = hours;
             if hours == 0.0 {
                 center = Some(sample);

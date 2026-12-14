@@ -14,6 +14,7 @@ pub use local::{
     SolarEclipseContactAngles, VisibleLocalSolarContacts,
 };
 pub use route::{
+    SolarEclipseRouteRow,
     LocalSolarEclipseBoundary, SolarEclipseHorizonCurves, SolarEclipseMap, SolarEclipseMapBounds,
     SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint,
     SolarEclipsePolygon, SolarEclipseWhere,
@@ -94,6 +95,22 @@ pub struct SolarEclipse {
     /// Closest approach of the shadow axis to the geocenter.
     pub maximum: JulianDate,
     pub contacts: SolarEclipseContacts,
+    pub geometry: SolarEclipseGeometry,
+}
+
+/// Global shadow geometry at greatest eclipse, in the fundamental plane
+/// unless noted otherwise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarEclipseGeometry {
+    pub axis_distance_km: f64,
+    pub penumbra_radius_km: f64,
+    /// Positive for umbra, negative for antumbra.
+    pub core_radius_km: f64,
+    /// Signed clearance; negative means the penumbra reaches Earth.
+    pub penumbral_margin_km: f64,
+    pub central_margin_km: f64,
+    /// Axis intersection with WGS84 at maximum, absent for noncentral events.
+    pub axis_location: Option<SolarEclipsePathPoint>,
 }
 
 impl SolarEclipse {
@@ -501,9 +518,24 @@ impl Ephemeris {
         if !filter.matches_kind(kind) {
             return Ok(None);
         }
+        let axis_location = if central {
+            let ut1 = series.eph.tt_to_ut1(maximum)?;
+            let gast = series.eph.greenwich_apparent_sidereal_time(ut1, maximum);
+            at_peak
+                .axis_location(gast)
+                .map(|(latitude_deg, longitude_deg)| SolarEclipsePathPoint {
+                    jd_tt: maximum,
+                    jd_ut1: ut1,
+                    latitude_deg,
+                    longitude_deg,
+                })
+        } else {
+            None
+        };
         Ok(Some(SolarEclipse {
             kind,
             maximum: output_maximum,
+            geometry: at_peak.event_geometry(penumbra, limb.is_some(), axis_location),
             contacts: SolarEclipseContacts {
                 p1: output(series.eph, p1)?,
                 c1: c1.map(|t| output(series.eph, t)).transpose()?,

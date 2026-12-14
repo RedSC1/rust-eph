@@ -85,6 +85,10 @@ The lunar-node and conventional mean-apogee definitions follow Taiyin's
 from [IERS Conventions (2003), chapter 5](https://iers-conventions.obspm.fr/archive/2003/tn32.pdf).
 The lunar-point verification tool compares the Rust port against Taiyin
 and Swiss; neither is a dependency of the Rust crate.
+The osculating and fitted lunar apogee also follow `src/astrology/lunar_points.cpp`.
+`tools/import_lunar_apogee.py` transcribes the Apache-2.0 coefficients from
+Taiyin's `src/astrology/generated/lunar_apogee_de441_fit.h` without refitting
+or changing the numeric literals. Taiyin generated that fit from JPL DE441.
 
 The WGS84 observer and instantaneous terrestrial rotation follow Taiyin's
 `src/observer.cpp` and `include/taiyin/geodetic_constants.h`. The topocentric

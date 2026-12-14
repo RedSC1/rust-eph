@@ -4,6 +4,63 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use super::*;
+use crate::SolarEclipseGeometry;
+
+pub(super) fn oracle_geometry(
+    [axis, penumbra, core, margin, central, lat, lon]: [f64; 7],
+    tt: JulianDate,
+    eph: &Ephemeris,
+) -> SolarEclipseGeometry {
+    SolarEclipseGeometry {
+        axis_distance_km: axis,
+        penumbra_radius_km: penumbra,
+        core_radius_km: core,
+        penumbral_margin_km: margin,
+        central_margin_km: central,
+        axis_location: (lat.is_finite() && lon.is_finite()).then(|| {
+            path_point(
+                eph,
+                tt,
+                Geo {
+                    lat: lat.to_radians(),
+                    lon: lon.to_radians(),
+                },
+            )
+            .unwrap()
+        }),
+    }
+}
+
+pub(super) fn assert_geometry(
+    actual: SolarEclipseGeometry,
+    expected: SolarEclipseGeometry,
+    name: &str,
+) {
+    for (a, e) in [
+        (actual.axis_distance_km, expected.axis_distance_km),
+        (actual.penumbra_radius_km, expected.penumbra_radius_km),
+        (actual.core_radius_km, expected.core_radius_km),
+        (actual.penumbral_margin_km, expected.penumbral_margin_km),
+        (actual.central_margin_km, expected.central_margin_km),
+    ] {
+        assert!(
+            (a - e).abs() < 1e-4,
+            "{name}: geometry {actual:?} vs {expected:?}"
+        );
+    }
+    match (actual.axis_location, expected.axis_location) {
+        (Some(a), Some(e)) => {
+            assert!(
+                (a.latitude_deg - e.latitude_deg).abs() < 2e-5,
+                "{name}: axis {a:?} vs {e:?}"
+            );
+            let lon = (a.longitude_deg - e.longitude_deg + 180.0).rem_euclid(360.0) - 180.0;
+            assert!(lon.abs() < 2e-5, "{name}: axis {a:?} vs {e:?}");
+        }
+        (None, None) => {}
+        _ => panic!("{name}: axis location {actual:?} vs {expected:?}"),
+    }
+}
 use crate::solar_eclipse::geometry::Shadow;
 use crate::{JplRelease, SolarEclipseContacts};
 
@@ -137,6 +194,8 @@ fn geographic_route_curves_match_cpp() {
             JulianDate::from_parts(day, fraction).ok()
         };
         let [peak, p1, c1, c4, p4] = std::array::from_fn(|_| read_tt());
+        let cpp_geometry: [f64; 7] =
+            std::array::from_fn(|_| header.next().unwrap().parse().unwrap());
         let mut cpp: [Vec<[f64; 4]>; 9] = std::array::from_fn(|_| Vec::new());
         for row in rows.by_ref().take_while(|&line| line != "end") {
             let mut fields = row.split_whitespace();
@@ -181,6 +240,7 @@ fn geographic_route_curves_match_cpp() {
         let reference = SolarEclipse {
             kind: independent_path.kind,
             maximum: peak.unwrap(),
+            geometry: oracle_geometry(cpp_geometry, peak.unwrap(), &eph),
             contacts: SolarEclipseContacts {
                 p1: p1.unwrap(),
                 c1,
@@ -203,6 +263,7 @@ fn geographic_route_curves_match_cpp() {
             )
             .unwrap()
             .unwrap();
+        assert_geometry(actual.geometry, reference.geometry, name);
         let actual_epochs = [
             Some(actual.maximum),
             Some(actual.contacts.p1),
@@ -249,7 +310,9 @@ fn geographic_route_curves_match_cpp() {
         }
 
         // Separately isolate geometric differences with the same event epochs.
-        let path = eph.solar_route_curves(reference, samples, None).unwrap();
+        let path = eph
+            .solar_route_curves(reference, samples, EclipseModels::default())
+            .unwrap();
         if name == "2023 hybrid" {
             // This route crosses the antimeridian; compare longitudes
             // with a signed angular difference, not raw subtraction.

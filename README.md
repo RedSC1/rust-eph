@@ -1277,14 +1277,32 @@ Both passes use the same fourth-degree Besselian fit and integer scan
 padding (ten steps on each side). The penumbra uses an evenly spaced P1–P4
 grid, including for its sunrise/sunset branches. The central pass samples
 more densely near the ends and follows the umbra or antumbra as a hybrid
-changes phase. Central horizon caps, half-magnitude lines, lunar limb
-profiles, and filled map polygons are not part of this API.
+changes phase. Use the map API for filled polygons, central horizon caps, or
+the half-magnitude layer. The default path uses the circular lunar limb. Use
+`solar_eclipse_path_{tt,ut1}_with_models` to select a lunar radius, optics, or
+TLL1. As in C++, the terrain adjusts the sampled shadow limits; the horizon
+connectors are based on the circular cone.
+
+Global solar and lunar events expose `geometry` at greatest eclipse. The
+solar fields report distances in km and a WGS84 axis intersection for central
+events. The lunar fields report apparent shadow and reference Moon radii in
+radians.
 
 ### Instantaneous shadow and local circumstances
 
 Use `solar_eclipse_where_tt` or `solar_eclipse_where_ut1` to get the shadow axis
 and the penumbral and central limits at the requested instant, without sampling
-a path. An intersection that misses Earth is absent.
+a path. An intersection that misses Earth is absent. The `_with_models`
+variants accept the same lunar radius, optical corrections, and TLL1 profile
+as the path and map methods.
+
+Use `solar_eclipse_route_row_tt(tt, models)` or its UT1 counterpart when
+you also need half-magnitude limits, the center's solar altitude and azimuth,
+and central-phase width and duration. Width is measured across the track,
+not simply between the two longitudes. Partial rows can have penumbral
+limits without a central width or duration. Use
+`solar_eclipse_route_rows_tt(start, end, step_minutes, models)` or
+`solar_eclipse_route_rows_ut1` for a table over an interval.
 
 Use `local_solar_eclipse_circumstances_tt` or
 `local_solar_eclipse_circumstances_ut1` for magnitude, obscuration, and geometric
@@ -1303,6 +1321,8 @@ geometry keep their geocentric-ray approximation.
 without searching for an eclipse or fitting a path. To supply measured or
 predicted Earth rotation explicitly, use `solar_besselian_elements_at(ut1, tt)`.
 Distances are in WGS84 equatorial Earth radii; angles are in degrees.
+The `_with_models` variants select the same optics and circular Moon radius
+as the path API. TLL1 is directional and does not change the circular elements.
 
 ```rust,ignore
 let fit = eph.solar_besselian_polynomial_tt(tt, SolarBesselianFitOptions::default())?;
@@ -1353,14 +1373,19 @@ Every vertex carries its boundary curve, TT, UT1, and both normalized and
 unwrapped longitude. `crosses_antimeridian` tells a renderer when normalized
 longitudes jump across the date line. For a ring that winds around a pole,
 the last unwrapped longitude can differ from the first by 360°. The API does
-not clip rings into separate antimeridian-safe polygons. It keeps the
-circular lunar limb and the ephemeris already loaded by the caller.
+not clip rings into separate antimeridian-safe polygons. The default uses a
+circular lunar limb. Use `solar_eclipse_map_{tt,ut1}_with_models` for explicit
+optics, lunar radius and TLL1, without switching ephemeris or falling back to
+a smooth limb on error.
 
 ## Solar eclipse at a site
 
 `EclipseModels::with_solar_refraction` enables atmospheric refraction for
 the visibility window in the `search_next_local_solar_eclipse_*_with_models`
-methods. It does not shift the geometric contacts. Use
+and `search_previous_local_solar_eclipse_{tt,ut1}` methods. It does not shift
+the geometric contacts. The reverse solar and lunar site searches select the
+last maximum in `[start, end)`: both accept the same visibility policy as
+forward searches. For the Moon, the maximum is geocentric. Use
 `local_solar_eclipse_contact_angles_tt` or its UT1 form for the position
 and vertex angles at C1 and C4, passing the same site and optics as the solve.
 
@@ -1805,6 +1830,16 @@ direction. Ascending and descending nodes are 180° apart.
 The rate uses the centered ±30 s and ±60 s stencil. True nodes return an
 error if a required sample falls outside SPK coverage: no extrapolation,
 one-sided derivative, or substitution of the mean node.
+
+For the physical lunar apogee use `lunar_apogee_tt` or `lunar_apogee_ut1`.
+`LunarApogeeModel::OsculatingGeometric` uses the selected source's instantaneous
+geocentric lunar state and acceleration;
+`OsculatingApparent(corrections)` uses the corrected state instead.
+`FittedDe441` uses Taiyin's fixed DE441 fit, irrespective of the loaded
+source. Its output is explicitly marked extrapolated outside its fit range
+(JD −3100015.5 to 8000016.5 TT). The return value includes latitude,
+longitude, distance in kilometres, and their rates per TT day. These are
+separate choices; a missing source or derivative never selects another apogee.
 
 ## Planetary phase, elongation and apparent diameter
 

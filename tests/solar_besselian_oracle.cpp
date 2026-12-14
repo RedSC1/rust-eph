@@ -48,12 +48,14 @@ int main(int argc, char** argv) {
     double frac;
     while (std::cin >> mode >> day >> frac) {
         const SplitJulianDate tt(day, frac);
-        if (mode == 'E') {
+        ctx.eclipse_moon_radius_model_id = (mode == 'A' || mode == 'Q')
+            ? dispatch::ECLIPSE_MOON_ALMANAC : dispatch::ECLIPSE_MOON_MEAN;
+        if (mode == 'E' || mode == 'A') {
             SolarBesselianElements e;
             auto status = compute_solar_besselian_elements_tt(&ctx, tt, 0.0, &e, nullptr);
             if (status != TAIYIN_STATUS_OK) { std::cerr << "elements: " << status << '\n'; return 4; }
             print_elements(e);
-        } else if (mode == 'P') {
+        } else if (mode == 'P' || mode == 'Q') {
             double span, step;
             int degree;
             SolarBesselianPolynomial p;

@@ -6,12 +6,12 @@ use super::{
     Site,
 };
 use crate::apparent::ECLIPSE_TARGETS;
-use crate::eclipse_search::EclipseModels;
+use crate::eclipse_search::{EclipseModels, EclipseWindow};
 use crate::event_root::require_interval;
 use crate::solar_eclipse::{meeus_filter, meeus_index, meeus_solar_seed};
 use crate::{
-    ApparentCorrections, Ephemeris, Error, GeodeticObserver, JulianDate, LocalEclipseVisibility,
-    LocalEclipseVisibilityOptions, LunarLimbModel, VisibilitySearchMode,
+    ApparentCorrections, EclipseSearchDirection, Ephemeris, Error, GeodeticObserver, JulianDate,
+    LocalEclipseVisibility, LocalEclipseVisibilityOptions, LunarLimbModel, VisibilitySearchMode,
 };
 
 /// Which instant supplied the maximum magnitude visible at the site.
@@ -428,24 +428,58 @@ impl Ephemeris {
         legacy_probe: bool,
         models: EclipseModels<'_>,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
+        self.search_local_solar_eclipse_direction(
+            start,
+            end,
+            observer,
+            ut1,
+            options,
+            legacy_probe,
+            models,
+            EclipseSearchDirection::Next,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_local_solar_eclipse_direction(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        ut1: bool,
+        options: LocalEclipseVisibilityOptions,
+        legacy_probe: bool,
+        models: EclipseModels<'_>,
+        direction: EclipseSearchDirection,
+    ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
         require_interval(start, end)?;
         let site = Site::new(observer)?;
         let start_tt = if ut1 { self.ut1_to_tt(start)? } else { start };
         let end_tt = if ut1 { self.ut1_to_tt(end)? } else { end };
         // The same bounded coverage contract as the global search. The
         // local solver may need a wider neighborhood for the probe/horizon.
-        self.eclipse_geometric(shift_days(start_tt, -0.5)?, ECLIPSE_TARGETS)?;
+        let coverage_start = shift_days(start_tt, -0.5)?;
+        let coverage_end = shift_days(end_tt, 0.5)?;
+        let (first, last) = match direction {
+            EclipseSearchDirection::Next => (coverage_start, coverage_end),
+            EclipseSearchDirection::Previous => (coverage_end, coverage_start),
+        };
+        self.eclipse_geometric(first, ECLIPSE_TARGETS)?;
+        let window = EclipseWindow::for_direction(start, end, direction);
         let mut k = meeus_index(start_tt);
         if meeus_solar_seed(k)? < shift_days(start_tt, -1.0)? {
             k += 1;
         }
-        for k in k..=meeus_index(end_tt) + 1 {
+        for k in direction.lunations(k..=meeus_index(end_tt) + 1) {
             if !meeus_filter(k) {
                 continue;
             }
             let conjunction = meeus_solar_seed(k)?;
             if days_from(conjunction, end_tt) > 5.0 {
-                break;
+                if direction == EclipseSearchDirection::Next {
+                    break;
+                }
+                continue;
             }
             let Some(seed) = probe(self, &site, conjunction, models)? else {
                 continue;
@@ -460,7 +494,7 @@ impl Ephemeris {
             } else {
                 peak.maximum
             };
-            if output_peak <= start || output_peak > end {
+            if !window.contains(output_peak) {
                 continue;
             }
             if legacy_probe
@@ -547,8 +581,50 @@ impl Ephemeris {
                 Ok(Some(LocalSolarEclipseSearchMatch::Visible(e)))
             };
         }
-        self.eclipse_geometric(shift_days(end_tt, 0.5)?, ECLIPSE_TARGETS)?;
+        self.eclipse_geometric(last, ECLIPSE_TARGETS)?;
         Ok(None)
+    }
+
+    /// Last local solar eclipse whose geometric maximum is in `[start, end)` (TT).
+    pub fn search_previous_local_solar_eclipse_tt(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        options: LocalEclipseVisibilityOptions,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
+        self.search_local_solar_eclipse_direction(
+            start,
+            end,
+            observer,
+            false,
+            options,
+            false,
+            models,
+            EclipseSearchDirection::Previous,
+        )
+    }
+
+    /// As [`Self::search_previous_local_solar_eclipse_tt`], in UT1.
+    pub fn search_previous_local_solar_eclipse_ut1(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        observer: GeodeticObserver,
+        options: LocalEclipseVisibilityOptions,
+        models: EclipseModels<'_>,
+    ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
+        self.search_local_solar_eclipse_direction(
+            start,
+            end,
+            observer,
+            true,
+            options,
+            false,
+            models,
+            EclipseSearchDirection::Previous,
+        )
     }
 
     /// First locally visible solar eclipse whose geometric maximum is in

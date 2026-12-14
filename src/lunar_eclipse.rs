@@ -62,6 +62,17 @@ pub struct LunarEclipse {
     /// Negative for a purely penumbral eclipse.
     pub umbral_magnitude: f64,
     pub contacts: LunarEclipseContacts,
+    pub geometry: LunarEclipseGeometry,
+}
+
+/// Global angular shadow geometry at greatest eclipse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LunarEclipseGeometry {
+    pub axis_distance_rad: f64,
+    pub umbra_radius_rad: f64,
+    pub penumbra_radius_rad: f64,
+    /// The reference circular radius, not a directional TLL1 limb radius.
+    pub moon_radius_rad: f64,
 }
 
 type Vec3 = [f64; 3];
@@ -74,6 +85,8 @@ struct Shadow {
     moon_toward_km: f64,
     moon_away_km: f64,
     reference_moon_km: f64,
+    axial_km: f64,
+    moon_distance_km: f64,
 }
 
 impl Default for Shadow {
@@ -85,6 +98,8 @@ impl Default for Shadow {
             moon_toward_km: MOON_RADIUS_KM,
             moon_away_km: MOON_RADIUS_KM,
             reference_moon_km: MOON_RADIUS_KM,
+            axial_km: 0.0,
+            moon_distance_km: 0.0,
         }
     }
 }
@@ -135,7 +150,18 @@ impl Shadow {
             moon_toward_km: models.moon_radius.km(),
             moon_away_km: models.moon_radius.km(),
             reference_moon_km: models.moon_radius.km(),
+            axial_km,
+            moon_distance_km: moon_distance_au * AU_KM,
         })
+    }
+
+    fn event_geometry(self) -> LunarEclipseGeometry {
+        LunarEclipseGeometry {
+            axis_distance_rad: self.distance2().sqrt().atan2(self.axial_km),
+            umbra_radius_rad: self.umbra_km.atan2(self.moon_distance_km),
+            penumbra_radius_rad: self.penumbra_km.atan2(self.moon_distance_km),
+            moon_radius_rad: self.reference_moon_km.atan2(self.moon_distance_km),
+        }
     }
 
     fn distance2(self) -> f64 {
@@ -318,6 +344,7 @@ impl Ephemeris {
             maximum,
             penumbral_magnitude: shadow.magnitude(Boundary::Penumbra),
             umbral_magnitude: shadow.magnitude(Boundary::Umbra),
+            geometry: shadow.event_geometry(),
             contacts: LunarEclipseContacts {
                 p1: output(contacts.p1)?,
                 u1: contacts.u1.map(output).transpose()?,

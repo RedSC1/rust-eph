@@ -1,7 +1,7 @@
 //! Taiyin's Besselian fit, shared by local seeds and geographic paths.
 //! For local contacts the polynomial is only a seed, not the final solver.
 
-use super::{days_from, degrees, norm, shift_days, sub, EARTH_KM, FAILURE, MOON_KM, SUN_KM};
+use super::{days_from, degrees, norm, shift_days, sub, EARTH_KM, FAILURE, SUN_KM};
 use crate::apparent::direction;
 use crate::frames::{cross, dot, Vector};
 use crate::{Error, JulianDate, State};
@@ -107,12 +107,16 @@ fn project_elements(
     )
 }
 
-fn elements([moon, sun]: [Vector; 2], gast: f64) -> Result<([f64; FIELDS], [f64; 2]), Error> {
+fn elements(
+    [moon, sun]: [Vector; 2],
+    gast: f64,
+    moon_km: f64,
+) -> Result<([f64; FIELDS], [f64; 2]), Error> {
     Ok(project_elements(
         moon,
         gast,
         &plane_basis(moon, sun)?,
-        MOON_KM,
+        moon_km,
     ))
 }
 
@@ -195,10 +199,11 @@ pub(in crate::solar_eclipse) struct RouteElements {
 pub(in crate::solar_eclipse) fn instantaneous_route(
     [moon, sun]: [State; 2],
     gast: f64,
+    moon_km: f64,
 ) -> Result<(RouteElements, [f64; 2]), Error> {
     let basis = plane_basis(moon.position_km, sun.position_km)?;
     let ([x, y, d_deg, mu_deg, l1, l2, zeta], [_, tan_f2]) =
-        project_elements(moon.position_km, gast, &basis, MOON_KM);
+        project_elements(moon.position_km, gast, &basis, moon_km);
     let unit_rate = |u: Vector, v: Vector, norm: f64| -> Vector {
         let radial = dot(u, v);
         std::array::from_fn(|i| (v[i] - u[i] * radial) / norm)
@@ -297,6 +302,7 @@ impl Polynomial {
     pub(in crate::solar_eclipse) fn fit_for_path(
         center: JulianDate,
         span_hours: f64,
+        moon_km: f64,
         mut sample: impl FnMut(JulianDate) -> Result<([Vector; 2], f64), Error>,
     ) -> Result<Self, Error> {
         // The map span is usually not aligned to whole hours. C++ starts at
@@ -314,8 +320,8 @@ impl Polynomial {
         let mut values: Vec<[f64; FIELDS]> = Vec::with_capacity(xs.len());
         let mut tan_f = [0.0; 2];
         for &offset in &xs {
-            let (position, gast) = sample(shift_days(center, offset / 24.0)?)?;
-            let (mut fields, cone) = elements(position, gast)?;
+            let (pair, gast) = sample(shift_days(center, offset / 24.0)?)?;
+            let (mut fields, cone) = elements(pair, gast, moon_km)?;
             if offset == 0.0 {
                 tan_f = cone;
             }

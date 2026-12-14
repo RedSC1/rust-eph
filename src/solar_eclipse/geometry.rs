@@ -6,12 +6,15 @@ use std::sync::OnceLock;
 
 use crate::apparent::direction;
 use crate::frames::{cross, dot, Vector};
-use crate::{Error, MOON_MEAN_RADIUS_KM as MOON_KM};
+use crate::Error;
+#[cfg(test)]
+use crate::MOON_MEAN_RADIUS_KM as MOON_KM;
 
 const EARTH_A: f64 = 6_378.137;
 pub(super) const EARTH_RATIO: f64 = 1.0 - 1.0 / 298.257_223_563;
 const INV_RATIO2: f64 = 1.0 / (EARTH_RATIO * EARTH_RATIO);
 const SUN_KM: f64 = 695_700.0;
+#[cfg(test)]
 pub(super) const MOON_RATIO: f64 = MOON_KM / EARTH_A;
 const FAILURE: Error = Error::SolarEclipseDidNotConverge;
 
@@ -231,6 +234,7 @@ pub(super) struct Shadow {
     cos: f64,
     sin: f64,
     moon_ratio: f64,
+    axis_ra: f64,
 }
 
 impl Shadow {
@@ -262,9 +266,38 @@ impl Shadow {
             cos: w.cos(),
             sin: w.sin(),
             moon_ratio: moon_km / EARTH_A,
+            axis_ra: axis[1].atan2(axis[0]),
         })
     }
 
+    pub(super) fn axis_location(&self, gast: f64) -> Option<(f64, f64)> {
+        let t = self.axis().ok()?.nearest_parameter()?;
+        let [x, y, z] = rotate_x([-self.x, self.y, 2.0 - 2.0 * t], self.cos, self.sin);
+        let lat = (z * INV_RATIO2).atan2(x.hypot(y)).to_degrees();
+        let rotation = self.axis_ra - PI / 2.0 - gast;
+        let lon = (y.atan2(x) + rotation + PI).rem_euclid(TAU) - PI;
+        Some((lat, lon.to_degrees()))
+    }
+
+    pub(super) fn event_geometry(
+        &self,
+        penumbra: f64,
+        profiled: bool,
+        axis_location: Option<super::SolarEclipsePathPoint>,
+    ) -> super::SolarEclipseGeometry {
+        super::SolarEclipseGeometry {
+            axis_distance_km: self.x.hypot(self.y) * EARTH_A,
+            penumbra_radius_km: self.l1 * EARTH_A,
+            core_radius_km: self.l2 * EARTH_A,
+            penumbral_margin_km: if profiled {
+                -penumbra
+            } else {
+                ((1.0 - penumbra).max(0.0).sqrt() - 1.0) * EARTH_A
+            },
+            central_margin_km: (self.x.hypot(self.y / EARTH_RATIO) - 1.0) * EARTH_A,
+            axis_location,
+        }
+    }
     fn axis(&self) -> Result<Intersection, Error> {
         Intersection::new([-self.x, self.y, 2.0], [0.0, 0.0, -2.0], self.cos, self.sin)
     }
@@ -307,6 +340,7 @@ mod tests {
     #[test]
     fn tangent_keeps_the_core_sign_when_the_contact_is_rounded() {
         let mut shadow = Shadow {
+            axis_ra: 0.0,
             x: 0.9999,
             y: 0.0,
             zeta: 60.0,
@@ -329,6 +363,7 @@ mod tests {
     #[test]
     fn oblate_axis_and_grazing_shadow_are_distinct() {
         let mut v = Shadow {
+            axis_ra: 0.0,
             x: 0.0,
             y: EARTH_RATIO,
             zeta: 60.0,

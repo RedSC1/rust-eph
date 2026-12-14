@@ -158,9 +158,7 @@ impl Ephemeris {
         near_tt: JulianDate,
         samples: usize,
     ) -> Result<Option<SolarEclipseMap>, Error> {
-        self.solar_route_event(near_tt, samples, None)?
-            .map(|eclipse| self.solar_route_map(eclipse, samples, None))
-            .transpose()
+        self.solar_eclipse_map_tt_with_models(near_tt, samples, crate::EclipseModels::default())
     }
 
     /// Same map as [`Self::solar_eclipse_map_tt`], with an anchor in UT1.
@@ -179,9 +177,33 @@ impl Ephemeris {
         samples: usize,
         corrections: crate::ApparentCorrections<'_>,
     ) -> Result<Option<SolarEclipseMap>, Error> {
-        self.solar_route_event(near_tt, samples, Some(corrections))?
-            .map(|eclipse| self.solar_route_map(eclipse, samples, Some(corrections)))
+        self.solar_eclipse_map_tt_with_models(
+            near_tt,
+            samples,
+            crate::EclipseModels::with_corrections(corrections)?,
+        )
+    }
+
+    /// Build closed map rings using the selected optics, lunar radius and TLL1 profile.
+    pub fn solar_eclipse_map_tt_with_models(
+        &mut self,
+        near_tt: JulianDate,
+        samples: usize,
+        models: crate::EclipseModels<'_>,
+    ) -> Result<Option<SolarEclipseMap>, Error> {
+        self.solar_route_event(near_tt, samples, models)?
+            .map(|eclipse| self.solar_route_map(eclipse, samples, models))
             .transpose()
+    }
+
+    /// As [`Self::solar_eclipse_map_tt_with_models`], with a UT1 anchor.
+    pub fn solar_eclipse_map_ut1_with_models(
+        &mut self,
+        near_ut1: JulianDate,
+        samples: usize,
+        models: crate::EclipseModels<'_>,
+    ) -> Result<Option<SolarEclipseMap>, Error> {
+        self.solar_eclipse_map_tt_with_models(self.ut1_to_tt(near_ut1)?, samples, models)
     }
 
     /// As [`Self::solar_eclipse_map_tt_with_corrections`], with a UT1 anchor.
@@ -198,11 +220,11 @@ impl Ephemeris {
         &mut self,
         eclipse: SolarEclipse,
         samples: usize,
-        corrections: Option<crate::ApparentCorrections<'_>>,
+        models: crate::EclipseModels<'_>,
     ) -> Result<SolarEclipseMap, Error> {
         use SolarEclipseMapEdge::*;
         let mut layers = MapLayers::default();
-        let path = self.solar_route_layers(eclipse, samples, Some(&mut layers), corrections)?;
+        let path = self.solar_route_layers(eclipse, samples, Some(&mut layers), models)?;
         let core_parts: [RingPart<'_>; 4] = [
             (&path.north_limit, NorthLimit, false),
             (&layers.core_end, EndHorizon, false),

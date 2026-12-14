@@ -213,6 +213,18 @@ fn full_ranges_and_fixed_lunations_match_taiyin() {
                         assert_eq!(row[0], f64::from(kind));
                         assert!((event.penumbral_magnitude - row[2]).abs() < 1e-8);
                         assert!((event.umbral_magnitude - row[3]).abs() < 1e-8);
+                        let g = event.geometry;
+                        for (a, b) in [
+                            g.axis_distance_rad,
+                            g.umbra_radius_rad,
+                            g.penumbra_radius_rad,
+                            g.moon_radius_rad,
+                        ]
+                        .into_iter()
+                        .zip(&row[11..15])
+                        {
+                            assert!((a - b).abs() < 1e-10, "angular geometry {a} vs {b}");
+                        }
                         let c = event.contacts;
                         date_differences(
                             start,
@@ -889,7 +901,7 @@ fn filtered_windows_and_direction_match_taiyin() {
                 let (t, peak, i, tol) = if solar {
                     (&row[1..], 2, 0, 1e-3)
                 } else {
-                    (&row[4..], 3, 1, 10e-6)
+                    (&row[4..11], 3, 1, 10e-6)
                 };
                 assert_eq!(event.times.len(), t.len());
                 for (j, (date, &reference)) in event.times.into_iter().zip(t).enumerate() {
