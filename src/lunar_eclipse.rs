@@ -23,7 +23,6 @@ use crate::{
 const MOON: i32 = 301;
 const EARTH_RADIUS_KM: f64 = 6378.137;
 const SUN_RADIUS_KM: f64 = 695_700.0;
-const SHADOW_ENLARGEMENT: f64 = 1.01;
 #[cfg(test)]
 const CONTACT_STEP_S: f64 = 30.0 * 60.0;
 
@@ -74,6 +73,7 @@ struct Shadow {
     umbra_km: f64,
     moon_toward_km: f64,
     moon_away_km: f64,
+    reference_moon_km: f64,
 }
 
 impl Default for Shadow {
@@ -84,6 +84,7 @@ impl Default for Shadow {
             umbra_km: 0.0,
             moon_toward_km: MOON_RADIUS_KM,
             moon_away_km: MOON_RADIUS_KM,
+            reference_moon_km: MOON_RADIUS_KM,
         }
     }
 }
@@ -96,7 +97,11 @@ enum Boundary {
 }
 
 impl Shadow {
-    fn from_apparent_au(moon_au: Vec3, sun_au: Vec3) -> Result<Self, Error> {
+    fn from_apparent_au(
+        moon_au: Vec3,
+        sun_au: Vec3,
+        models: EclipseModels<'_>,
+    ) -> Result<Self, Error> {
         let moon_distance_au = dot(moon_au, moon_au).sqrt();
         let sun_distance_au = dot(sun_au, sun_au).sqrt();
         if !(moon_distance_au > 0.0
@@ -114,11 +119,12 @@ impl Shadow {
             return Err(Error::LunarEclipseDidNotConverge);
         }
         let sun_distance_km = sun_distance_au * AU_KM;
-        let earth_shadow = EARTH_RADIUS_KM * SHADOW_ENLARGEMENT;
-        let penumbra_km =
-            earth_shadow + axial_km * ((SUN_RADIUS_KM + EARTH_RADIUS_KM) / sun_distance_km);
-        let umbra_km =
-            earth_shadow - axial_km * ((SUN_RADIUS_KM - EARTH_RADIUS_KM) / sun_distance_km);
+        let (earth, sun, parallax) = models.shadow.scales();
+        let earth_shadow = EARTH_RADIUS_KM * earth;
+        let sun = SUN_RADIUS_KM * sun;
+        let parallax = EARTH_RADIUS_KM * parallax;
+        let penumbra_km = earth_shadow + axial_km * ((sun + parallax) / sun_distance_km);
+        let umbra_km = earth_shadow - axial_km * ((sun - parallax) / sun_distance_km);
         if !(penumbra_km.is_finite() && umbra_km.is_finite()) {
             return Err(Error::LunarEclipseDidNotConverge);
         }
@@ -126,7 +132,9 @@ impl Shadow {
             transverse_km,
             penumbra_km,
             umbra_km,
-            ..Self::default()
+            moon_toward_km: models.moon_radius.km(),
+            moon_away_km: models.moon_radius.km(),
+            reference_moon_km: models.moon_radius.km(),
         })
     }
 
@@ -161,12 +169,13 @@ impl Shadow {
     }
 
     fn magnitude(self, boundary: Boundary) -> f64 {
-        // Taiyin reports magnitude using the mean radius even in TLL1 mode.
+        // TLL1 uses directional radii for contacts, not reported magnitudes.
         let shadow_radius = match boundary {
             Boundary::Penumbra => self.penumbra_km,
             Boundary::Umbra | Boundary::Totality => self.umbra_km,
         };
-        (shadow_radius + MOON_RADIUS_KM - self.distance2().sqrt()) / (2.0 * MOON_RADIUS_KM)
+        let moon = self.reference_moon_km;
+        (shadow_radius + moon - self.distance2().sqrt()) / (2.0 * moon)
     }
 }
 
@@ -251,7 +260,7 @@ impl Ephemeris {
                 .map(|p| p.map(|x| x / AU_KM)),
             None => self.lunar_shadow_apparent_pair_au(tt)?,
         };
-        let mut shadow = Shadow::from_apparent_au(moon, sun)?;
+        let mut shadow = Shadow::from_apparent_au(moon, sun, models)?;
         if let Some(limb) = models.limb {
             let moon_unit = moon.map(|x| x * (1.0 / dot(moon, moon).sqrt()));
             let shadow_axis = sun.map(|x| x * (-1.0 / dot(sun, sun).sqrt()));
@@ -782,7 +791,12 @@ mod tests {
             (7_500.0, Some(LunarEclipseKind::Penumbral)),
             (11_000.0, None),
         ] {
-            let s = Shadow::from_apparent_au([-384_400.0 / AU_KM, y / AU_KM, 0.0], sun).unwrap();
+            let s = Shadow::from_apparent_au(
+                [-384_400.0 / AU_KM, y / AU_KM, 0.0],
+                sun,
+                EclipseModels::default(),
+            )
+            .unwrap();
             assert_eq!(s.kind(), expected);
         }
     }

@@ -5,7 +5,10 @@
 use std::f64::consts::TAU;
 
 use crate::apparent::SUN;
-use crate::{ApparentFrame, Ephemeris, Error, InnerPlanet, JulianDate};
+use crate::{
+    ApparentFrame, Ephemeris, Error, GeodeticObserver, HorizonOptions, InnerPlanet, JulianDate,
+    Refraction, RiseSet, RiseSetOutcome,
+};
 
 const DAY: f64 = 86_400.0;
 const CONTACT_PROBE_DAYS: f64 = 0.02;
@@ -65,6 +68,26 @@ pub struct SolarTransit {
     pub sun_radius_rad: f64,
     pub planet_radius_rad: f64,
     pub contacts: SolarTransitContacts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarTransitContactVisibility {
+    pub ut1: JulianDate,
+    pub altitude_rad: f64,
+    pub azimuth_rad: Option<f64>,
+    pub visible: bool,
+}
+
+/// The station's geometry is not clipped to the horizon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalSolarTransit {
+    pub global: SolarTransit,
+    pub topocentric: SolarTransit,
+    /// T1, T2, greatest, T3, T4 in that order.
+    pub visibility: [Option<SolarTransitContactVisibility>; 5],
+    pub sunrise_ut1: Option<JulianDate>,
+    pub sunset_ut1: Option<JulianDate>,
+    pub visible: bool,
 }
 
 type PoissonTerm = (f64, u8, f64, f64);
@@ -458,6 +481,209 @@ impl Ephemeris {
                     return Ok(Some(r));
                 }
             }
+        }
+        Ok(None)
+    }
+
+    /// Compute station contacts and daylight for a supplied global transit.
+    /// Use the same explicit radius target as the global search.
+    pub fn local_solar_transit_ut1(
+        &mut self,
+        global: &SolarTransit,
+        site: GeodeticObserver,
+        radius_target: SolarTransitRadiusTarget,
+        refraction: Refraction,
+    ) -> Result<Option<LocalSolarTransit>, Error> {
+        site.validate()?;
+        refraction.validate()?;
+        if site.earth_rotation != crate::EarthRotationCorrections::default() {
+            return Err(Error::InvalidObserver);
+        }
+        let model = Model::for_planet(global.planet)?;
+        let start = offset(global.greatest_ut1, -0.35)?;
+        let end = offset(global.greatest_ut1, 0.35)?;
+        let mut a = 0.0;
+        let mut b = span(end, start);
+        let phi = 0.618_033_988_749_894_9;
+        let mut c = b - phi * (b - a);
+        let mut d = a + phi * (b - a);
+        let eval = |eph: &mut Self, id, tt, station| {
+            eph.apparent_cartesian_for_body_configured(
+                id,
+                crate::body_id::EARTH,
+                tt,
+                ApparentFrame::TrueEclipticOfDate,
+                Some(station),
+                None,
+            )
+        };
+        let separation = |eph: &mut Self, t| -> Result<f64, Error> {
+            let tt = eph.ut1_to_tt(t)?;
+            let station = eph.simple_station_at(site, t, tt)?;
+            let body = eval(eph, model.body, tt, station)?.position_km();
+            let sun = eval(eph, SUN, tt, station)?.position_km();
+            let (body, _) = crate::apparent::direction(body)?;
+            let (sun, _) = crate::apparent::direction(sun)?;
+            Ok(crate::frames::dot(body, sun).clamp(-1.0, 1.0).acos())
+        };
+        let mut fc = separation(self, offset(start, c)?)?;
+        let mut fd = separation(self, offset(start, d)?)?;
+        for _ in 0..64 {
+            if b - a <= TIME_TOLERANCE_DAYS {
+                break;
+            }
+            if fc > fd {
+                (a, c, fc) = (c, d, fd);
+                d = a + phi * (b - a);
+                fd = separation(self, offset(start, d)?)?;
+            } else {
+                (b, d, fd) = (d, c, fc);
+                c = b - phi * (b - a);
+                fc = separation(self, offset(start, c)?)?;
+            }
+        }
+        let greatest = offset(start, 0.5 * (a + b))?;
+        if greatest <= offset(start, TIME_TOLERANCE_DAYS)?
+            || greatest >= offset(end, -TIME_TOLERANCE_DAYS)?
+        {
+            return Ok(None);
+        }
+        let radii = |eph: &mut Self, t| -> Result<(f64, f64), Error> {
+            let tt = eph.ut1_to_tt(t)?;
+            let station = eph.simple_station_at(site, t, tt)?;
+            let sun = eval(eph, SUN, tt, station)?.distance_km;
+            let body = eval(eph, model.radius_id(radius_target), tt, station)?.distance_km;
+            Ok((
+                (APPARENT_SUN_RADIUS_KM / sun).asin(),
+                (model.body_radius_km / body).asin(),
+            ))
+        };
+        let minimum = separation(self, greatest)?;
+        let (sr, br) = radii(self, greatest)?;
+        if !sr.is_finite() || !br.is_finite() || sr <= br || minimum > sr + br {
+            return Ok(None);
+        }
+        let mut pair = |sign| -> Result<Option<(JulianDate, JulianDate)>, Error> {
+            let mut residual = |t| {
+                let sep = separation(self, t)?;
+                let (sr, br) = radii(self, t)?;
+                Ok(sep - (sr + sign * br))
+            };
+            let t1 = solve_contact(greatest, -1.0, model.candidate_half_window, &mut residual)?;
+            let t4 = solve_contact(greatest, 1.0, model.candidate_half_window, &mut residual)?;
+            Ok(t1.zip(t4))
+        };
+        let Some((t1, t4)) = pair(1.0)? else {
+            return Ok(None);
+        };
+        let (kind, t2, t3) = if minimum <= sr - br {
+            let Some((t2, t3)) = pair(-1.0)? else {
+                return Ok(None);
+            };
+            (SolarTransitKind::FullDisc, Some(t2), Some(t3))
+        } else {
+            (SolarTransitKind::Grazing, None, None)
+        };
+        let topocentric = SolarTransit {
+            planet: global.planet,
+            kind,
+            greatest_ut1: greatest,
+            minimum_separation_rad: minimum,
+            sun_radius_rad: sr,
+            planet_radius_rad: br,
+            contacts: SolarTransitContacts {
+                t1_ut1: t1,
+                t2_ut1: t2,
+                t3_ut1: t3,
+                t4_ut1: t4,
+            },
+        };
+        let mut vis = [None; 5];
+        for (slot, t) in vis
+            .iter_mut()
+            .zip([Some(t1), t2, Some(greatest), t3, Some(t4)])
+        {
+            if let Some(ut1) = t {
+                let h = self
+                    .horizontal_ut1(SUN, ut1, site)?
+                    .with_refraction(refraction)?;
+                *slot = Some(SolarTransitContactVisibility {
+                    ut1,
+                    altitude_rad: h.altitude_rad,
+                    azimuth_rad: h.azimuth_rad,
+                    visible: h.altitude_rad >= 0.0,
+                });
+            }
+        }
+        let mut visible = vis.iter().flatten().any(|c| c.visible);
+        let horizon = HorizonOptions {
+            refraction,
+            disc: crate::Disc::Center,
+            horizon_altitude_rad: 0.0,
+        };
+        let mut crossing = |event| {
+            self.search_rise_set_ut1(
+                SUN,
+                offset(t1, -0.25)?,
+                offset(t4, 0.25)?,
+                site,
+                event,
+                horizon,
+            )
+            .map(|out| match out {
+                RiseSetOutcome::Found(event) if (t1..=t4).contains(&event.ut1) => {
+                    visible = true;
+                    Some(event.ut1)
+                }
+                RiseSetOutcome::AboveHorizon => {
+                    visible = true;
+                    None
+                }
+                _ => None,
+            })
+        };
+        let sunrise_ut1 = crossing(RiseSet::Rise)?;
+        let sunset_ut1 = crossing(RiseSet::Set)?;
+        Ok(Some(LocalSolarTransit {
+            global: *global,
+            topocentric,
+            visibility: vis,
+            sunrise_ut1,
+            sunset_ut1,
+            visible,
+        }))
+    }
+
+    /// Search forward or backward by the station's greatest transit. Like
+    /// Taiyin, this may return a real but locally invisible transit.
+    pub fn search_local_solar_transit_ut1(
+        &mut self,
+        planet: InnerPlanet,
+        start: JulianDate,
+        site: GeodeticObserver,
+        options: SolarTransitOptions,
+        refraction: Refraction,
+    ) -> Result<Option<LocalSolarTransit>, Error> {
+        site.validate()?;
+        refraction.validate()?;
+        let reverse = options.direction == SolarTransitDirection::Backward;
+        let direction = if reverse { -1.0 } else { 1.0 };
+        // The local greatest can be on the other side of the starting
+        // epoch from the geocentric greatest. Include its full solve window.
+        let mut cursor = offset(start, -direction * 0.35)?;
+        let boundary = offset(start, direction * TIME_TOLERANCE_DAYS)?;
+        for _ in 0..MAX_CANDIDATE_CYCLES {
+            let Some(global) = self.search_solar_transit_ut1(planet, cursor, options)? else {
+                return Ok(None);
+            };
+            if let Some(local) =
+                self.local_solar_transit_ut1(&global, site, options.radius_target, refraction)?
+            {
+                if direction * span(local.topocentric.greatest_ut1, boundary) > 0.0 {
+                    return Ok(Some(local));
+                }
+            }
+            cursor = global.greatest_ut1;
         }
         Ok(None)
     }

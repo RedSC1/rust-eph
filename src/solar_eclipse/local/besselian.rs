@@ -75,11 +75,12 @@ fn plane_basis(moon: Vector, sun: Vector) -> Result<PlaneBasis, Error> {
     })
 }
 
-fn elements([moon, sun]: [Vector; 2], gast: f64) -> Result<([f64; FIELDS], [f64; 2]), Error> {
-    Ok(project_elements(moon, gast, &plane_basis(moon, sun)?))
-}
-
-fn project_elements(moon: Vector, gast: f64, basis: &PlaneBasis) -> ([f64; FIELDS], [f64; 2]) {
+fn project_elements(
+    moon: Vector,
+    gast: f64,
+    basis: &PlaneBasis,
+    moon_km: f64,
+) -> ([f64; FIELDS], [f64; 2]) {
     let PlaneBasis {
         axis,
         distance,
@@ -88,8 +89,8 @@ fn project_elements(moon: Vector, gast: f64, basis: &PlaneBasis) -> ([f64; FIELD
         ..
     } = *basis;
     let zeta = -dot(moon, axis);
-    let tan_f1 = (SUN_KM + MOON_KM) / distance;
-    let tan_f2 = (SUN_KM - MOON_KM) / distance;
+    let tan_f1 = (SUN_KM + moon_km) / distance;
+    let tan_f2 = (SUN_KM - moon_km) / distance;
     let ra = normalize_degrees(degrees(axis[1].atan2(axis[0])));
     let gast = normalize_degrees(degrees(gast));
     (
@@ -98,12 +99,21 @@ fn project_elements(moon: Vector, gast: f64, basis: &PlaneBasis) -> ([f64; FIELD
             dot(moon, y_hat) / EARTH_KM,
             degrees(axis[2].clamp(-1.0, 1.0).asin()),
             normalize_degrees(gast - ra),
-            (MOON_KM + zeta * tan_f1) / EARTH_KM,
-            (MOON_KM - zeta * tan_f2) / EARTH_KM,
+            (moon_km + zeta * tan_f1) / EARTH_KM,
+            (moon_km - zeta * tan_f2) / EARTH_KM,
             zeta / EARTH_KM,
         ],
         [tan_f1, tan_f2],
     )
+}
+
+fn elements([moon, sun]: [Vector; 2], gast: f64) -> Result<([f64; FIELDS], [f64; 2]), Error> {
+    Ok(project_elements(
+        moon,
+        gast,
+        &plane_basis(moon, sun)?,
+        MOON_KM,
+    ))
 }
 
 fn fit<const N: usize>(
@@ -188,7 +198,7 @@ pub(in crate::solar_eclipse) fn instantaneous_route(
 ) -> Result<(RouteElements, [f64; 2]), Error> {
     let basis = plane_basis(moon.position_km, sun.position_km)?;
     let ([x, y, d_deg, mu_deg, l1, l2, zeta], [_, tan_f2]) =
-        project_elements(moon.position_km, gast, &basis);
+        project_elements(moon.position_km, gast, &basis, MOON_KM);
     let unit_rate = |u: Vector, v: Vector, norm: f64| -> Vector {
         let radial = dot(u, v);
         std::array::from_fn(|i| (v[i] - u[i] * radial) / norm)
@@ -230,18 +240,20 @@ pub(in crate::solar_eclipse) fn instantaneous_route(
 impl Polynomial {
     pub(super) fn fit(
         center: JulianDate,
+        moon_km: f64,
         sample: impl FnMut(JulianDate) -> Result<([Vector; 2], f64), Error>,
     ) -> Result<Self, Error> {
-        Self::fit_at_spacing(center, 1.0, SAMPLES, DEGREE, sample)
+        Self::fit_at_spacing(center, 1.0, SAMPLES, DEGREE, moon_km, sample)
     }
 
     // Taiyin's next-local search uses 5 samples at 3 h spacing and a
     // quadratic seed; the fixed-event solve uses 13 samples and degree 4.
     pub(super) fn fit_for_search(
         center: JulianDate,
+        moon_km: f64,
         sample: impl FnMut(JulianDate) -> Result<([Vector; 2], f64), Error>,
     ) -> Result<Self, Error> {
-        Self::fit_at_spacing(center, 3.0, 5, 2, sample)
+        Self::fit_at_spacing(center, 3.0, 5, 2, moon_km, sample)
     }
 
     fn fit_at_spacing(
@@ -249,14 +261,16 @@ impl Polynomial {
         step: f64,
         samples: usize,
         degree: usize,
+        moon_km: f64,
         mut sample: impl FnMut(JulianDate) -> Result<([Vector; 2], f64), Error>,
     ) -> Result<Self, Error> {
         let mut values = [[0.0; SAMPLES]; FIELDS];
         let xs: [f64; SAMPLES] = std::array::from_fn(|i| i as f64 * step - HALF_SPAN_HOURS);
         let mut tan_f = [0.0; 2];
         for (i, &offset) in xs[..samples].iter().enumerate() {
-            let (position, gast) = sample(shift_days(center, offset / 24.0)?)?;
-            let (mut fields, cone) = elements(position, gast)?;
+            let ([moon, sun], gast) = sample(shift_days(center, offset / 24.0)?)?;
+            let (mut fields, cone) =
+                project_elements(moon, gast, &plane_basis(moon, sun)?, moon_km);
             if offset == 0.0 {
                 tan_f = cone;
             }

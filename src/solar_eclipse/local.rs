@@ -39,6 +39,14 @@ pub struct LocalSolarEclipseContacts {
     pub c4: JulianDate,
 }
 
+/// Position angle from celestial north toward east, and vertex angle
+/// measured relative to the local vertical. Both are signed radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarEclipseContactAngles {
+    pub position_angle_rad: f64,
+    pub vertex_angle_rad: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LocalSolarEclipse {
     pub kind: SolarEclipseKind,
@@ -394,6 +402,17 @@ fn geometry_with_optics(
     station_geometry_at(eph, site, tt, ut1, corrections)
 }
 
+fn geometry_with_models(
+    eph: &mut Ephemeris,
+    site: &Site,
+    tt: JulianDate,
+    models: EclipseModels<'_>,
+) -> Result<LocalGeometry, Error> {
+    let mut g = geometry_with_optics(eph, site, tt, models.corrections)?;
+    g.mr = degrees(models.moon_radius.km().atan2(norm(g.moon)));
+    Ok(g)
+}
+
 fn contact_geometry(
     eph: &mut Ephemeris,
     site: &Site,
@@ -401,7 +420,7 @@ fn contact_geometry(
     inner: bool,
     models: EclipseModels<'_>,
 ) -> Result<LocalGeometry, Error> {
-    let mut geo = geometry_with_optics(eph, site, tt, models.corrections)?;
+    let mut geo = geometry_with_models(eph, site, tt, models)?;
     if let Some(model) = models.limb {
         // C++ selects the opposite limb only for annular inner contacts,
         // using the smooth radius ratio to choose the direction.
@@ -470,8 +489,7 @@ fn refine_peak(
     seed: JulianDate,
     models: EclipseModels<'_>,
 ) -> Result<Option<LocalPeak>, Error> {
-    let geometry =
-        |eph: &mut Ephemeris, tt| geometry_with_optics(eph, site, tt, models.corrections);
+    let geometry = |eph: &mut Ephemeris, tt| geometry_with_models(eph, site, tt, models);
     let maximum = refine_maximum(seed, |tt| Ok(geometry(eph, tt)?.overlap_magnitude()))?;
     if let Some(limb) = models.limb {
         let Some((maximum, kind, contacts)) =
@@ -608,11 +626,11 @@ fn complete_contacts(
     site: &Site,
     peak: &LocalPeak,
     polynomial: &Polynomial,
-    corrections: Option<ApparentCorrections<'_>>,
+    models: EclipseModels<'_>,
 ) -> Result<LocalSolarEclipse, Error> {
     let mut solve_pair = |inner| {
         let (before, after) = polynomial.contact_seeds(site.besselian(), peak.maximum, inner)?;
-        let mut scalar = |tt| Ok(geometry_with_optics(eph, site, tt, corrections)?.contact(inner));
+        let mut scalar = |tt| Ok(geometry_with_models(eph, site, tt, models)?.contact(inner));
         let before = refine_contact(before, inner, &mut scalar)?;
         let after = refine_contact(after, inner, &mut scalar)?;
         Ok::<_, Error>((before, after))
@@ -633,6 +651,54 @@ fn complete_contacts(
 }
 
 impl Ephemeris {
+    /// Position and vertex angles for the first and last exterior contacts.
+    /// The epochs are TT and should come from the same site and optics.
+    pub fn local_solar_eclipse_contact_angles_tt(
+        &mut self,
+        event: &LocalSolarEclipse,
+        observer: GeodeticObserver,
+        models: EclipseModels<'_>,
+    ) -> Result<[SolarEclipseContactAngles; 2], Error> {
+        self.local_solar_eclipse_contact_angles(event, observer, models, false)
+    }
+
+    /// As the TT contact-angle query, with an event whose epochs use UT1.
+    pub fn local_solar_eclipse_contact_angles_ut1(
+        &mut self,
+        event: &LocalSolarEclipse,
+        observer: GeodeticObserver,
+        models: EclipseModels<'_>,
+    ) -> Result<[SolarEclipseContactAngles; 2], Error> {
+        self.local_solar_eclipse_contact_angles(event, observer, models, true)
+    }
+
+    fn local_solar_eclipse_contact_angles(
+        &mut self,
+        event: &LocalSolarEclipse,
+        observer: GeodeticObserver,
+        models: EclipseModels<'_>,
+        ut1: bool,
+    ) -> Result<[SolarEclipseContactAngles; 2], Error> {
+        let site = Site::new(observer)?;
+        let mut at = |t| {
+            let tt = if ut1 { self.ut1_to_tt(t)? } else { t };
+            let g = geometry_with_models(self, &site, tt, models)?;
+            let (x, y) = g.xy();
+            let pa = x.atan2(y);
+            let [x, y, z] = g.sun;
+            let hour = g.lst - y.atan2(x);
+            let dec = z.atan2(x.hypot(y));
+            let q = hour
+                .sin()
+                .atan2(dec.tan() * site.lat.cos() - site.lat.sin() * hour.cos());
+            Ok::<_, Error>(SolarEclipseContactAngles {
+                position_angle_rad: pa,
+                vertex_angle_rad: pa - q,
+            })
+        };
+        Ok([at(event.contacts.c1)?, at(event.contacts.c4)?])
+    }
+
     /// Compute local solar eclipse circumstances at an exact TT instant.
     /// This does not search for an event or discard results below the horizon.
     pub fn local_solar_eclipse_circumstances_tt(
@@ -748,7 +814,7 @@ impl Ephemeris {
     ) -> Result<Option<LocalSolarEclipse>, Error> {
         let site = Site::new(observer)?;
         let besselian_site = site.besselian();
-        let polynomial = Polynomial::fit(seed, |tt| {
+        let polynomial = Polynomial::fit(seed, models.moon_radius.km(), |tt| {
             Ok((seed_pair(self, tt, models.corrections)?, gast_at(self, tt)?))
         })?;
         let local_seed = polynomial.maximum_seed(besselian_site)?;
@@ -769,11 +835,11 @@ impl Ephemeris {
                 ECLIPSE_TARGETS,
                 models.corrections,
             )?;
-            Polynomial::fit(peak.maximum, |tt| {
+            Polynomial::fit(peak.maximum, models.moon_radius.km(), |tt| {
                 Ok((series.at(tt)?, gast_at(series.eph, tt)?))
             })?
         };
-        complete_contacts(self, &site, &peak, &contacts, models.corrections).map(Some)
+        complete_contacts(self, &site, &peak, &contacts, models).map(Some)
     }
 
     /// Same geometric solve as [`Self::solve_local_solar_eclipse_tt`], with

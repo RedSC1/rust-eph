@@ -232,6 +232,49 @@ impl Ephemeris {
         ))
     }
 
+    /// Taiyin's simple observer: rotate by ERA, then apply the slow
+    /// GMST/ERA and mean-equator transform. Used by the transit solver.
+    pub(crate) fn simple_station_at(
+        &mut self,
+        observer: GeodeticObserver,
+        ut1: JulianDate,
+        tt: JulianDate,
+    ) -> Result<State, Error> {
+        use crate::frames::{j2000_days, mean_equator};
+        let (slon, clon) = observer.longitude_rad.sin_cos();
+        let (slat, clat) = observer.latitude_rad.sin_cos();
+        let n = WGS84_A_M / (1.0 - WGS84_E2 * slat * slat).sqrt();
+        let ecef = [
+            (n + observer.height_m) * clat * clon / 1000.0,
+            (n + observer.height_m) * clat * slon / 1000.0,
+            (n * (1.0 - WGS84_E2) + observer.height_m) * slat / 1000.0,
+        ];
+        let precession = self.precession_model();
+        let slow = |eph: &mut Self, epoch| {
+            let eo = crate::earth_orientation::mean_equation_of_origins(
+                &mut eph.origin_cache,
+                precession,
+                epoch,
+            );
+            let mean = mean_equator(j2000_days(epoch), precession).0;
+            let inverse = std::array::from_fn(|i| std::array::from_fn(|j| mean[j][i]));
+            multiply(inverse, rz(eo))
+        };
+        let h = 0.001 * DAY_SECONDS;
+        let at = slow(self, tt);
+        let before = slow(self, tt.add_seconds(-h)?);
+        let after = slow(self, tt.add_seconds(h)?);
+        let xyz = rz(-crate::iers::era(ut1)).map(|r| dot(r, ecef));
+        let velocity = [-xyz[1] * ERA_RATE_RAD_S, xyz[0] * ERA_RATE_RAD_S, 0.0];
+        Ok(State {
+            position_km: at.map(|r| dot(r, xyz)),
+            velocity_km_s: std::array::from_fn(|i| {
+                let rate = std::array::from_fn(|j| (after[i][j] - before[i][j]) * (0.5 / h));
+                dot(at[i], velocity) + dot(rate, xyz)
+            }),
+        })
+    }
+
     /// Fast solar horizon geometry follows Taiyin's Fast2 approximation:
     /// rotate the geocentric apparent Sun, apply parallax, then project the
     /// daily-motion derivative. The full observed API uses a site offset

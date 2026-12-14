@@ -320,6 +320,104 @@ fn lunar_kind_mask(e: LunarEclipse) -> u32 {
 
 #[test]
 #[ignore = "requires DE441 OPM2 and the Taiyin global eclipse oracle"]
+fn eclipse_shadow_and_radius_models_match_taiyin() {
+    use rust_eph::{
+        EclipseModels,
+        EclipseMoonRadius::{Almanac, Mean},
+        LunarEclipseShadowModel::*,
+    };
+    let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["sun", "emb", "moon"].map(|n| root.join(format!("{n}.opm2"))),
+        JplRelease::De441,
+    )
+    .unwrap();
+    let mut worst = [0_f64; 2];
+    for (id, shadow) in [NasaDanjon, Chauvenet, Geometric, RawDanjon]
+        .into_iter()
+        .enumerate()
+    {
+        for (radius_id, radius) in [(0, Almanac), (1, Mean)] {
+            let selection = format!("{id}{radius_id}");
+            let models = EclipseModels::default()
+                .with_lunar_shadow(shadow)
+                .with_moon_radius(radius);
+            let mut input = String::new();
+            let events = [jd(2460926.26), jd(2460572.62), jd(2460394.8)];
+            for t in events {
+                let (d, f) = t.parts();
+                writeln!(input, "S {d} {f:.17e} {d} {f:.17e}").unwrap();
+            }
+            let stdout = eclipse_oracle(
+                &root,
+                "--lunar-opm2-models",
+                input,
+                Some(Path::new(&selection)),
+            );
+            let mut rows = stdout.lines();
+            for t in events {
+                let local = eph
+                    .solve_lunar_eclipse_at_tt_with_models(t, models)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(rows.next(), Some("0 1"));
+                let vals: Vec<f64> = rows
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|x| x.parse().unwrap())
+                    .collect();
+                let result = from_lunar(local);
+                assert_eq!(result.mask, vals[0] as u32);
+                date_differences(t, result.times, &vals[4..11], &mut worst[0], 5e-5);
+                assert!((local.penumbral_magnitude - vals[2]).abs() < 1e-9);
+                assert!((local.umbral_magnitude - vals[3]).abs() < 1e-9);
+            }
+        }
+    }
+    for radius in [Almanac, Mean] {
+        let selection = if radius == Almanac { "00" } else { "01" };
+        let models = EclipseModels::default().with_moon_radius(radius);
+        let mut input = String::new();
+        let events = [
+            jd(2460409.28),
+            jd(2460232.19),
+            jd(2456600.03),
+            jd(2460763.95),
+        ];
+        for t in events {
+            let (d, f) = t.parts();
+            writeln!(input, "S {d} {f:.17e} {d} {f:.17e}").unwrap();
+        }
+        let stdout = eclipse_oracle(
+            &root,
+            "--solar-opm2-models",
+            input,
+            Some(Path::new(selection)),
+        );
+        let mut rows = stdout.lines();
+        for t in events {
+            let local = eph
+                .solve_solar_eclipse_at_tt_with_models(t, models)
+                .unwrap()
+                .unwrap();
+            assert_eq!(rows.next(), Some("0 1"));
+            let vals: Vec<f64> = rows
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .map(|x| x.parse().unwrap())
+                .collect();
+            let result = from_solar(local);
+            assert_eq!(result.mask, vals[0] as u32);
+            date_differences(t, result.times, &vals[1..6], &mut worst[1], 1e-3);
+        }
+    }
+    eprintln!("Eclipse model selections: worst lunar/solar contacts {worst:?} s");
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2 and the Taiyin global eclipse oracle"]
 fn explicit_global_eclipse_optics() {
     let root = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
     let parts = ["sun", "emb", "moon", "jupiter"].map(|n| root.join(format!("{n}.opm2")));

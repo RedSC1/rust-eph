@@ -11,7 +11,8 @@ using namespace taiyin;
 using namespace taiyin::runtime;
 
 int main(int argc, char** argv) {
-    if (argc != 3) return 1;
+    const bool local = argc == 4 && std::string(argv[3]) == "--local";
+    if (argc != 3 && !local) return 1;
     const std::string mode = argv[1];
     if (mode != "spk" && mode != "opm2") return 1;
     const char* paths[] = {argv[2]};
@@ -46,6 +47,34 @@ int main(int argc, char** argv) {
         const auto seconds = [&](const SplitJulianDate& t) { return (t - start) * 86400.0; };
         SolarTransitSearchResult r;
         EphemerisEvalDiagnostic diagnostic;
+        if (local) {
+            double lon, lat, height;
+            int refract;
+            if (!(std::cin >> lon >> lat >> height >> refract)) return 5;
+            flags |= refract ? TAIYIN_EVENT_SEARCH_REFRACTION : TAIYIN_EVENT_SEARCH_NO_REFRACTION;
+            if (native_context_set_atmosphere_pressure_temperature(&ctx, 1010, 10) != TAIYIN_STATUS_OK
+                || native_context_set_refraction_model(&ctx, dispatch::REFRACTION_BENNETT) != TAIYIN_STATUS_OK) return 6;
+            LocalSolarTransitSearchResult l;
+            const Status status = search_next_local_solar_transit_ut(&ctx, body, start,
+                lon, lat, height, flags, &l, &diagnostic);
+            std::cout << status;
+            if (status == TAIYIN_STATUS_OK) {
+                const auto& p = l.topocentric;
+                const auto optional = [&](const SplitJulianDate& t) {
+                    return split_julian_date_is_finite(t) ? seconds(t) : std::nan("");
+                };
+                std::cout << ' ' << l.visibility_flags
+                    << ' ' << optional(p.t1_jd_ut) << ' ' << optional(p.t2_jd_ut)
+                    << ' ' << seconds(p.greatest_jd_ut) << ' ' << optional(p.t3_jd_ut)
+                    << ' ' << optional(p.t4_jd_ut)
+                    << ' ' << optional(l.sunrise_jd_ut) << ' ' << optional(l.sunset_jd_ut)
+                    << ' ' << p.minimum_separation_rad << ' ' << p.sun_radius_rad << ' ' << p.body_radius_rad;
+                for (size_t i = 0; i < TAIYIN_SOLAR_TRANSIT_CONTACT_COUNT; ++i)
+                    std::cout << ' ' << l.contact_sun_altitude_deg[i] << ' ' << l.contact_sun_azimuth_deg[i];
+            }
+            std::cout << '\n';
+            continue;
+        }
         const Status status = search_next_solar_transit_ut(&ctx, body, start, flags, &r, &diagnostic);
         std::cout << status;
         if (status == TAIYIN_STATUS_OK) {

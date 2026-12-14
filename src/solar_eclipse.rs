@@ -11,7 +11,7 @@ pub use local::besselian::{
 pub use local::{
     LocalSolarEclipse, LocalSolarEclipseCircumstances, LocalSolarEclipseContacts,
     LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult, LocalSolarVisibleMaximum,
-    VisibleLocalSolarContacts,
+    SolarEclipseContactAngles, VisibleLocalSolarContacts,
 };
 pub use route::{
     LocalSolarEclipseBoundary, SolarEclipseHorizonCurves, SolarEclipseMap, SolarEclipseMapBounds,
@@ -134,6 +134,7 @@ struct CorrectionSeries<'a, const N: usize = 2> {
     samples: VecDeque<CorrectionSample<N>>,
     corrections: Option<ApparentCorrections<'a>>,
     targets: [i32; N],
+    moon_radius: crate::EclipseMoonRadius,
 }
 
 impl<'a> CorrectionSeries<'a, 2> {
@@ -172,6 +173,7 @@ impl<'a, const N: usize> CorrectionSeries<'a, N> {
             samples,
             corrections,
             targets,
+            moon_radius: crate::EclipseMoonRadius::default(),
         })
     }
 
@@ -228,7 +230,7 @@ impl<'a, const N: usize> CorrectionSeries<'a, N> {
 
 impl CorrectionSeries<'_, 2> {
     fn shadow(&mut self, tt: JulianDate) -> Result<Shadow, Error> {
-        Shadow::from_pair(self.at(tt)?)
+        Shadow::with_moon_radius(self.at(tt)?, self.moon_radius.km())
     }
 
     fn discriminant(&mut self, tt: JulianDate, central: bool) -> Result<f64, Error> {
@@ -416,6 +418,7 @@ impl Ephemeris {
             None => CorrectionSeries::new(self, seed)?,
         };
         let limb = models.limb;
+        series.moon_radius = models.moon_radius;
         let maximum = greatest(seed, |t| axis_distance2(series.at(t)?))?;
         let at_peak = series.shadow(maximum)?;
         let penumbra = if let Some(model) = limb {

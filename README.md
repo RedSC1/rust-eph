@@ -1018,6 +1018,15 @@ a bracket returns an error. Neither case switches ephemeris source.
 
 ## Mercury and Venus transits
 
+`search_solar_transit_ut1` is geocentric. For the same event at a site, use
+`local_solar_transit_ut1(&global, site, radius_target, refraction)`. It
+recomputes greatest transit and all four contacts in station geometry.
+`search_local_solar_transit_ut1` searches by the station's greatest transit
+and returns local daylight information separately; a transit can exist
+and be below the horizon throughout. Pass the same explicit radius target
+used by the global search. Refraction affects only the Sun's visibility,
+not the transit geometry.
+
 ```rust,ignore
 use rust_eph::{InnerPlanet, SolarTransitOptions};
 
@@ -1042,6 +1051,13 @@ seed; otherwise it returns a coverage error. Local visibility is not
 calculated by this API.
 
 ## Global lunar eclipses
+
+`EclipseModels::default().with_lunar_shadow(model)` selects NASA Danjon,
+Chauvenet, geometrical (no enlargement), or the original Danjon scaling
+for lunar eclipses. Use `with_moon_radius(EclipseMoonRadius::Almanac)` on
+the same options for solar or lunar eclipse solves. The default is the
+1737.4 km mean radius; TLL1, when enabled, still defines the directional
+limb where the solver samples it.
 
 Search for the first eclipse whose greatest phase falls in `(start, end]`.
 For example, to find the September 2025 total lunar eclipse:
@@ -1341,6 +1357,12 @@ not clip rings into separate antimeridian-safe polygons. It keeps the
 circular lunar limb and the ephemeris already loaded by the caller.
 
 ## Solar eclipse at a site
+
+`EclipseModels::with_solar_refraction` enables atmospheric refraction for
+the visibility window in the `search_next_local_solar_eclipse_*_with_models`
+methods. It does not shift the geometric contacts. Use
+`local_solar_eclipse_contact_angles_tt` or its UT1 form for the position
+and vertex angles at C1 and C4, passing the same site and optics as the solve.
 
 For an explicitly selected eclipse, `solve_local_solar_eclipse_tt_with_limb`
 and `solve_local_solar_eclipse_ut1_with_limb` accept a `&LunarLimbModel` after

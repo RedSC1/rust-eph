@@ -103,6 +103,7 @@ struct Cone {
     z: f64,
     radius: f64,
     delta: f64,
+    moon_ratio: f64,
     cos: f64,
     sin: f64,
     oo: f64,
@@ -114,7 +115,7 @@ struct Cone {
 }
 
 impl Cone {
-    fn new(x: f64, y: f64, z: f64, radius: f64, cos: f64, sin: f64) -> Self {
+    fn new(x: f64, y: f64, z: f64, radius: f64, cos: f64, sin: f64, moon_ratio: f64) -> Self {
         let oy = y * cos - z * sin;
         let oz = y * sin + z * cos;
         let vy = z * sin;
@@ -124,7 +125,8 @@ impl Cone {
             y,
             z,
             radius,
-            delta: radius - MOON_RATIO,
+            delta: radius - moon_ratio,
+            moon_ratio,
             cos,
             sin,
             oo: x * x + oy * oy + oz * oz * INV_RATIO2,
@@ -137,7 +139,7 @@ impl Cone {
     }
 
     fn sample(&self, cosine: f64, sine: f64) -> Result<f64, Error> {
-        let r = MOON_RATIO;
+        let r = self.moon_ratio;
         let d = self.delta;
         let nn = cosine * cosine + self.ns * sine * sine;
         let on = self.x * cosine + self.os * sine;
@@ -228,10 +230,16 @@ pub(super) struct Shadow {
     tan_f2: f64,
     cos: f64,
     sin: f64,
+    moon_ratio: f64,
 }
 
 impl Shadow {
-    pub(super) fn from_pair([moon, sun]: [Vector; 2]) -> Result<Self, Error> {
+    #[cfg(test)]
+    pub(super) fn from_pair(pair: [Vector; 2]) -> Result<Self, Error> {
+        Self::with_moon_radius(pair, MOON_KM)
+    }
+
+    pub(super) fn with_moon_radius([moon, sun]: [Vector; 2], moon_km: f64) -> Result<Self, Error> {
         let (axis, distance) = direction(sub(moon, sun))?;
         let mut cross_axis = cross([0.0, 0.0, 1.0], axis);
         if dot(cross_axis, cross_axis).sqrt() < 1e-12 {
@@ -240,19 +248,20 @@ impl Shadow {
         let (x_hat, _) = direction(cross_axis)?;
         let (y_hat, _) = direction(cross(axis, x_hat))?;
         let zeta = -dot(moon, axis);
-        let tan_f1 = (SUN_KM + MOON_KM) / distance;
-        let tan_f2 = (SUN_KM - MOON_KM) / distance;
+        let tan_f1 = (SUN_KM + moon_km) / distance;
+        let tan_f2 = (SUN_KM - moon_km) / distance;
         let dec_deg = axis[2].clamp(-1.0, 1.0).asin() * 180.0 / PI;
         let w = PI / 2.0 + dec_deg * PI / 180.0;
         Ok(Self {
             x: dot(moon, x_hat) / EARTH_A,
             y: dot(moon, y_hat) / EARTH_A,
             zeta: zeta / EARTH_A,
-            l1: (MOON_KM + zeta * tan_f1) / EARTH_A,
-            l2: (MOON_KM - zeta * tan_f2) / EARTH_A,
+            l1: (moon_km + zeta * tan_f1) / EARTH_A,
+            l2: (moon_km - zeta * tan_f2) / EARTH_A,
             tan_f2,
             cos: w.cos(),
             sin: w.sin(),
+            moon_ratio: moon_km / EARTH_A,
         })
     }
 
@@ -272,6 +281,7 @@ impl Shadow {
             if penumbra { self.l1 } else { self.l2 },
             self.cos,
             self.sin,
+            self.moon_ratio,
         )
         .maximum()
     }
@@ -305,6 +315,7 @@ mod tests {
             tan_f2: 0.0046,
             cos: 1.0,
             sin: 0.0,
+            moon_ratio: MOON_RATIO,
         };
         // The near-side intersection is already total, but the limiting
         // tangent point is still annular.
@@ -326,6 +337,7 @@ mod tests {
             tan_f2: 0.0046,
             cos: 0.0,
             sin: 1.0,
+            moon_ratio: MOON_RATIO,
         };
         assert!(v.central().unwrap().abs() < 2e-15);
         v.y += 0.001;

@@ -141,14 +141,16 @@ int main(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool combined = mode == "--lunar-opm2-tll1-shapiro" || mode == "--solar-opm2-tll1-shapiro";
     const bool tll1 = mode == "--lunar-opm2-tll1" || mode == "--solar-opm2-tll1" || combined;
-    if ((argc == 4) != tll1) return 1;
+    const bool models = mode == "--lunar-opm2-models" || mode == "--solar-opm2-models";
+    if ((argc == 4) != (tll1 || models)) return 1;
     const bool solar_direct = argc == 3 && std::string(argv[2]) == "--solar";
     const bool corrections = mode == "--solar-opm2-shapiro" || mode == "--lunar-opm2-shapiro" || combined;
     const bool solar = solar_direct || mode == "--solar-public" || mode == "--solar-opm2"
-        || mode == "--solar-opm2-tll1" || mode == "--solar-opm2-shapiro" || mode == "--solar-opm2-tll1-shapiro";
+        || mode == "--solar-opm2-tll1" || mode == "--solar-opm2-shapiro" || mode == "--solar-opm2-tll1-shapiro"
+        || mode == "--solar-opm2-models";
     const bool benchmark = mode == "--lunar-opm2-bench";
     const bool opm2 = corrections || tll1 || benchmark || mode == "--lunar-opm2" || mode == "--solar-opm2"
-        || mode == "--lunar-opm2-public";
+        || mode == "--lunar-opm2-public" || models;
     const bool lunar_direct = mode == "--lunar-direct" || mode == "--lunar-opm2";
     if (argc == 3 && !solar && !lunar_direct && !opm2) return 1;
     EphemerisRuntimeConfig config;
@@ -180,6 +182,12 @@ int main(int argc, char** argv) {
         ctx.apparent_options.flags |= TAIYIN_APPARENT_SHAPIRO_DELAY;
     }
     ctx.eclipse_shadow_model_id = dispatch::ECLIPSE_SHADOW_NASA_DANJON;
+    if (models) {
+        const std::string selection(argv[3]);
+        if (selection.size() != 2
+            || native_context_set_eclipse_shadow_model(&ctx, selection[0] - '0') != TAIYIN_STATUS_OK
+            || native_context_set_eclipse_moon_radius_model(&ctx, selection[1] - '0') != TAIYIN_STATUS_OK) return 3;
+    }
     ctx.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
     ctx.model_context.precession_model_id = dispatch::PRECESSION_VONDRAK2011;
     ctx.model_context.nutation_model_id = dispatch::NUTATION_IAU2000B;

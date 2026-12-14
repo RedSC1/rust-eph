@@ -486,6 +486,7 @@ pub(super) fn rise_set_precise(
     eph: &mut Ephemeris,
     observer: GeodeticObserver,
     center_tt: JulianDate,
+    refraction: Refraction,
 ) -> Result<Horizon, Error> {
     let ut1 = eph.tt_to_ut1(center_tt)?;
     let start = shift_days(ut1, -0.5)?;
@@ -493,7 +494,7 @@ pub(super) fn rise_set_precise(
     let options = HorizonOptions {
         horizon_altitude_rad: 0.0,
         disc: Disc::UpperLimb { radius_km: SUN_KM },
-        refraction: Refraction::None,
+        refraction,
     };
     let rise = eph.search_rise_set_ut1(SUN, start, end, observer, RiseSet::Rise, options)?;
     let set = eph.search_rise_set_ut1(SUN, start, end, observer, RiseSet::Set, options)?;
@@ -516,10 +517,16 @@ pub(super) fn rise_set_corrected(
     site: &Site,
     center_tt: JulianDate,
     corrections: ApparentCorrections<'_>,
+    refraction: Refraction,
 ) -> Result<Horizon, Error> {
     let ut1 = eph.tt_to_ut1(center_tt)?;
     let start = shift_days(ut1, -0.5)?;
     let end = shift_days(ut1, 0.5)?;
+    let options = HorizonOptions {
+        horizon_altitude_rad: 0.0,
+        disc: Disc::UpperLimb { radius_km: SUN_KM },
+        refraction,
+    };
     let mut sample = |ut1| {
         let tt = eph.ut1_to_tt(ut1)?;
         let (offset, gast) =
@@ -533,7 +540,8 @@ pub(super) fn rise_set_corrected(
         )?;
         let sun_au = sun.map(|x| x / AU_KM);
         let (east, north, up) = horizontal_components(sun_au, gast + site.lon, site.lat);
-        upper_limb(sun_au, up.atan2((east * east + north * north).sqrt()))
+        let altitude = upper_limb(sun_au, up.atan2((east * east + north * north).sqrt()))?;
+        Ok(options.observed_altitude(altitude))
     };
     let rise = search_crossing(start, end, RiseSet::Rise, &mut sample)?;
     let set = search_crossing(start, end, RiseSet::Set, &mut sample)?;

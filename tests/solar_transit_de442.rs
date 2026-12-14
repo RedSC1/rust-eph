@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rust_eph::{
-    Ephemeris, Error, InnerPlanet, JplRelease, JulianDate, SolarTransitDirection, SolarTransitKind,
-    SolarTransitOptions, SolarTransitRadiusTarget,
+    Ephemeris, Error, GeodeticObserver, InnerPlanet, JplRelease, JulianDate, Refraction,
+    SolarTransitDirection, SolarTransitKind, SolarTransitOptions, SolarTransitRadiusTarget,
 };
 
 fn required(key: &str) -> PathBuf {
@@ -16,6 +16,155 @@ fn required(key: &str) -> PathBuf {
 
 fn parse(jd: f64) -> JulianDate {
     JulianDate::from_jd(jd).unwrap()
+}
+
+#[test]
+#[ignore = "requires bundled DE442 OPM2 and Taiyin solar-transit oracle"]
+fn local_transits_match_taiyin() {
+    use InnerPlanet::{Mercury, Venus};
+    use SolarTransitDirection::{Backward, Forward};
+    let bundle = required("DE442_OPM2_BUNDLE");
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["sun", "emb", "moon", "mercury", "venus"].map(|body| bundle.join(format!("{body}.opm2"))),
+        JplRelease::De442,
+    )
+    .unwrap();
+    let cases: [(
+        InnerPlanet,
+        SolarTransitDirection,
+        f64,
+        f64,
+        f64,
+        bool,
+        bool,
+    ); 4] = [
+        (Mercury, Forward, 2_458_790.5, -0.1276, 51.5072, false, true), // London sunset
+        (Mercury, Backward, 2_458_800.0, 139.69, 35.69, false, false),  // Tokyo at night
+        (Venus, Forward, 2_456_080.5, 116.40, 39.90, true, true),       // Beijing sunrise
+        (Venus, Backward, 2_456_086.5, -74.006, 40.7, true, true),      // New York sunset
+    ];
+    let mut input = String::new();
+    for (planet, dir, t, lon, lat, refract, _) in cases {
+        let id = if planet == Mercury { 199 } else { 299 };
+        let (d, f) = parse(t).parts();
+        writeln!(
+            input,
+            "{id} {} {d} {f:.17e} {lon} {lat} 0 {}",
+            u8::from(dir == Backward),
+            u8::from(refract)
+        )
+        .unwrap();
+    }
+    let mut child = Command::new(required("LUNA_SOLAR_TRANSIT_ORACLE"))
+        .arg("opm2")
+        .arg(&bundle)
+        .arg("--local")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "oracle exited {}", output.status);
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), cases.len());
+    for ((planet, direction, t, lon, lat, refract, visible), line) in
+        cases.into_iter().zip(stdout.lines())
+    {
+        let row: Vec<f64> = line
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(row[0], 0.0);
+        let start = parse(t);
+        let site = GeodeticObserver::wgs84(lon.to_radians(), lat.to_radians(), 0.0);
+        let opts = SolarTransitOptions {
+            direction,
+            radius_target: SolarTransitRadiusTarget::Barycenter,
+        };
+        let rf = if refract {
+            Refraction::Bennett {
+                pressure_hpa: 1010.0,
+                temperature_c: 10.0,
+            }
+        } else {
+            Refraction::None
+        };
+        let result = eph
+            .search_local_solar_transit_ut1(planet, start, site, opts, rf)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.visible, visible);
+        assert_eq!(
+            Some(result),
+            eph.local_solar_transit_ut1(&result.global, site, opts.radius_target, rf)
+                .unwrap()
+        );
+        let flags = row[1] as u32;
+        assert_eq!(result.visible, flags & (1 << 8) != 0);
+        let c = result.topocentric.contacts;
+        let times = [
+            Some(c.t1_ut1),
+            c.t2_ut1,
+            Some(result.topocentric.greatest_ut1),
+            c.t3_ut1,
+            Some(c.t4_ut1),
+            result.sunrise_ut1,
+            result.sunset_ut1,
+        ];
+        let mut contacts_and_horizon = 0_f64;
+        let mut peak = 0_f64;
+        let mut deltas = Vec::new();
+        for (i, (time, reference)) in times.into_iter().zip(&row[2..9]).enumerate() {
+            assert_eq!(
+                time.is_some(),
+                reference.is_finite(),
+                "{planet:?} {lon} {times:?} {row:?}"
+            );
+            if let Some(time) = time {
+                let delta = time.seconds_since(start) - reference;
+                if i == 2 {
+                    peak = delta.abs();
+                } else {
+                    contacts_and_horizon = contacts_and_horizon.max(delta.abs());
+                }
+                deltas.push(delta);
+            }
+        }
+        let sep = result.topocentric.minimum_separation_rad - row[9];
+        eprintln!("local transit {planet:?} at {lon}: deltas {deltas:?} s, separation {sep:e} rad");
+        // Contacts use an 8.64 ms time bracket. The flat acos minimum is
+        // more sensitive to one ULP in the dot product than the crossings.
+        assert!(
+            contacts_and_horizon < 0.01 && peak < 0.12,
+            "{planet:?} {lon}: {deltas:?}"
+        );
+        assert!(sep.abs() < 1e-10, "separation {sep:e}");
+        assert!((result.topocentric.sun_radius_rad - row[10]).abs() < 1e-10);
+        assert!((result.topocentric.planet_radius_rad - row[11]).abs() < 1e-10);
+        for (i, contact) in result.visibility.into_iter().enumerate() {
+            if let Some(contact) = contact {
+                assert_eq!(contact.visible, flags & (1 << (9 + i)) != 0);
+                // The contact altitude/azimuth fields are at the independently
+                // solved epochs; allow the measured time difference times Earth rotation.
+                let angular_budget =
+                    2e-6 + 0.008 * (times[i].unwrap().seconds_since(start) - row[2 + i]).abs();
+                assert!(
+                    (contact.altitude_rad.to_degrees() - row[12 + 2 * i]).abs() < angular_budget
+                );
+                let delta = (contact.azimuth_rad.unwrap().to_degrees() - row[13 + 2 * i] + 180.0)
+                    .rem_euclid(360.0)
+                    - 180.0;
+                let cross_track = delta.abs() * contact.altitude_rad.cos();
+                assert!(cross_track < angular_budget, "{planet:?} {lon} contact {i}: az {delta:e}°, cross-track {cross_track:e}°, tolerance {angular_budget:e}°");
+            }
+        }
+    }
 }
 
 fn compare(

@@ -47,7 +47,9 @@ pub use apparent::{
     ApparentCorrections, ApparentKinematics, ApparentPosition, DeflectionModel, Deflector,
     FramedApparentPosition,
 };
-pub use eclipse_search::{EclipseModels, EclipseSearchDirection};
+pub use eclipse_search::{
+    EclipseModels, EclipseMoonRadius, EclipseSearchDirection, LunarEclipseShadowModel,
+};
 pub use frames::{ApparentFrame, NutationModel, PrecessionModel};
 pub use heliacal::{
     HeliacalExtinction, HeliacalModel, HeliacalOptions, HeliacalTarget, HeliacalVisibility,
@@ -97,15 +99,15 @@ pub use solar_eclipse::{
     LocalSolarEclipseContacts, LocalSolarEclipseSearchMatch, LocalSolarEclipseSearchResult,
     LocalSolarVisibleMaximum, SolarBesselianCoefficients, SolarBesselianElements,
     SolarBesselianFitOptions, SolarBesselianPolynomial, SolarBesselianResiduals, SolarEclipse,
-    SolarEclipseCentrality, SolarEclipseContacts, SolarEclipseFilter, SolarEclipseHorizonCurves,
-    SolarEclipseKind, SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge,
-    SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint, SolarEclipsePolygon,
-    SolarEclipseWhere, VisibleLocalSolarContacts,
+    SolarEclipseCentrality, SolarEclipseContactAngles, SolarEclipseContacts, SolarEclipseFilter,
+    SolarEclipseHorizonCurves, SolarEclipseKind, SolarEclipseMap, SolarEclipseMapBounds,
+    SolarEclipseMapEdge, SolarEclipseMapVertex, SolarEclipsePath, SolarEclipsePathPoint,
+    SolarEclipsePolygon, SolarEclipseWhere, VisibleLocalSolarContacts,
 };
 pub use solar_time::EquationOfTime;
 pub use solar_transit::{
-    SolarTransit, SolarTransitContacts, SolarTransitDirection, SolarTransitKind,
-    SolarTransitOptions, SolarTransitRadiusTarget,
+    LocalSolarTransit, SolarTransit, SolarTransitContactVisibility, SolarTransitContacts,
+    SolarTransitDirection, SolarTransitKind, SolarTransitOptions, SolarTransitRadiusTarget,
 };
 pub use sources::{
     central_difference, load, load_mapped, load_with_options, register_orbit,

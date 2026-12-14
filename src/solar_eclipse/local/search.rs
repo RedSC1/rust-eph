@@ -1,7 +1,7 @@
 //! Taiyin's Meeus / local-probe / exact-contact search with horizon clipping.
 
 use super::{
-    complete_contacts, contact_geometry, days_from, gast_at, geometry_with_optics, horizon,
+    complete_contacts, contact_geometry, days_from, gast_at, geometry_with_models, horizon,
     refine_peak, seed_pair, shift_days, CorrectionSeries, LocalPeak, LocalSolarEclipse, Polynomial,
     Site,
 };
@@ -22,7 +22,7 @@ pub enum LocalSolarVisibleMaximum {
     AtSunset,
 }
 
-/// Geometric contacts clipped to the unrefracted upper-limb visibility window.
+/// Geometric contacts clipped to the selected upper-limb visibility window.
 /// A clipped contact is absent, not replaced with the time of sunrise or sunset.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisibleLocalSolarContacts {
@@ -159,7 +159,9 @@ fn probe(
     let mut best_mag = -1e100;
     for (i, element) in table.iter_mut().enumerate() {
         let tt = shift_days(conjunction, probe_offset(i))?;
-        let geo = site.geometry(seed_pair(eph, tt, models.corrections)?, gast_at(eph, tt)?)?;
+        let pair = seed_pair(eph, tt, models.corrections)?;
+        let mut geo = site.geometry(pair, gast_at(eph, tt)?)?;
+        geo.mr = super::degrees(models.moon_radius.km().atan2(super::norm(geo.moon)));
         let (x, y) = geo.xy();
         *element = ProbeSample {
             x,
@@ -193,20 +195,21 @@ fn visibility(
     peak: &LocalPeak,
     observer: GeodeticObserver,
     mode: VisibilitySearchMode,
-    corrections: Option<ApparentCorrections<'_>>,
+    models: EclipseModels<'_>,
 ) -> Result<Visibility, Error> {
-    let horizon = match (corrections, mode) {
-        (Some(corrections), _) => {
-            horizon::rise_set_corrected(eph, site, peak.maximum, corrections)?
+    let refraction = models.solar_refraction.unwrap_or(crate::Refraction::None);
+    let horizon = match (models.corrections, mode, refraction) {
+        (Some(corrections), _, _) => {
+            horizon::rise_set_corrected(eph, site, peak.maximum, corrections, refraction)?
         }
-        (None, VisibilitySearchMode::Fast) => horizon::rise_set(eph, site, peak.maximum)?,
-        (None, VisibilitySearchMode::Precise) => {
-            horizon::rise_set_precise(eph, observer, peak.maximum)?
+        (None, VisibilitySearchMode::Fast, crate::Refraction::None) => {
+            horizon::rise_set(eph, site, peak.maximum)?
         }
+        (None, _, _) => horizon::rise_set_precise(eph, observer, peak.maximum, refraction)?,
     };
     let mut at_horizon = |tt: Option<_>| -> Result<f64, Error> {
         match tt {
-            Some(t) => Ok(geometry_with_optics(eph, site, t, corrections)?
+            Some(t) => Ok(geometry_with_models(eph, site, t, models)?
                 .magnitude()
                 .max(0.0)),
             None => Ok(0.0),
@@ -462,16 +465,9 @@ impl Ephemeris {
             }
             if legacy_probe
                 && peak.altitude <= 0.0
-                && visibility(
-                    self,
-                    &site,
-                    &peak,
-                    observer,
-                    options.search_mode,
-                    models.corrections,
-                )?
-                .max
-                .is_none()
+                && visibility(self, &site, &peak, observer, options.search_mode, models)?
+                    .max
+                    .is_none()
             {
                 continue;
             }
@@ -489,18 +485,17 @@ impl Ephemeris {
                     ECLIPSE_TARGETS,
                     models.corrections,
                 )?;
-                let seed_poly = Polynomial::fit_for_search(peak_tt, |tt| {
-                    Ok((series.at(tt)?, gast_at(series.eph, tt)?))
-                })?;
-                complete_contacts(self, &site, &peak, &seed_poly, models.corrections)?
+                let seed_poly =
+                    Polynomial::fit_for_search(peak_tt, models.moon_radius.km(), |tt| {
+                        Ok((series.at(tt)?, gast_at(series.eph, tt)?))
+                    })?;
+                complete_contacts(self, &site, &peak, &seed_poly, models)?
             };
             let c = geometric.contacts;
             // Taiyin checks the two exact station altitudes and the peak
             // before starting a horizon search, even with explicit optics.
-            let c1_alt =
-                geometry_with_optics(self, &site, c.c1, models.corrections)?.altitude(site.lat);
-            let c4_alt =
-                geometry_with_optics(self, &site, c.c4, models.corrections)?.altitude(site.lat);
+            let c1_alt = geometry_with_models(self, &site, c.c1, models)?.altitude(site.lat);
+            let c4_alt = geometry_with_models(self, &site, c.c4, models)?.altitude(site.lat);
             let entirely_above = c1_alt > 0.0 && c4_alt > 0.0 && peak.altitude > 0.0;
             let v = if entirely_above {
                 Visibility {
@@ -517,14 +512,7 @@ impl Ephemeris {
                     sunset: 0.0,
                 }
             } else {
-                visibility(
-                    self,
-                    &site,
-                    &peak,
-                    observer,
-                    options.search_mode,
-                    models.corrections,
-                )?
+                visibility(self, &site, &peak, observer, options.search_mode, models)?
             };
             let Some((visible_maximum_kind, visible_maximum, visible_magnitude)) = v.max else {
                 if options.visibility == LocalEclipseVisibility::IncludeInvisible {

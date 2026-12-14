@@ -99,6 +99,114 @@ fn compare_times(at: JulianDate, dates: [Option<JulianDate>; 5], reference: &[f6
 
 #[test]
 #[ignore = "requires DE441 OPM2 and the C++ local solar oracle"]
+fn almanac_angles_and_refracted_local_eclipse_match_cpp() {
+    use rust_eph::{
+        EclipseModels, EclipseMoonRadius, LocalEclipseVisibilityOptions, Refraction,
+        VisibilitySearchMode,
+    };
+    let root = path("DE441_OPM2_SHARD");
+    let mut system = eph(&root, true);
+    let models = EclipseModels::with_corrections(corrections())
+        .unwrap()
+        .with_moon_radius(EclipseMoonRadius::Almanac);
+    let mut input = String::new();
+    let fixed = JulianDate::from_jd(2460409.263).unwrap();
+    let (d, f) = fixed.parts();
+    writeln!(input, "18 {d} {f:.17e} -96.797 32.7767 131").unwrap();
+    let start = JulianDate::from_jd(2457090.0).unwrap();
+    let end = JulianDate::from_jd(2457103.0).unwrap();
+    let (d, f) = start.parts();
+    for m in [19, 20] {
+        writeln!(input, "{m} {d} {f:.17e} -53.67 66.94 20").unwrap();
+    }
+    let rows = oracle("LUNA_SOLAR_LOCAL_ORACLE", &root, None, input);
+    assert_eq!(rows.len(), 4);
+    let site_dallas = site(-96.797, 32.7767, 131.0);
+    let dallas = system
+        .solve_local_solar_eclipse_tt_with_models(fixed, site_dallas, models)
+        .unwrap()
+        .unwrap();
+    let c = dallas.contacts;
+    let dt = compare_times(
+        fixed,
+        [Some(dallas.maximum), Some(c.c1), c.c2, c.c3, Some(c.c4)],
+        &rows[0][2..7],
+    );
+    assert!(dt.into_iter().all(|d| d < 2e-4), "{dt:?}");
+    let angles = system
+        .local_solar_eclipse_contact_angles_tt(&dallas, site_dallas, models)
+        .unwrap();
+    for (angles, expect) in angles.into_iter().zip(rows[1].chunks_exact(2)) {
+        assert!((angles.position_angle_rad.to_degrees() - expect[0]).abs() < 1e-6);
+        assert!((angles.vertex_angle_rad.to_degrees() - expect[1]).abs() < 1e-6);
+    }
+
+    let options = LocalEclipseVisibilityOptions {
+        visibility: LocalEclipseVisibility::IncludeInvisible,
+        search_mode: VisibilitySearchMode::Precise,
+    };
+    let site_greenland = site(-53.67, 66.94, 20.0);
+    let mut visible = Vec::new();
+    for (i, rf) in [
+        Refraction::Bennett {
+            pressure_hpa: 1010.0,
+            temperature_c: 10.0,
+        },
+        Refraction::None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = system
+            .search_next_local_solar_eclipse_tt_with_models(
+                start,
+                end,
+                site_greenland,
+                options,
+                models.with_solar_refraction(rf).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        let LocalSolarEclipseSearchMatch::Visible(e) = result else {
+            panic!("expected sunrise visibility")
+        };
+        let row = &rows[i + 2];
+        eprintln!(
+            "Greenland {rf:?}: {:?}, peak {}, C++ visible peak {}",
+            e.visible_maximum_kind,
+            e.visible_maximum.seconds_since(start),
+            row[1]
+        );
+        let dt = e.visible_maximum.seconds_since(start) - row[1];
+        assert!(dt.abs() < 0.001, "refraction={rf:?}: sunrise {dt} s");
+        let c = e.geometric.contacts;
+        let times = [
+            Some(e.geometric.maximum),
+            Some(c.c1),
+            c.c2,
+            c.c3,
+            Some(c.c4),
+        ];
+        let expected = [row[0], row[2], row[3], row[4], row[5]];
+        assert!(compare_times(start, times, &expected)
+            .into_iter()
+            .all(|d| d < 0.0002));
+        visible.push(e);
+    }
+    assert_eq!(visible[0].geometric, visible[1].geometric);
+    let advance = visible[1]
+        .visible_maximum
+        .seconds_since(visible[0].visible_maximum);
+    assert_eq!(
+        visible[1].visible_maximum_kind,
+        LocalSolarVisibleMaximum::AtSunrise
+    );
+    eprintln!("Greenland visible maximum advanced {advance:.3} s, contacts unchanged");
+    assert!(advance > 60.);
+}
+
+#[test]
+#[ignore = "requires DE441 OPM2 and the C++ local solar oracle"]
 fn instantaneous_solar_shadow_optics_match_cpp() {
     let root = path("DE441_OPM2_SHARD");
     let mut system = eph(&root, true);

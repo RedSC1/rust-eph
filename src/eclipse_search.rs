@@ -1,6 +1,44 @@
 use std::ops::RangeInclusive;
 
-use crate::{ApparentCorrections, Error, JulianDate, LunarLimbModel};
+use crate::{ApparentCorrections, Error, JulianDate, LunarLimbModel, Refraction};
+
+/// Lunar eclipse shadow scalings from Taiyin.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LunarEclipseShadowModel {
+    #[default]
+    NasaDanjon,
+    Chauvenet,
+    Geometric,
+    RawDanjon,
+}
+
+impl LunarEclipseShadowModel {
+    pub(crate) const fn scales(self) -> (f64, f64, f64) {
+        match self {
+            Self::NasaDanjon => (1.01, 1.0, 1.0),
+            Self::Chauvenet => (1.02 * 0.998340, 1.02, 1.02),
+            Self::Geometric => (1.0, 1.0, 1.0),
+            Self::RawDanjon => (1.0 + 1.0 / 85.0, 1.0, 1.0),
+        }
+    }
+}
+
+/// Adopted circular lunar radius for eclipse geometry and magnitudes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EclipseMoonRadius {
+    #[default]
+    Mean,
+    Almanac,
+}
+
+impl EclipseMoonRadius {
+    pub(crate) const fn km(self) -> f64 {
+        match self {
+            Self::Mean => crate::MOON_MEAN_RADIUS_KM,
+            Self::Almanac => 0.2725076 * 6378.1366,
+        }
+    }
+}
 
 /// Optional lunar terrain and apparent-place corrections for an event
 /// query. Both are borrowed for the duration of the call.
@@ -8,6 +46,9 @@ use crate::{ApparentCorrections, Error, JulianDate, LunarLimbModel};
 pub struct EclipseModels<'a> {
     pub(crate) limb: Option<&'a LunarLimbModel>,
     pub(crate) corrections: Option<ApparentCorrections<'a>>,
+    pub(crate) shadow: LunarEclipseShadowModel,
+    pub(crate) moon_radius: EclipseMoonRadius,
+    pub(crate) solar_refraction: Option<Refraction>,
 }
 
 impl<'a> EclipseModels<'a> {
@@ -15,7 +56,7 @@ impl<'a> EclipseModels<'a> {
     pub fn with_limb(limb: &'a LunarLimbModel) -> Self {
         Self {
             limb: Some(limb),
-            corrections: None,
+            ..Self::default()
         }
     }
 
@@ -23,8 +64,8 @@ impl<'a> EclipseModels<'a> {
     pub fn with_corrections(corrections: ApparentCorrections<'a>) -> Result<Self, Error> {
         corrections.validate()?;
         Ok(Self {
-            limb: None,
             corrections: Some(corrections),
+            ..Self::default()
         })
     }
 
@@ -36,6 +77,25 @@ impl<'a> EclipseModels<'a> {
         let mut models = Self::with_corrections(corrections)?;
         models.limb = Some(limb);
         Ok(models)
+    }
+
+    /// Select Earth's shadow model for a lunar eclipse.
+    pub fn with_lunar_shadow(mut self, shadow: LunarEclipseShadowModel) -> Self {
+        self.shadow = shadow;
+        self
+    }
+
+    /// Select a circular lunar radius for both solar and lunar eclipses.
+    pub fn with_moon_radius(mut self, moon_radius: EclipseMoonRadius) -> Self {
+        self.moon_radius = moon_radius;
+        self
+    }
+
+    /// Apply refraction to local solar-eclipse visibility only.
+    pub fn with_solar_refraction(mut self, refraction: Refraction) -> Result<Self, Error> {
+        refraction.validate()?;
+        self.solar_refraction = Some(refraction);
+        Ok(self)
     }
 }
 

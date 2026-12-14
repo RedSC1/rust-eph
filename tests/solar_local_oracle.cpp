@@ -171,7 +171,29 @@ int main(int argc, char** argv) {
 
         const SplitJulianDate seed(day, fraction);
         const uint64_t contacts = TAIYIN_ECLIPSE_INCLUDE_CONTACTS;
-        if (mode == 16 || mode == 17) {
+        if (mode == 18 || mode == 19 || mode == 20) {
+            if (native_context_set_atmosphere_pressure_temperature(&context, 1010.0, 10.0) != TAIYIN_STATUS_OK
+                || native_context_set_refraction_model(&context, dispatch::REFRACTION_BENNETT) != TAIYIN_STATUS_OK
+                || native_context_set_eclipse_moon_radius_model(&context, dispatch::ECLIPSE_MOON_ALMANAC) != TAIYIN_STATUS_OK)
+                return 25;
+            if (mode == 18) {
+                LocalSolarEclipseResult r;
+                const auto status = solve_local_solar_eclipse_at_tt(&context, seed, contacts, &r, nullptr);
+                if (status != TAIYIN_STATUS_OK) return 26;
+                emit(status, r, seed, r.maximum_jd_tt, r.contact_jd_tt, true);
+                std::cout << r.position_angle_c1_deg << ' ' << r.vertex_angle_c1_deg << ' '
+                    << r.position_angle_c4_deg << ' ' << r.vertex_angle_c4_deg << '\n';
+            } else {
+                LocalSolarEclipseSearchResult r;
+                const auto flags = contacts | TAIYIN_ECLIPSE_LOCAL_PRECISE_VISIBILITY
+                    | (mode == 19 ? TAIYIN_ECLIPSE_LOCAL_REFRACTION : 0u);
+                const auto status = search_next_local_solar_eclipse_tt_with_visibility(
+                    &context, seed, 0, flags, LocalEclipseVisibility::IncludeInvisible, &r, nullptr);
+                if (status != TAIYIN_STATUS_OK) return 27;
+                emit_explicit_search(seed, r.geometric.maximum_jd_tt, r.visible_maximum_jd_tt,
+                    r.geometric.contact_jd_tt, r.visibility.contact_jd_tt);
+            }
+        } else if (mode == 16 || mode == 17) {
             LocalSolarEclipseBoundary boundary;
             const auto query = mode == 16 ? compute_local_solar_eclipse_boundary_tt
                                           : compute_local_solar_eclipse_boundary_ut;
