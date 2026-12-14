@@ -21,31 +21,35 @@ impl HouseChart {
         if !longitude_rad.is_finite() {
             return Err(Error::InvalidHouseInput);
         }
-        let lon = unsigned(longitude_rad);
-        let span: [f64; 12] =
-            std::array::from_fn(|i| unsigned(self.cusps_rad[(i + 1) % 12] - self.cusps_rad[i]));
-        if !span.iter().all(|&v| v.is_finite() && v > SMALL)
-            || (span.iter().sum::<f64>() - TAU).abs() > 1e-10
-        {
-            return Err(Error::UndefinedHouse(self.system));
-        }
-        for (i, width) in span.into_iter().enumerate() {
-            let offset = unsigned(lon - self.cusps_rad[i]);
-            if (offset - width).abs() <= SMALL {
-                return Ok(HousePosition {
-                    house: ((i + 1) % 12 + 1) as u8,
-                    fraction: 0.0,
-                });
-            }
-            if offset < width {
-                return Ok(HousePosition {
-                    house: i as u8 + 1,
-                    fraction: offset / width,
-                });
-            }
-        }
-        Err(Error::UndefinedHouse(self.system))
+        position_from_cusps(&self.cusps_rad, longitude_rad)
+            .ok_or(Error::UndefinedHouse(self.system))
     }
+}
+
+pub(super) fn position_from_cusps(cusps: &[f64; 12], longitude_rad: f64) -> Option<HousePosition> {
+    let lon = unsigned(longitude_rad);
+    let span: [f64; 12] = std::array::from_fn(|i| unsigned(cusps[(i + 1) % 12] - cusps[i]));
+    if !span.iter().all(|&v| v.is_finite() && v > SMALL)
+        || (span.iter().sum::<f64>() - TAU).abs() > 1e-10
+    {
+        return None;
+    }
+    for (i, width) in span.into_iter().enumerate() {
+        let offset = unsigned(lon - cusps[i]);
+        if (offset - width).abs() <= SMALL {
+            return Some(HousePosition {
+                house: ((i + 1) % 12 + 1) as u8,
+                fraction: 0.0,
+            });
+        }
+        if offset < width {
+            return Some(HousePosition {
+                house: i as u8 + 1,
+                fraction: offset / width,
+            });
+        }
+    }
+    None
 }
 
 fn semi_arc_sectors(east_angle: f64, upper_arc: f64) -> f64 {

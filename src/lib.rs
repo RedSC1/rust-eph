@@ -57,6 +57,7 @@ pub use heliacal::{
 };
 pub use heliacal_search::{HeliacalEvent, HeliacalEventKind, HeliacalSearchResult};
 pub use houses::{
+    register_house_system, CustomHouseChart, CustomHouseInput, CustomHouseSystem,
     GeometricHousePosition, HouseChart, HouseGeometry, HousePosition, HousePositionOptions,
     HouseRates, HouseSystem,
 };
@@ -244,6 +245,12 @@ pub enum Error {
     UnsupportedApparentObserver(i32),
     InvalidAyanamsha,
     InvalidHouseInput,
+    InvalidHouseSystemName,
+    HouseSystemAlreadyRegistered(String),
+    UnknownHouseSystem(String),
+    HouseRegistryUnavailable,
+    UndefinedCustomHouse(std::sync::Arc<str>),
+    InvalidCustomHouseCusps(std::sync::Arc<str>),
     InvalidObserver,
     InvalidHeliacalOptions,
     UnsupportedHeliacalMoonlight,
@@ -332,6 +339,12 @@ impl fmt::Display for Error {
             Self::UnsupportedApparentObserver(id) => write!(f, "NAIF body {id} is not supported as an apparent-position observer"),
             Self::InvalidAyanamsha => f.write_str("ayanamsha offset is not finite"),
             Self::InvalidHouseInput => f.write_str("invalid house geometry input"),
+            Self::InvalidHouseSystemName => f.write_str("expected a non-empty custom house name without surrounding whitespace"),
+            Self::HouseSystemAlreadyRegistered(name) => write!(f, "custom house system {name:?} is already registered"),
+            Self::UnknownHouseSystem(name) => write!(f, "unknown custom house system {name:?}"),
+            Self::HouseRegistryUnavailable => f.write_str("custom house registry lock poisoned"),
+            Self::UndefinedCustomHouse(name) => write!(f, "custom house geometry {name:?} has no solution for this input"),
+            Self::InvalidCustomHouseCusps(name) => write!(f, "custom house system {name:?} returned invalid cusps for this operation"),
             Self::InvalidObserver => {
                 f.write_str("invalid WGS84 observer or Earth rotation corrections")
             }

@@ -1,7 +1,10 @@
 //! Tropical house geometry adapted from Taiyin's validated house systems.
 
 mod cusps;
+mod custom;
 mod position;
+
+pub use custom::{register_house_system, CustomHouseChart, CustomHouseInput, CustomHouseSystem};
 
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, PI, TAU};
 
@@ -165,26 +168,14 @@ impl HouseGeometry {
         let (asc, mc) = self.axes().ok_or(Error::UndefinedHouse(system))?;
         let cusps_rad =
             cusps::calculate(self, system, asc, mc).ok_or(Error::UndefinedHouse(system))?;
-        let pole = (if self.phi >= 0.0 {
-            FRAC_PI_2
-        } else {
-            -FRAC_PI_2
-        }) - self.phi;
-        let mut vertex = intersection(self.armc - FRAC_PI_2, pole, self.eps);
-        if !vertex.is_finite() {
-            return Err(Error::UndefinedHouse(system));
-        }
-        if self.phi.abs() <= self.eps && signed(vertex - mc) > 0.0 {
-            vertex = unsigned(vertex + PI);
-        }
+        let (vertex, east_point) = self.auxiliary_axes(mc).ok_or(Error::UndefinedHouse(system))?;
         Ok(HouseChart {
             system,
             cusps_rad,
             ascendant_rad: asc,
             midheaven_rad: mc,
             vertex_rad: vertex,
-            east_point_rad: ascendant(self.armc, self.eps, 0.0)
-                .ok_or(Error::UndefinedHouse(system))?,
+            east_point_rad: east_point,
             geometry: self,
         })
     }
@@ -237,6 +228,18 @@ impl HouseGeometry {
             asc = unsigned(asc + PI);
         }
         Some((asc, mc))
+    }
+
+    fn auxiliary_axes(self, mc: f64) -> Option<(f64, f64)> {
+        let pole = (if self.phi >= 0.0 { FRAC_PI_2 } else { -FRAC_PI_2 }) - self.phi;
+        let mut vertex = intersection(self.armc - FRAC_PI_2, pole, self.eps);
+        if !vertex.is_finite() {
+            return None;
+        }
+        if self.phi.abs() <= self.eps && signed(vertex - mc) > 0.0 {
+            vertex = unsigned(vertex + PI);
+        }
+        Some((vertex, ascendant(self.armc, self.eps, 0.0)?))
     }
 }
 

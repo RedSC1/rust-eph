@@ -13,6 +13,8 @@ use std::process::{Command, Stdio};
 mod batch_parallax_houses;
 #[path = "position_map/compatibility.rs"]
 mod compatibility;
+#[path = "position_map/custom_houses.rs"]
+mod custom_houses;
 
 const AU: f64 = 149_597_870.7;
 const DAY: f64 = 86400.0;
@@ -43,8 +45,23 @@ fn reference(input: &str) -> Vec<Vec<f64>> {
 }
 
 fn reference_with_limb(input: &str, limb: Option<&std::path::Path>) -> Vec<Vec<f64>> {
-    let mut child = Command::new(std::env::var_os("RUSTEPH_POSITION_MAP_ORACLE").unwrap())
-        .arg(std::env::var_os("DE441_OPM2_SHARD").unwrap())
+    let dir = PathBuf::from(std::env::var_os("DE441_OPM2_SHARD").unwrap());
+    reference_at_source(input, limb, &dir, JplRelease::De441)
+}
+
+fn reference_at_source(
+    input: &str,
+    limb: Option<&std::path::Path>,
+    dir: &std::path::Path,
+    release: JplRelease,
+) -> Vec<Vec<f64>> {
+    let mut command = Command::new(std::env::var_os("RUSTEPH_POSITION_MAP_ORACLE").unwrap());
+    match release {
+        JplRelease::De441 => { command.env_remove("RUSTEPH_ORACLE_DE442"); }
+        JplRelease::De442 => { command.env("RUSTEPH_ORACLE_DE442", "1"); }
+    }
+    let mut child = command
+        .arg(dir)
         .arg(catalog_path())
         .arg(MANUAL)
         .args(limb)

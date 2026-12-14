@@ -1593,6 +1593,37 @@ approximation is marked by `used_koch_approximation`; undefined sectors still
 fail. For Placidus, handle `UndefinedHouse(Placidus)` and select a different
 system explicitly if desired.
 
+### Custom tropical house systems
+
+Register a named cusp function and select it explicitly. For example:
+
+```rust
+use rust_eph::{register_house_system, CustomHouseInput, HouseGeometry};
+
+fn my_house(input: CustomHouseInput) -> Option<[f64; 12]> {
+    // Demo rule, not a named astrological house system.
+    let first = input.ascendant_rad + 5_f64.to_radians();
+    Some(std::array::from_fn(|i| first + (30.0 * i as f64).to_radians()))
+}
+
+let system = register_house_system("my_house", my_house)?;
+let geometry = HouseGeometry::from_armc(2.0, 0.5, 0.4)?;
+let chart = system.houses(geometry)?; // or geometry.custom_houses("my_house")?
+let position = chart.position_from_longitude(1.0)?;
+```
+
+Use `eph.custom_houses_tt` or `eph.custom_houses_ut1` to select the named
+system directly from a time and site. The callback receives the local
+ARMC, latitude, true obliquity, ASC and MC. It returns twelve tropical cusp
+longitudes in radians, or `None` to report undefined geometry. There is no
+automatic fallback, and the callback does not define a geometric (latitude-aware)
+placement or a sidereal chart. Cusp-arc placement requires ordered cusps.
+
+The registry rejects duplicate custom names and does not modify built-ins.
+Use the returned handle for repeat calls without registry lookups. Callbacks
+may run concurrently and no registry lock is held during evaluation.
+Run `cargo run --example custom_house` for the standalone example.
+
 ## Sidereal positions, houses and ayanamsha
 
 ```rust
@@ -2086,7 +2117,8 @@ output, and the complete eclipse map product using Taiyin's public APIs:
 c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/position_map_oracle.cpp \
     "$TAIYIN_BUILD/libtaiyin_astrology_extension.a" \
     "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rusteph-position-map
-DE441_OPM2_SHARD=/path/to/600y TAIYIN_LITE_TSC1=/path/to/stars-bright-v5.tsc1 \
+DE441_OPM2_SHARD=/path/to/600y DE442_OPM2_BUNDLE=/path/to/de442-full \
+    TAIYIN_LITE_TSC1=/path/to/stars-bright-v5.tsc1 \
     RUSTEPH_POSITION_MAP_ORACLE=/tmp/rusteph-position-map \
     cargo test --release --locked --test position_map_opm2 -- --include-ignored --nocapture
 ```
@@ -2097,6 +2129,9 @@ with a failed row, and advanced sidereal cusp and axis rates at Whole Sign
 boundaries against Taiyin. It also checks Koch's explicit approximation,
 observed batches, a physical-planet/barycenter pair, and a two-element TKE1
 orbit at both sides of its element switch.
+Custom house callbacks are compared in both TT and UT1 on both bundles,
+and DE442 also runs apparent and geometric state checks near both ends
+of the bundle and at modern dates.
 
 To compare cusp and axis rates, lunar phase batches, fast solar meridian
 transits, partial solar eclipse contact curves, historical calendar dates,

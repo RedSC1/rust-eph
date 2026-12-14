@@ -14,6 +14,7 @@
 #include "taiyin/runtime/star_position.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -34,6 +35,16 @@ void values(const double (&v)[6]) {
     std::cout << '\n';
 }
 
+bool example_house(const HouseSystemDispatchData* data, double cusps[12]) {
+    if (std::fabs(data->observer_latitude_rad) > 1.3) return false;
+    const double step = std::acos(-1.0) / 6.0;
+    for (int i = 0; i < 12; ++i) {
+        cusps[i] = data->ascendant_rad + 0.1 + i * step
+            + (i % 2 ? 0.03 * std::sin(data->midheaven_rad) : 0.0);
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc != 4 && argc != 5) return 2;
     const std::string dir(argv[1]);
@@ -46,12 +57,14 @@ int main(int argc, char** argv) {
     config.load_builtin_eop = false;
     config.strict_discovery = true;
     NativeCalcContext base;
+    const auto family = std::getenv("RUSTEPH_ORACLE_DE442")
+        ? dispatch::EPHEMERIS_FAMILY_DE442 : dispatch::EPHEMERIS_FAMILY_DE441;
     if (!initialize_global_ephemeris_runtime(config)
         || native_context_set_geocentric_observer(&base, TAIYIN_BODY_EARTH, TAIYIN_BODY_SSB) != TAIYIN_STATUS_OK
         || native_context_use_solar_deflector(&base) != TAIYIN_STATUS_OK
         || native_context_set_route_rule(&base, TAIYIN_EPHEMERIS_ROUTE_OPM2) != TAIYIN_STATUS_OK
         || native_context_set_delta_t_model(&base, dispatch::DELTA_T_ESTIMATED_DEFAULT,
-                dispatch::EPHEMERIS_FAMILY_DE441) != TAIYIN_STATUS_OK
+                family) != TAIYIN_STATUS_OK
         || add_global_tsc1_star_catalog(argv[2]) != TAIYIN_STATUS_OK
         || add_global_tsf1_star_catalog(argv[3]) != TAIYIN_STATUS_OK) return 3;
     if (argc == 5 && load_global_lunar_limb_model(argv[4]) != TAIYIN_STATUS_OK) return 12;
@@ -60,8 +73,10 @@ int main(int argc, char** argv) {
     base.model_context.tdb_model_id = dispatch::TDB_FAST_PERIODIC;
     base.apparent_options.deflection_model_id = TAIYIN_DEFLECTION_MODEL_ERFA;
     const int custom = TAIYIN_SIDEREAL_AYANAMSHA_CUSTOM_START;
+    const int custom_house = TAIYIN_HOUSE_SYSTEM_CUSTOM_START;
     const SplitJulianDate j2000(2451545, 0.0);
-    if (add_reference_epoch_ayanamsha_model(custom, j2000, 0.4) != TAIYIN_STATUS_OK) return 4;
+    if (add_reference_epoch_ayanamsha_model(custom, j2000, 0.4) != TAIYIN_STATUS_OK
+        || !add_house_system_model(HouseSystemModelEntry(custom_house, example_house))) return 4;
     std::cout << std::setprecision(17);
 
     char op;
@@ -94,6 +109,28 @@ int main(int argc, char** argv) {
                 : calc_position_ut(&ctx, std::stoi(key), t, flags, v, nullptr);
             if (st != TAIYIN_STATUS_OK) return failed("body or star state", st);
             values(v);
+        } else if (op == 'C' || op == 'c') {
+            double lon, lat, body_lon;
+            if (!(std::cin >> lon >> lat >> body_lon)) return 22;
+            NativeObserverLocation observer;
+            observer.longitude_rad = lon;
+            observer.latitude_rad = lat;
+            observer.height_m = 0.0;
+            if (native_context_set_observer_location(&ctx, observer) != TAIYIN_STATUS_OK) return 23;
+            HouseResult out;
+            const auto st = op == 'C' ? calc_houses_ut(&ctx, t, custom_house, &out)
+                                      : calc_houses_tt(&ctx, t, custom_house, &out);
+            std::cout << st;
+            if (st == TAIYIN_STATUS_OK) {
+                HousePositionResult position;
+                const auto ps = calc_house_position_from_longitude(&out, body_lon, &position);
+                std::cout << ' ' << out.armc_rad << ' ' << out.ascendant_rad << ' '
+                    << out.midheaven_rad << ' ' << out.vertex_rad << ' ' << out.east_point_rad
+                    << ' ' << out.flags;
+                for (const double cusp : out.cusp_longitude_rad) std::cout << ' ' << cusp;
+                std::cout << ' ' << ps << ' ' << position.continuous_house_position;
+            }
+            std::cout << '\n';
         } else if (op == 'Q') {
             double armc, phi, eps, lon, lat;
             int koch;
