@@ -14,6 +14,10 @@ use crate::{
     LocalEclipseVisibility, LocalEclipseVisibilityOptions, LunarLimbModel, VisibilitySearchMode,
 };
 
+#[cfg(test)]
+#[path = "peak_trial_tests.rs"]
+mod peak_trial_tests;
+
 /// Which instant supplied the maximum magnitude visible at the site.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalSolarVisibleMaximum {
@@ -437,6 +441,7 @@ impl Ephemeris {
             legacy_probe,
             models,
             EclipseSearchDirection::Next,
+            false,
         )
     }
 
@@ -451,6 +456,7 @@ impl Ephemeris {
         legacy_probe: bool,
         models: EclipseModels<'_>,
         direction: EclipseSearchDirection,
+        use_peak_track: bool,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
         require_interval(start, end)?;
         let site = Site::new(observer)?;
@@ -484,7 +490,7 @@ impl Ephemeris {
             let Some(seed) = probe(self, &site, conjunction, models)? else {
                 continue;
             };
-            let Some(peak) = refine_peak(self, &site, seed, models)? else {
+            let Some(peak) = refine_peak(self, &site, seed, models, use_peak_track)? else {
                 continue;
             };
             // Check the geometric maximum, including for events first visible
@@ -603,6 +609,7 @@ impl Ephemeris {
             false,
             models,
             EclipseSearchDirection::Previous,
+            false,
         )
     }
 
@@ -624,6 +631,7 @@ impl Ephemeris {
             false,
             models,
             EclipseSearchDirection::Previous,
+            false,
         )
     }
 

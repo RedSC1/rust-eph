@@ -328,12 +328,7 @@ pub(super) fn circumstances_from_pair(
     let site = Site::new(observer)?;
     let mut geometry = site.geometry(pair, gast)?;
     geometry.mr = degrees(moon_radius_km.atan2(norm(geometry.moon)));
-    Ok(circumstances_at_site(
-        geometry,
-        tt,
-        ut1,
-        &site,
-    ))
+    Ok(circumstances_at_site(geometry, tt, ut1, &site))
 }
 
 fn circumstances_at_site(
@@ -393,13 +388,13 @@ fn gast_at(eph: &mut Ephemeris, tt: JulianDate) -> Result<f64, Error> {
     Ok(eph.greenwich_apparent_sidereal_time(ut1, tt))
 }
 
-fn station_geometry_at(
+fn station_apparent_pair(
     eph: &mut Ephemeris,
     site: &Site,
     tt: JulianDate,
     ut1: JulianDate,
     corrections: Option<ApparentCorrections<'_>>,
-) -> Result<LocalGeometry, Error> {
+) -> Result<([Vector; 2], f64), Error> {
     let (offset, gast) = eph.true_equator_station_at(site.ecef_m.map(|m| m / 1000.0), ut1, tt)?;
     let pair = match corrections {
         Some(corrections) => eph.eclipse_corrected(
@@ -411,6 +406,17 @@ fn station_geometry_at(
         )?,
         None => eph.solar_eclipse_station_pair(tt, offset)?,
     };
+    Ok((pair, gast))
+}
+
+fn station_geometry_at(
+    eph: &mut Ephemeris,
+    site: &Site,
+    tt: JulianDate,
+    ut1: JulianDate,
+    corrections: Option<ApparentCorrections<'_>>,
+) -> Result<LocalGeometry, Error> {
+    let (pair, gast) = station_apparent_pair(eph, site, tt, ut1, corrections)?;
     site.station_geometry(pair, gast)
 }
 
@@ -515,9 +521,30 @@ fn refine_peak(
     site: &Site,
     seed: JulianDate,
     models: EclipseModels<'_>,
+    use_peak_track: bool,
 ) -> Result<Option<LocalPeak>, Error> {
     let geometry = |eph: &mut Ephemeris, tt| geometry_with_models(eph, site, tt, models);
-    let maximum = refine_maximum(seed, |tt| Ok(geometry(eph, tt)?.overlap_magnitude()))?;
+    // Only the objective uses a fitted full station pair. No extrapolation,
+    // and the existing exact geometry still determines the output and type.
+    let track = if use_peak_track && models.limb.is_none() && models.corrections.is_none() {
+        super::track::ApparentTrack::fit_with_half_span(seed, 3.0 * 3600.0, |tt| {
+            let ut1 = eph.tt_to_ut1(tt)?;
+            Ok(station_apparent_pair(eph, site, tt, ut1, None)?.0)
+        })
+        .ok()
+    } else {
+        None
+    };
+    let maximum = refine_maximum(seed, |tt| {
+        if let Some(pair) = track.as_ref().and_then(|fit| fit.at(tt)) {
+            // Overlap uses the angular radii and ray separation only, not GAST.
+            let mut g = site.station_geometry(pair, 0.0)?;
+            g.mr = degrees(models.moon_radius.km().atan2(norm(g.moon)));
+            Ok(g.overlap_magnitude())
+        } else {
+            Ok(geometry(eph, tt)?.overlap_magnitude())
+        }
+    })?;
     if let Some(limb) = models.limb {
         let Some((maximum, kind, contacts)) =
             profiled::solve(eph, site, maximum, limb, models.corrections)?
@@ -865,7 +892,7 @@ impl Ephemeris {
             Ok((seed_pair(self, tt, models.corrections)?, gast_at(self, tt)?))
         })?;
         let local_seed = polynomial.maximum_seed(besselian_site)?;
-        let Some(peak) = refine_peak(self, &site, local_seed, models)? else {
+        let Some(peak) = refine_peak(self, &site, local_seed, models, false)? else {
             return Ok(None);
         };
         if let Some(contacts) = peak.profiled_contacts {

@@ -48,21 +48,31 @@ fn basis() -> &'static Basis {
 
 pub(super) struct ApparentTrack {
     center: JulianDate,
+    half_seconds: f64,
     coefficients: [[f64; NODES]; 6],
 }
 
 impl ApparentTrack {
     pub(super) fn fit(
         center: JulianDate,
+        sample: impl FnMut(JulianDate) -> Result<[Vector; 2], Error>,
+    ) -> Result<Self, Error> {
+        Self::fit_with_half_span(center, HALF_SECONDS, sample)
+    }
+
+    pub(super) fn fit_with_half_span(
+        center: JulianDate,
+        half_seconds: f64,
         mut sample: impl FnMut(JulianDate) -> Result<[Vector; 2], Error>,
     ) -> Result<Self, Error> {
         let basis = basis();
         let mut samples = [[[0.0; 3]; 2]; NODES];
         for (row, x) in samples.iter_mut().zip(basis.nodes) {
-            *row = sample(center.add_seconds(x * HALF_SECONDS)?)?;
+            *row = sample(center.add_seconds(x * half_seconds)?)?;
         }
         Ok(Self {
             center,
+            half_seconds,
             coefficients: std::array::from_fn(|axis| {
                 std::array::from_fn(|j| {
                     let sum: f64 = samples
@@ -78,7 +88,7 @@ impl ApparentTrack {
     }
 
     pub(super) fn at(&self, tt: JulianDate) -> Option<[Vector; 2]> {
-        let x = tt.seconds_since(self.center) / HALF_SECONDS;
+        let x = tt.seconds_since(self.center) / self.half_seconds;
         if !x.is_finite() || x.abs() > 1.0 {
             return None;
         }
