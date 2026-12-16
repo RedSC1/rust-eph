@@ -1,9 +1,9 @@
 //! Taiyin's Meeus / local-probe / exact-contact search with horizon clipping.
 
 use super::{
-    complete_contacts, contact_geometry, days_from, gast_at, geometry_with_models, horizon,
-    refine_peak, seed_pair, shift_days, CorrectionSeries, LocalPeak, LocalSolarEclipse, Polynomial,
-    Site,
+    complete_contacts, contact_geometry, contacts_from_station_track, days_from,
+    fit_local_station_track, gast_at, geometry_with_models, horizon, refine_peak, seed_pair,
+    shift_days, CorrectionSeries, LocalPeak, LocalSolarEclipse, Polynomial, Site,
 };
 use crate::apparent::ECLIPSE_TARGETS;
 use crate::eclipse_search::{EclipseModels, EclipseWindow};
@@ -17,6 +17,14 @@ use crate::{
 #[cfg(test)]
 #[path = "peak_trial_tests.rs"]
 mod peak_trial_tests;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StationTrackMode {
+    Exact,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Peak,
+    PeakAndContacts,
+}
 
 /// Which instant supplied the maximum magnitude visible at the site.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -441,7 +449,7 @@ impl Ephemeris {
             legacy_probe,
             models,
             EclipseSearchDirection::Next,
-            false,
+            StationTrackMode::Exact,
         )
     }
 
@@ -456,7 +464,7 @@ impl Ephemeris {
         legacy_probe: bool,
         models: EclipseModels<'_>,
         direction: EclipseSearchDirection,
-        use_peak_track: bool,
+        track_mode: StationTrackMode,
     ) -> Result<Option<LocalSolarEclipseSearchMatch>, Error> {
         require_interval(start, end)?;
         let site = Site::new(observer)?;
@@ -490,7 +498,12 @@ impl Ephemeris {
             let Some(seed) = probe(self, &site, conjunction, models)? else {
                 continue;
             };
-            let Some(peak) = refine_peak(self, &site, seed, models, use_peak_track)? else {
+            let track = if track_mode != StationTrackMode::Exact {
+                fit_local_station_track(self, &site, seed, models)
+            } else {
+                None
+            };
+            let Some(peak) = refine_peak(self, &site, seed, models, track.as_ref())? else {
                 continue;
             };
             // Check the geometric maximum, including for events first visible
@@ -512,12 +525,18 @@ impl Ephemeris {
                 continue;
             }
 
-            // Match the final C++ contact pass: new ±6 h correction grid
-            // centered on the refined maximum, then its quadratic seed.
             let peak_tt = peak.maximum;
             let geometric = if let Some(contacts) = peak.profiled_contacts {
                 peak.with_contacts(contacts)
+            } else if let Some(found) = track
+                .as_ref()
+                .filter(|_| track_mode == StationTrackMode::PeakAndContacts)
+                .and_then(|track| contacts_from_station_track(self, &site, &peak, track, models))
+            {
+                found
             } else {
+                // Ordinary C++ contact pass: new ±6 h correction grid
+                // centered on the refined maximum, then its quadratic seed.
                 let mut series = CorrectionSeries::for_targets(
                     self,
                     peak_tt,
@@ -609,7 +628,7 @@ impl Ephemeris {
             false,
             models,
             EclipseSearchDirection::Previous,
-            false,
+            StationTrackMode::Exact,
         )
     }
 
@@ -631,7 +650,7 @@ impl Ephemeris {
             false,
             models,
             EclipseSearchDirection::Previous,
-            false,
+            StationTrackMode::Exact,
         )
     }
 

@@ -88,7 +88,18 @@ impl ApparentTrack {
     }
 
     pub(super) fn at(&self, tt: JulianDate) -> Option<[Vector; 2]> {
-        let x = tt.seconds_since(self.center) / self.half_seconds;
+        self.at_fraction(self.fraction_at(tt))
+    }
+
+    pub(super) fn fraction_at(&self, tt: JulianDate) -> f64 {
+        tt.seconds_since(self.center) / self.half_seconds
+    }
+
+    pub(super) fn time_at_fraction(&self, x: f64) -> Result<JulianDate, Error> {
+        self.center.add_seconds(x * self.half_seconds)
+    }
+
+    pub(super) fn at_fraction(&self, x: f64) -> Option<[Vector; 2]> {
         if !x.is_finite() || x.abs() > 1.0 {
             return None;
         }

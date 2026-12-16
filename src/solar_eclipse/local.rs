@@ -516,31 +516,45 @@ impl LocalPeak {
     }
 }
 
+fn fit_local_station_track(
+    eph: &mut Ephemeris,
+    site: &Site,
+    seed: JulianDate,
+    models: EclipseModels<'_>,
+) -> Option<super::track::ApparentTrack> {
+    if models.limb.is_some() || models.corrections.is_some() {
+        return None;
+    }
+    super::track::ApparentTrack::fit_with_half_span(seed, 3.0 * 3600.0, |tt| {
+        let ut1 = eph.tt_to_ut1(tt)?;
+        Ok(station_apparent_pair(eph, site, tt, ut1, None)?.0)
+    })
+    .ok()
+}
+
+fn track_station_geometry(
+    site: &Site,
+    pair: [Vector; 2],
+    models: EclipseModels<'_>,
+) -> Result<LocalGeometry, Error> {
+    // Contact and overlap residuals depend on the rays, not the hour angle.
+    let mut g = site.station_geometry(pair, 0.0)?;
+    g.mr = degrees(models.moon_radius.km().atan2(norm(g.moon)));
+    Ok(g)
+}
+
 fn refine_peak(
     eph: &mut Ephemeris,
     site: &Site,
     seed: JulianDate,
     models: EclipseModels<'_>,
-    use_peak_track: bool,
+    track: Option<&super::track::ApparentTrack>,
 ) -> Result<Option<LocalPeak>, Error> {
     let geometry = |eph: &mut Ephemeris, tt| geometry_with_models(eph, site, tt, models);
-    // Only the objective uses a fitted full station pair. No extrapolation,
-    // and the existing exact geometry still determines the output and type.
-    let track = if use_peak_track && models.limb.is_none() && models.corrections.is_none() {
-        super::track::ApparentTrack::fit_with_half_span(seed, 3.0 * 3600.0, |tt| {
-            let ut1 = eph.tt_to_ut1(tt)?;
-            Ok(station_apparent_pair(eph, site, tt, ut1, None)?.0)
-        })
-        .ok()
-    } else {
-        None
-    };
+    // The exact geometry still determines the output and type.
     let maximum = refine_maximum(seed, |tt| {
-        if let Some(pair) = track.as_ref().and_then(|fit| fit.at(tt)) {
-            // Overlap uses the angular radii and ray separation only, not GAST.
-            let mut g = site.station_geometry(pair, 0.0)?;
-            g.mr = degrees(models.moon_radius.km().atan2(norm(g.moon)));
-            Ok(g.overlap_magnitude())
+        if let Some(pair) = track.and_then(|fit| fit.at(tt)) {
+            Ok(track_station_geometry(site, pair, models)?.overlap_magnitude())
         } else {
             Ok(geometry(eph, tt)?.overlap_magnitude())
         }
@@ -702,8 +716,20 @@ fn complete_contacts(
     polynomial: &Polynomial,
     models: EclipseModels<'_>,
 ) -> Result<LocalSolarEclipse, Error> {
+    complete_contacts_from_seeds(eph, site, peak, models, |inner| {
+        polynomial.contact_seeds(site.besselian(), peak.maximum, inner)
+    })
+}
+
+fn complete_contacts_from_seeds(
+    eph: &mut Ephemeris,
+    site: &Site,
+    peak: &LocalPeak,
+    models: EclipseModels<'_>,
+    mut seeds: impl FnMut(bool) -> Result<(JulianDate, JulianDate), Error>,
+) -> Result<LocalSolarEclipse, Error> {
     let mut solve_pair = |inner| {
-        let (before, after) = polynomial.contact_seeds(site.besselian(), peak.maximum, inner)?;
+        let (before, after) = seeds(inner)?;
         let mut scalar = |tt| Ok(geometry_with_models(eph, site, tt, models)?.contact(inner));
         let before = refine_contact(before, inner, &mut scalar)?;
         let after = refine_contact(after, inner, &mut scalar)?;
@@ -722,6 +748,72 @@ fn complete_contacts(
         c3: inner.map(|(_, c3)| c3),
         c4,
     }))
+}
+
+fn contacts_from_station_track(
+    eph: &mut Ephemeris,
+    site: &Site,
+    peak: &LocalPeak,
+    track: &super::track::ApparentTrack,
+    models: EclipseModels<'_>,
+) -> Option<LocalSolarEclipse> {
+    let center = track.fraction_at(peak.maximum);
+    let seeds = |inner| {
+        let scalar = |x| {
+            let pair = track.at_fraction(x)?;
+            Some(
+                track_station_geometry(site, pair, models)
+                    .ok()?
+                    .contact(inner),
+            )
+        };
+        if !(scalar(center)? < 0.0) {
+            return None;
+        }
+        let find = |boundary| {
+            if !(scalar(boundary)? > 0.0) {
+                return None;
+            }
+            let (mut inside, mut outside) = (center, boundary);
+            // Sub-millisecond initial bracket. The final correction uses
+            // the same true-ephemeris solver as the Besselian-seeded path.
+            for _ in 0..25 {
+                let x = 0.5 * (inside + outside);
+                if scalar(x)? > 0.0 {
+                    outside = x;
+                } else {
+                    inside = x;
+                }
+            }
+            track.time_at_fraction(0.5 * (inside + outside)).ok()
+        };
+        Some((find(-1.0)?, find(1.0)?))
+    };
+    let outer = seeds(false)?;
+    let inner = if peak.kind == SolarEclipseKind::Partial {
+        None
+    } else {
+        Some(seeds(true)?)
+    };
+    let result = complete_contacts_from_seeds(eph, site, peak, models, |inner_contact| {
+        if inner_contact {
+            inner.ok_or(FAILURE)
+        } else {
+            Ok(outer)
+        }
+    })
+    .ok()?;
+    let c = result.contacts;
+    if !(c.c1 < peak.maximum && peak.maximum < c.c4) {
+        return None;
+    }
+    if inner.is_some() {
+        let (c2, c3) = (c.c2?, c.c3?);
+        if !(c.c1 < c2 && c2 <= peak.maximum && peak.maximum <= c3 && c3 < c.c4) {
+            return None;
+        }
+    }
+    Some(result)
 }
 
 impl Ephemeris {
@@ -892,7 +984,7 @@ impl Ephemeris {
             Ok((seed_pair(self, tt, models.corrections)?, gast_at(self, tt)?))
         })?;
         let local_seed = polynomial.maximum_seed(besselian_site)?;
-        let Some(peak) = refine_peak(self, &site, local_seed, models, false)? else {
+        let Some(peak) = refine_peak(self, &site, local_seed, models, None)? else {
             return Ok(None);
         };
         if let Some(contacts) = peak.profiled_contacts {
