@@ -20,6 +20,7 @@ mod peak_trial_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StationTrackMode {
+    #[cfg_attr(not(test), allow(dead_code))]
     Exact,
     #[cfg_attr(not(test), allow(dead_code))]
     Peak,
@@ -449,7 +450,7 @@ impl Ephemeris {
             legacy_probe,
             models,
             EclipseSearchDirection::Next,
-            StationTrackMode::Exact,
+            StationTrackMode::PeakAndContacts,
         )
     }
 
@@ -628,7 +629,7 @@ impl Ephemeris {
             false,
             models,
             EclipseSearchDirection::Previous,
-            StationTrackMode::Exact,
+            StationTrackMode::PeakAndContacts,
         )
     }
 
@@ -650,7 +651,7 @@ impl Ephemeris {
             false,
             models,
             EclipseSearchDirection::Previous,
-            StationTrackMode::Exact,
+            StationTrackMode::PeakAndContacts,
         )
     }
 

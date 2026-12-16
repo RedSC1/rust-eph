@@ -1171,6 +1171,9 @@ batch query includes both endpoints and returns results in time order.
 
 This follows Taiyin's global circular-limb solver. Meeus screens and seeds
 candidate lunations; apparent Sun/Moon positions refine greatest eclipse.
+Global searches automatically use nine apparent-position samples when the
+track is available. Local visibility and explicit lunar-limb or correction
+options keep their existing evaluation paths.
 Five samples in the true ecliptic of date fit cubic shadow elements used
 for the contacts. A contact without a valid fitted bracket uses Taiyin's
 local linear shadow-motion solution from the same ephemeris. The default
@@ -1292,11 +1295,10 @@ no shadow-axis contacts. `centrality()` reports this distinction.
 The search uses Taiyin's Meeus lunation and eclipse-season filter, then
 seeds the direct solver at the approximate conjunction. The seed does not
 replace the loaded ephemeris. The direct solver follows Taiyin's
-circular-limb WGS84 geometry, 3-hour linear sampling
-of apparent-place corrections and the equatorial matrix, nine-step
-greatest-eclipse refinement, and the 1 ms contact bracket. Only the
-correction deltas and matrix are interpolated: Sun/Moon geometric positions
-are evaluated at the query epoch. The search checks coverage half a day
+circular-limb WGS84 geometry, nine-step greatest-eclipse refinement and the
+1 ms contact bracket. It normally fits the apparent Sun/Moon positions from
+nine samples, with no speed option to select. If that track is unavailable,
+the solver uses the same ephemeris without it. The search checks coverage half a day
 before the start, and half a day after the end if no eclipse is found.
 Missing required samples are errors.
 
@@ -1519,12 +1521,16 @@ at the site; it does not mean the Sun is below the horizon. Contacts are
 not clipped to sunrise or sunset, and `sun_altitude_rad` is unrefracted.
 The solver uses the same apparent-pair convention as Taiyin's local API:
 barycentric light time with Earth at reception, one annual aberration
-correction, then a single site-parallax subtraction. It uses a Besselian
-polynomial for seeds only.
+correction, then a single site-parallax subtraction. A Besselian polynomial
+seeds the maximum; the solver automatically reuses a station fit for the
+maximum and C1–C4 brackets when eligible. Contact times still use the
+ephemeris for final refinement.
 
 To find the next **visible** eclipse at a site without supplying a seed,
 call `search_next_local_solar_eclipse_ut1` (or `_tt`) on the same `eph`.
-The interval `(start, end]` is tested against the local **geometric** maximum:
+The interval `(start, end]` is tested against the local **geometric** maximum.
+Eligible searches reuse one station-specific fit for the maximum and contact
+brackets; final contacts are refined against the ephemeris:
 
 ```rust
 let site = GeodeticObserver::wgs84(25_f64.to_radians(), (-25_f64).to_radians(), 0.0);

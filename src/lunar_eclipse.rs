@@ -329,7 +329,11 @@ impl Ephemeris {
     ) -> Result<Option<LunarEclipse>, Error> {
         // This Rust solver always returns contacts. As in the prototype,
         // missing fit samples leave the ordinary apparent-place path in use.
-        let track = if use_track && models.limb.is_none() && models.corrections.is_none() {
+        let track = if use_track
+            && models.limb.is_none()
+            && models.corrections.is_none()
+            && self.can_fit_eclipse_track()
+        {
             track::LunarApparentTrack::fit(seed, |tt| self.lunar_shadow_apparent_pair_au(tt)).ok()
         } else {
             None
@@ -422,13 +426,27 @@ impl Ephemeris {
         kinds: &[LunarEclipseKind],
         models: EclipseModels<'_>,
     ) -> Result<Option<LunarEclipse>, Error> {
+        self.search_global_lunar_eclipse_using(start, end, scale, direction, kinds, models, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_global_lunar_eclipse_using(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        scale: Scale,
+        direction: EclipseSearchDirection,
+        kinds: &[LunarEclipseKind],
+        models: EclipseModels<'_>,
+        use_track: bool,
+    ) -> Result<Option<LunarEclipse>, Error> {
         self.visit_global_lunar_eclipses(
             EclipseWindow::for_direction(start, end, direction),
             scale,
             direction,
             kinds,
             models,
-            false,
+            use_track,
             ControlFlow::Break,
         )
     }
@@ -448,7 +466,7 @@ impl Ephemeris {
             EclipseSearchDirection::Next,
             kinds,
             models,
-            false,
+            true,
             |event| {
                 events.push(event);
                 ControlFlow::<()>::Continue(())
@@ -751,7 +769,7 @@ impl Ephemeris {
         if !global::meeus_filter_passes(k) {
             return Ok(None);
         }
-        self.solve_lunar_seed(global::meeus_max_jd(k)?, scale, None, &[], models, false)
+        self.solve_lunar_seed(global::meeus_max_jd(k)?, scale, None, &[], models, true)
     }
 
     /// Solve the global lunar eclipse for the Meeus lunation selected by

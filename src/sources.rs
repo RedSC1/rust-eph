@@ -94,6 +94,19 @@ impl Group {
     }
 }
 
+impl Ephemeris {
+    pub(crate) fn can_fit_eclipse_track(&self) -> bool {
+        let Source::Named(group) = &self.source else {
+            return true;
+        };
+        // An override of any of the apparent Sun/Moon legs may be arbitrary,
+        // so do not substitute a fitted orbit for the caller's evaluator.
+        !group.mounts.iter().any(|mount| {
+            matches!(mount, Mount::Orbit(orbit) if matches!(orbit.target, 3 | 10 | 301 | 399))
+        })
+    }
+}
+
 struct Registry {
     groups: BTreeMap<String, Arc<Group>>,
     // None is the built-in unadjusted baseline, not a lunar acceleration.

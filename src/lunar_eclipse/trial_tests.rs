@@ -155,6 +155,11 @@ fn lunar_nine_point_contacts_on_opm2() {
         wide_ms.each_mut().map(median)
     );
     assert_eq!(events[0].len(), 2648);
+    assert_eq!(
+        eph.search_lunar_eclipses_tt(jd(2_287_184.5), jd(2_688_495.5))
+            .unwrap(),
+        events[1],
+    );
     let rows = events.map(|e| e.iter().map(row).collect::<Vec<_>>());
     compare("Rust exact vs nine-point", &rows[0], &rows[1]);
 

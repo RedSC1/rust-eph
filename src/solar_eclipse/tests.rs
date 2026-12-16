@@ -215,6 +215,11 @@ fn nine_point_solar_search_parity_and_speed() {
         let exact = track_events(&mut eph, window, GlobalSolarEvaluation::Exact, false);
         let trial = track_events(&mut eph, window, GlobalSolarEvaluation::NinePoint, false);
         assert_eq!(exact.len(), 2609);
+        assert_eq!(
+            eph.search_solar_eclipses_tt(jd(SOLAR_TRACK_RANGE.0), jd(SOLAR_TRACK_RANGE.1))
+                .unwrap(),
+            trial
+        );
         track_compare(
             &format!("{backend} wide range vs exact"),
             &exact,
@@ -271,6 +276,31 @@ fn nine_point_solar_search_crosses_opm2_files() {
 }
 
 #[test]
+#[ignore = "requires the DE441 OPM2 shards 031 and 032"]
+fn nine_point_solar_search_crosses_de441_sun_shards() {
+    let root = PathBuf::from(std::env::var_os("LUNA_SOLAR_TRACK_DE441_SHARDS").unwrap());
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["shard-031-jd-3697195", "shard-032-jd-3916345"]
+            .into_iter()
+            .flat_map(|part| {
+                ["sun.opm2", "moon.opm2", "emb.opm2"].map(|name| root.join(part).join(name))
+            }),
+        crate::JplRelease::De441,
+    )
+    .unwrap();
+    let cut = jd(3_916_385.0); // Sun coverage boundary in TDB, far inside the fit's TT window.
+    let seed = meeus_solar_seed(49_604).unwrap();
+    assert!((seed.seconds_since(cut)).abs() < 0.49 * DAY);
+    track::ApparentTrack::fit(seed, |tt| track::full_pair(&mut eph, tt)).unwrap();
+    let range = (jd(3_916_384.5), jd(3_916_386.5));
+    let window = EclipseWindow::inclusive(range.0, range.1);
+    let exact = track_events(&mut eph, window, GlobalSolarEvaluation::Exact, false);
+    let automatic = eph.search_solar_eclipses_tt(range.0, range.1).unwrap();
+    assert_eq!(exact.len(), 1);
+    track_compare("DE441 real Sun file switch", &exact, &automatic, 1.0, 2.0);
+}
+
+#[test]
 #[ignore = "requires the DE442 OPM2 bundle; optional C++ prefix oracle"]
 fn global_solar_prefix_matches_repeated_next_on_opm2() {
     const COUNT: usize = 68;
@@ -289,15 +319,15 @@ fn global_solar_prefix_matches_repeated_next_on_opm2() {
             let i = (round + offset) % 4;
             let begin = Instant::now();
             let events = match i {
-                2 => eph
+                3 => eph
                     .search_first_solar_eclipses_tt(start, end, COUNT)
                     .unwrap(),
-                3 => eph
+                2 => eph
                     .collect_first_solar_eclipses_tt(
                         start,
                         end,
                         COUNT,
-                        GlobalSolarEvaluation::NinePoint,
+                        GlobalSolarEvaluation::Legacy,
                     )
                     .unwrap(),
                 _ => {
@@ -305,7 +335,7 @@ fn global_solar_prefix_matches_repeated_next_on_opm2() {
                     let mut result = Vec::with_capacity(COUNT);
                     for _ in 0..COUNT {
                         let horizon = cursor.add_seconds(370.0 * DAY).unwrap();
-                        let event = if i == 0 {
+                        let event = if i == 1 {
                             eph.search_solar_eclipse_tt(cursor, horizon)
                                 .unwrap()
                                 .unwrap()
@@ -315,8 +345,7 @@ fn global_solar_prefix_matches_repeated_next_on_opm2() {
                                 horizon,
                                 EclipseSearchDirection::Next,
                             );
-                            track_events(&mut eph, window, GlobalSolarEvaluation::NinePoint, true)
-                                [0]
+                            track_events(&mut eph, window, GlobalSolarEvaluation::Legacy, true)[0]
                         };
                         cursor = event.maximum.add_seconds(1.0).unwrap();
                         result.push(event);
@@ -331,14 +360,14 @@ fn global_solar_prefix_matches_repeated_next_on_opm2() {
         }
     }
     assert!(rows.iter().all(|r| r.len() == COUNT));
-    assert_eq!(rows[0], rows[2], "default positions, contacts and geometry");
+    assert_eq!(rows[0], rows[2], "legacy positions, contacts and geometry");
     assert_eq!(
         rows[1], rows[3],
-        "nine-point positions, contacts and geometry"
+        "automatic nine-point positions, contacts and geometry"
     );
 
-    let a = rows[0][0];
-    let b = rows[0][1];
+    let a = rows[3][0];
+    let b = rows[3][1];
     assert_eq!(
         eph.search_first_solar_eclipses_tt(a.maximum, b.maximum, COUNT)
             .unwrap(),
@@ -357,7 +386,7 @@ fn global_solar_prefix_matches_repeated_next_on_opm2() {
         Err(Error::InvalidSearchInterval)
     ));
 
-    println!("68 eclipses, repeated default / repeated nine-point / prefix default / prefix nine-point (ms): {:?}",
+    println!("68 eclipses, repeated legacy / repeated automatic / prefix legacy / prefix automatic (ms): {:?}",
         timings.each_mut().map(|values| {
             values.sort_by(f64::total_cmp);
             (values[3] + values[4]) * 0.5

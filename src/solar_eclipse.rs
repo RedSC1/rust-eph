@@ -509,7 +509,7 @@ impl Ephemeris {
             use_ut1,
             filter,
             models,
-            GlobalSolarEvaluation::Legacy,
+            GlobalSolarEvaluation::NinePoint,
         )
     }
 
@@ -522,7 +522,10 @@ impl Ephemeris {
         models: EclipseModels<'_>,
         evaluation: GlobalSolarEvaluation,
     ) -> Result<Option<SolarEclipse>, Error> {
-        let evaluation = if models.limb.is_none() && models.corrections.is_none() {
+        let evaluation = if models.limb.is_none()
+            && models.corrections.is_none()
+            && self.can_fit_eclipse_track()
+        {
             evaluation
         } else {
             GlobalSolarEvaluation::Legacy
@@ -536,7 +539,48 @@ impl Ephemeris {
             }
             _ => None,
         };
-        let source = if fit.is_some() || matches!(evaluation, GlobalSolarEvaluation::Exact) {
+        if let Some(fit) = fit.as_ref() {
+            return self
+                .solve_global_solar_seed_with_track(
+                    seed,
+                    window,
+                    use_ut1,
+                    filter,
+                    models,
+                    true,
+                    Some(fit),
+                )
+                // An unusable fitted contact bracket must not turn an
+                // otherwise computable event into an error.
+                .or_else(|_| {
+                    self.solve_global_solar_seed_with_track(
+                        seed, window, use_ut1, filter, models, true, None,
+                    )
+                });
+        }
+        self.solve_global_solar_seed_with_track(
+            seed,
+            window,
+            use_ut1,
+            filter,
+            models,
+            matches!(evaluation, GlobalSolarEvaluation::Exact),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_global_solar_seed_with_track(
+        &mut self,
+        seed: JulianDate,
+        window: Option<EclipseWindow>,
+        use_ut1: bool,
+        filter: SolarEclipseFilter<'_>,
+        models: EclipseModels<'_>,
+        exact: bool,
+        fit: Option<&track::ApparentTrack>,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        let source = if exact {
             GlobalSolarSampleSource::Exact(self)
         } else {
             let mut series = match models.corrections {
@@ -554,7 +598,7 @@ impl Ephemeris {
         };
         let mut series = GlobalSolarSamples {
             source,
-            fit: fit.as_ref(),
+            fit,
             moon_radius_km: models.moon_radius.km(),
         };
         let limb = models.limb;
@@ -745,7 +789,7 @@ impl Ephemeris {
             direction,
             filter,
             models,
-            GlobalSolarEvaluation::Legacy,
+            GlobalSolarEvaluation::NinePoint,
             ControlFlow::Break,
         )
     }
@@ -829,7 +873,7 @@ impl Ephemeris {
             EclipseSearchDirection::Next,
             filter,
             models,
-            GlobalSolarEvaluation::Legacy,
+            GlobalSolarEvaluation::NinePoint,
             |event| {
                 events.push(event);
                 ControlFlow::<()>::Continue(())
@@ -1015,7 +1059,7 @@ impl Ephemeris {
         end: JulianDate,
         limit: usize,
     ) -> Result<Vec<SolarEclipse>, Error> {
-        self.collect_first_solar_eclipses_tt(start, end, limit, GlobalSolarEvaluation::Legacy)
+        self.collect_first_solar_eclipses_tt(start, end, limit, GlobalSolarEvaluation::NinePoint)
     }
 
     fn collect_first_solar_eclipses_tt(

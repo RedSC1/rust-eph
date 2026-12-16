@@ -522,7 +522,7 @@ fn fit_local_station_track(
     seed: JulianDate,
     models: EclipseModels<'_>,
 ) -> Option<super::track::ApparentTrack> {
-    if models.limb.is_some() || models.corrections.is_some() {
+    if models.limb.is_some() || models.corrections.is_some() || !eph.can_fit_eclipse_track() {
         return None;
     }
     super::track::ApparentTrack::fit_with_half_span(seed, 3.0 * 3600.0, |tt| {
@@ -944,6 +944,8 @@ impl Ephemeris {
     ///
     /// This is a fixed-event solve, not a date-range search. Use a nearby
     /// global maximum from [`Self::search_solar_eclipse_tt`] as the seed.
+    /// For eligible optics the solver reuses a station fit for the peak and
+    /// contact brackets, then refines the contacts against the ephemeris.
     pub fn solve_local_solar_eclipse_tt(
         &mut self,
         seed: JulianDate,
@@ -978,21 +980,42 @@ impl Ephemeris {
         observer: GeodeticObserver,
         models: EclipseModels<'_>,
     ) -> Result<Option<LocalSolarEclipse>, Error> {
+        self.solve_local_solar_eclipse_using_track(seed, observer, models, true)
+    }
+
+    fn solve_local_solar_eclipse_using_track(
+        &mut self,
+        seed: JulianDate,
+        observer: GeodeticObserver,
+        models: EclipseModels<'_>,
+        use_track: bool,
+    ) -> Result<Option<LocalSolarEclipse>, Error> {
         let site = Site::new(observer)?;
         let besselian_site = site.besselian();
         let polynomial = Polynomial::fit(seed, models.moon_radius.km(), |tt| {
             Ok((seed_pair(self, tt, models.corrections)?, gast_at(self, tt)?))
         })?;
         let local_seed = polynomial.maximum_seed(besselian_site)?;
-        let Some(peak) = refine_peak(self, &site, local_seed, models, None)? else {
+        let track = if use_track {
+            fit_local_station_track(self, &site, local_seed, models)
+        } else {
+            None
+        };
+        let Some(peak) = refine_peak(self, &site, local_seed, models, track.as_ref())? else {
             return Ok(None);
         };
         if let Some(contacts) = peak.profiled_contacts {
             return Ok(Some(peak.with_contacts(contacts)));
         }
+        if let Some(event) = track
+            .as_ref()
+            .and_then(|track| contacts_from_station_track(self, &site, &peak, track, models))
+        {
+            return Ok(Some(event));
+        }
 
-        // The fixed-event C++ path rebuilds this same polynomial at maximum
-        // for the outer and inner pairs, using the same correction series.
+        // Without usable fitted contact seeds, rebuild the ordinary
+        // Besselian polynomial at maximum for both contact pairs.
         let contacts = {
             let mut series = CorrectionSeries::for_targets(
                 self,

@@ -261,8 +261,15 @@ impl Ephemeris {
         require_interval(start, end)?;
         let horizon = prepare(observer, refraction)?;
         while start < end {
-            let Some(eclipse) =
-                self.search_global_lunar_eclipse(start, end, scale, direction, &[], models)?
+            let Some(eclipse) = self.search_global_lunar_eclipse_using(
+                start,
+                end,
+                scale,
+                direction,
+                &[],
+                models,
+                false,
+            )?
             else {
                 break;
             };
