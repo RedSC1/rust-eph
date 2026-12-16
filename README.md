@@ -1263,6 +1263,8 @@ no observer and does not compute a path or select an ephemeris fallback.
 
 Use `search_solar_eclipses_tt(start, end)` or `search_solar_eclipses_ut1`
 to collect the events in the closed interval `[start, end]` in a single scan.
+For the first few events, `search_first_solar_eclipses_tt(start, end, limit)`
+stops after that many matches in `(start, end]` without re-solving the previous eclipse.
 For only the Meeus lunation at a date near an expected eclipse, use
 `solve_solar_eclipse_at_tt(near)` or `solve_solar_eclipse_at_ut1(near)`.
 Neither entry point clips contacts to the requested interval.

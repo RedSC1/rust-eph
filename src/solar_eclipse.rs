@@ -4,6 +4,7 @@ mod limb;
 mod local;
 mod meridian;
 mod route;
+mod track;
 
 pub use local::besselian::{
     SolarBesselianCoefficients, SolarBesselianElements, SolarBesselianFitOptions,
@@ -16,9 +17,9 @@ pub use local::{
 };
 pub use meridian::SolarMeridianTransitFast;
 pub use route::{
-    LocalSolarEclipseBoundary, SolarEclipseHorizonCurves, SolarEclipseMap, SolarEclipseMapBounds,
-    SolarEclipseMapEdge, SolarEclipseMapProduct, SolarEclipseMapVertex, SolarEclipseMagnitudeCurves,
-    SolarEclipsePartialContactCurves, SolarEclipsePath,
+    LocalSolarEclipseBoundary, SolarEclipseHorizonCurves, SolarEclipseMagnitudeCurves,
+    SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapProduct,
+    SolarEclipseMapVertex, SolarEclipsePartialContactCurves, SolarEclipsePath,
     SolarEclipsePathPoint, SolarEclipsePolygon, SolarEclipseRoutePoint, SolarEclipseRouteRow,
     SolarEclipseWhere,
 };
@@ -263,6 +264,77 @@ impl CorrectionSeries<'_, 2> {
     }
 }
 
+// Private trial controls; external searches keep the legacy path.
+#[derive(Clone, Copy)]
+enum GlobalSolarEvaluation {
+    Legacy,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Exact,
+    #[cfg_attr(not(test), allow(dead_code))]
+    NinePoint,
+}
+
+enum GlobalSolarSampleSource<'a> {
+    Legacy(CorrectionSeries<'a>),
+    Exact(&'a mut Ephemeris),
+}
+
+struct GlobalSolarSamples<'a, 'fit> {
+    source: GlobalSolarSampleSource<'a>,
+    fit: Option<&'fit track::ApparentTrack>,
+    moon_radius_km: f64,
+}
+
+impl GlobalSolarSamples<'_, '_> {
+    fn eph(&mut self) -> &mut Ephemeris {
+        match &mut self.source {
+            GlobalSolarSampleSource::Legacy(series) => series.eph,
+            GlobalSolarSampleSource::Exact(eph) => eph,
+        }
+    }
+
+    fn at(&mut self, tt: JulianDate) -> Result<[Vector; 2], Error> {
+        match &mut self.source {
+            GlobalSolarSampleSource::Legacy(series) => series.at(tt),
+            GlobalSolarSampleSource::Exact(eph) => {
+                if let Some(pair) = self.fit.and_then(|fit| fit.at(tt)) {
+                    Ok(pair)
+                } else {
+                    track::full_pair(eph, tt)
+                }
+            }
+        }
+    }
+
+    fn shadow(&mut self, tt: JulianDate) -> Result<Shadow, Error> {
+        match &mut self.source {
+            GlobalSolarSampleSource::Legacy(series) => series.shadow(tt),
+            GlobalSolarSampleSource::Exact(_) => {
+                Shadow::with_moon_radius(self.at(tt)?, self.moon_radius_km)
+            }
+        }
+    }
+
+    fn discriminant(&mut self, tt: JulianDate, central: bool) -> Result<f64, Error> {
+        if let GlobalSolarSampleSource::Legacy(series) = &mut self.source {
+            return series.discriminant(tt, central);
+        }
+        let shadow = self.shadow(tt)?;
+        if central {
+            shadow.central()
+        } else {
+            shadow.cone(true)
+        }
+    }
+
+    fn profiled_penumbra(&mut self, tt: JulianDate, model: &LunarLimbModel) -> Result<f64, Error> {
+        match &mut self.source {
+            GlobalSolarSampleSource::Legacy(series) => series.profiled_penumbra(tt, model),
+            GlobalSolarSampleSource::Exact(_) => Err(FAILURE),
+        }
+    }
+}
+
 fn greatest(
     mut t: JulianDate,
     mut distance2: impl FnMut(JulianDate) -> Result<f64, Error>,
@@ -431,14 +503,61 @@ impl Ephemeris {
         filter: SolarEclipseFilter<'_>,
         models: EclipseModels<'_>,
     ) -> Result<Option<SolarEclipse>, Error> {
-        let mut series = match models.corrections {
-            Some(corrections) => {
-                CorrectionSeries::for_targets(self, seed, 4, ECLIPSE_TARGETS, Some(corrections))?
+        self.solve_global_solar_seed_using(
+            seed,
+            window,
+            use_ut1,
+            filter,
+            models,
+            GlobalSolarEvaluation::Legacy,
+        )
+    }
+
+    fn solve_global_solar_seed_using(
+        &mut self,
+        seed: JulianDate,
+        window: Option<EclipseWindow>,
+        use_ut1: bool,
+        filter: SolarEclipseFilter<'_>,
+        models: EclipseModels<'_>,
+        evaluation: GlobalSolarEvaluation,
+    ) -> Result<Option<SolarEclipse>, Error> {
+        let evaluation = if models.limb.is_none() && models.corrections.is_none() {
+            evaluation
+        } else {
+            GlobalSolarEvaluation::Legacy
+        };
+        // Dots' plain nine-point mode: use the old correction window if
+        // the nine samples cannot be built. A built track is used for all
+        // in-window geometry, including eclipse type and contacts.
+        let fit = match evaluation {
+            GlobalSolarEvaluation::NinePoint => {
+                track::ApparentTrack::fit(seed, |tt| track::full_pair(self, tt)).ok()
             }
-            None => CorrectionSeries::new(self, seed)?,
+            _ => None,
+        };
+        let source = if fit.is_some() || matches!(evaluation, GlobalSolarEvaluation::Exact) {
+            GlobalSolarSampleSource::Exact(self)
+        } else {
+            let mut series = match models.corrections {
+                Some(corrections) => CorrectionSeries::for_targets(
+                    self,
+                    seed,
+                    4,
+                    ECLIPSE_TARGETS,
+                    Some(corrections),
+                )?,
+                None => CorrectionSeries::new(self, seed)?,
+            };
+            series.moon_radius = models.moon_radius;
+            GlobalSolarSampleSource::Legacy(series)
+        };
+        let mut series = GlobalSolarSamples {
+            source,
+            fit: fit.as_ref(),
+            moon_radius_km: models.moon_radius.km(),
         };
         let limb = models.limb;
-        series.moon_radius = models.moon_radius;
         let maximum = greatest(seed, |t| axis_distance2(series.at(t)?))?;
         let at_peak = series.shadow(maximum)?;
         let penumbra = if let Some(model) = limb {
@@ -452,12 +571,13 @@ impl Ephemeris {
         // Check the refined maximum in the caller's time scale, not the
         // approximate seed. Contacts may lie outside the search window.
         let output = |eph: &Self, t| if use_ut1 { eph.tt_to_ut1(t) } else { Ok(t) };
-        let output_maximum = output(series.eph, maximum)?;
+        let output_maximum = output(series.eph(), maximum)?;
         if window.is_some_and(|w| !w.contains(output_maximum)) {
             return Ok(None);
         }
         let axis = at_peak.central()?;
-        let reaches = at_peak.cone(false)? >= 0.0;
+        let core = at_peak.cone(false)?;
+        let reaches = core >= 0.0;
         let central = axis >= 0.0;
         let peak_kind = if !reaches {
             SolarEclipseKind::Partial
@@ -504,7 +624,8 @@ impl Ephemeris {
             let mut has_total = false;
             let mut has_annular = false;
             for (tt, at_contact) in [(maximum, false), (c1, true), (c4, true)] {
-                if series.shadow(tt)?.central_is_total(at_contact)? {
+                let total = series.shadow(tt)?.central_is_total(at_contact)?;
+                if total {
                     has_total = true;
                 } else {
                     has_annular = true;
@@ -522,8 +643,8 @@ impl Ephemeris {
             return Ok(None);
         }
         let axis_location = if central {
-            let ut1 = series.eph.tt_to_ut1(maximum)?;
-            let gast = series.eph.greenwich_apparent_sidereal_time(ut1, maximum);
+            let ut1 = series.eph().tt_to_ut1(maximum)?;
+            let gast = series.eph().greenwich_apparent_sidereal_time(ut1, maximum);
             at_peak
                 .axis_location(gast)
                 .map(|(latitude_deg, longitude_deg)| SolarEclipsePathPoint {
@@ -540,10 +661,10 @@ impl Ephemeris {
             maximum: output_maximum,
             geometry: at_peak.event_geometry(penumbra, limb.is_some(), axis_location),
             contacts: SolarEclipseContacts {
-                p1: output(series.eph, p1)?,
-                c1: c1.map(|t| output(series.eph, t)).transpose()?,
-                c4: c4.map(|t| output(series.eph, t)).transpose()?,
-                p4: output(series.eph, p4)?,
+                p1: output(series.eph(), p1)?,
+                c1: c1.map(|t| output(series.eph(), t)).transpose()?,
+                c4: c4.map(|t| output(series.eph(), t)).transpose()?,
+                p4: output(series.eph(), p4)?,
             },
         }))
     }
@@ -555,6 +676,7 @@ impl Ephemeris {
         direction: EclipseSearchDirection,
         filter: SolarEclipseFilter<'_>,
         models: EclipseModels<'_>,
+        evaluation: GlobalSolarEvaluation,
         mut visit: impl FnMut(SolarEclipse) -> ControlFlow<T>,
     ) -> Result<Option<T>, Error> {
         let (start, end) = (window.start, window.end);
@@ -591,9 +713,14 @@ impl Ephemeris {
                 }
                 continue;
             }
-            if let Some(event) =
-                self.solve_filtered_solar_seed(seed, Some(window), ut1, filter, models)?
-            {
+            if let Some(event) = self.solve_global_solar_seed_using(
+                seed,
+                Some(window),
+                ut1,
+                filter,
+                models,
+                evaluation,
+            )? {
                 if let ControlFlow::Break(value) = visit(event) {
                     return Ok(Some(value));
                 }
@@ -618,6 +745,7 @@ impl Ephemeris {
             direction,
             filter,
             models,
+            GlobalSolarEvaluation::Legacy,
             ControlFlow::Break,
         )
     }
@@ -701,6 +829,7 @@ impl Ephemeris {
             EclipseSearchDirection::Next,
             filter,
             models,
+            GlobalSolarEvaluation::Legacy,
             |event| {
                 events.push(event);
                 ControlFlow::<()>::Continue(())
@@ -871,6 +1000,54 @@ impl Ephemeris {
         end: JulianDate,
     ) -> Result<Vec<SolarEclipse>, Error> {
         self.search_solar_eclipses_tt_with_filter(start, end, SolarEclipseFilter::default())
+    }
+
+    /// Up to `limit` global solar eclipses with greatest eclipse in
+    /// `(start, end]` (TT), earliest first.
+    ///
+    /// Scans each candidate lunation once and stops after the requested
+    /// number of matches. Use this instead of repeatedly starting a new
+    /// next-event search. A valid window with no matches or a zero limit
+    /// returns an empty vector. Contacts are not clipped to the window.
+    pub fn search_first_solar_eclipses_tt(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        limit: usize,
+    ) -> Result<Vec<SolarEclipse>, Error> {
+        self.collect_first_solar_eclipses_tt(start, end, limit, GlobalSolarEvaluation::Legacy)
+    }
+
+    fn collect_first_solar_eclipses_tt(
+        &mut self,
+        start: JulianDate,
+        end: JulianDate,
+        limit: usize,
+        evaluation: GlobalSolarEvaluation,
+    ) -> Result<Vec<SolarEclipse>, Error> {
+        if limit == 0 {
+            require_interval(start, end)?;
+            return Ok(Vec::new());
+        }
+        let direction = EclipseSearchDirection::Next;
+        let mut events = Vec::new();
+        self.visit_global_solar_eclipses(
+            EclipseWindow::for_direction(start, end, direction),
+            false,
+            direction,
+            SolarEclipseFilter::default(),
+            EclipseModels::default(),
+            evaluation,
+            |event| {
+                events.push(event);
+                if events.len() == limit {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        )?;
+        Ok(events)
     }
 
     /// As [`Self::search_solar_eclipses_tt`], with input and output in UT1.

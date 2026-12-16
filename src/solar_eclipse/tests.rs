@@ -1,11 +1,371 @@
 use super::*;
 use std::fmt::Write;
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
 fn jd(value: f64) -> JulianDate {
     JulianDate::from_jd(value).unwrap()
+}
+
+// Include the first and last computable events in the published DE442
+// bundle. EMB coverage ends before the next event in March 2649.
+const SOLAR_TRACK_RANGE: (f64, f64) = (2_287_250.0, 2_688_560.0);
+const EVALUATIONS: [GlobalSolarEvaluation; 3] = [
+    GlobalSolarEvaluation::Legacy,
+    GlobalSolarEvaluation::Exact,
+    GlobalSolarEvaluation::NinePoint,
+];
+
+fn track_events(
+    eph: &mut Ephemeris,
+    window: EclipseWindow,
+    mode: GlobalSolarEvaluation,
+    first_only: bool,
+) -> Vec<SolarEclipse> {
+    let mut results = Vec::new();
+    eph.visit_global_solar_eclipses(
+        window,
+        false,
+        EclipseSearchDirection::Next,
+        Default::default(),
+        EclipseModels::default(),
+        mode,
+        |event| {
+            results.push(event);
+            if first_only {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .unwrap();
+    results
+}
+
+fn eclipse_times(e: &SolarEclipse) -> [Option<JulianDate>; 5] {
+    [
+        Some(e.maximum),
+        Some(e.contacts.p1),
+        e.contacts.c1,
+        e.contacts.c4,
+        Some(e.contacts.p4),
+    ]
+}
+
+fn track_compare(
+    label: &str,
+    exact: &[SolarEclipse],
+    trial: &[SolarEclipse],
+    peak_limit_ms: f64,
+    contact_limit_ms: f64,
+) -> [f64; 5] {
+    assert_eq!(exact.len(), trial.len());
+    let mut errors = [0.0_f64; 5];
+    for (a, b) in exact.iter().zip(trial) {
+        assert_eq!(a.kind, b.kind, "{:?}", a.maximum);
+        for (i, (ta, tb)) in eclipse_times(a)
+            .into_iter()
+            .zip(eclipse_times(b))
+            .enumerate()
+        {
+            assert_eq!(ta.is_some(), tb.is_some());
+            if let (Some(x), Some(y)) = (ta, tb) {
+                errors[i] = errors[i].max(1000.0 * x.seconds_since(y).abs());
+            }
+        }
+    }
+    assert!(
+        errors[0] < peak_limit_ms && errors[1..].iter().all(|e| *e < contact_limit_ms),
+        "{label} {errors:?}"
+    );
+    println!(
+        "{label}: {} events, max ms [peak P1 C1 C4 P4] {errors:?}",
+        exact.len()
+    );
+    errors
+}
+
+fn compare_track_with_cpp(oracle: &Path, backend: &str, path: &Path, rust: &[SolarEclipse]) {
+    let output = Command::new(oracle)
+        .arg(backend)
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let rows = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(rust.len(), rows.lines().count());
+    let mut errors = [0.0_f64; 5];
+    for (e, row) in rust.iter().zip(rows.lines()) {
+        let mut fields = row.split_whitespace();
+        let kind: u32 = fields.next().unwrap().parse().unwrap();
+        let typ = match e.kind {
+            SolarEclipseKind::Partial => 2,
+            SolarEclipseKind::Total => 4,
+            SolarEclipseKind::Annular => 8,
+            SolarEclipseKind::Hybrid => 16,
+        };
+        assert_eq!(kind, typ | if e.contacts.c1.is_some() { 32 } else { 64 });
+        for (i, time) in eclipse_times(e).into_iter().enumerate() {
+            let whole: i64 = fields.next().unwrap().parse().unwrap();
+            let frac: f64 = fields.next().unwrap().parse().unwrap();
+            assert_eq!(time.is_some(), frac.is_finite());
+            if let Some(t) = time {
+                let cpp = JulianDate::from_parts(whole, frac).unwrap();
+                errors[i] = errors[i].max(1000.0 * t.seconds_since(cpp).abs());
+            }
+        }
+        assert!(fields.next().is_none());
+    }
+    assert!(
+        errors[0] < 1.0 && errors[1..].iter().all(|e| *e < 2.0),
+        "{backend} C++ {errors:?}"
+    );
+    println!("{backend} Rust nine-point vs C++ nine-point: max ms {errors:?}");
+}
+
+#[test]
+#[ignore = "requires external DE442 OPM2 or DE441 BSP; optional C++ nine-point oracle"]
+fn nine_point_solar_search_parity_and_speed() {
+    let mut ran = false;
+    for (backend, variable) in [("opm2", "LUNA_SOLAR_TRACK_OPM2"), ("spk", "DE441_BSP")] {
+        let Some(path) = std::env::var_os(variable).map(PathBuf::from) else {
+            continue;
+        };
+        ran = true;
+        let mut eph = if backend == "spk" {
+            Ephemeris::load_spk(&path, crate::JplRelease::De441).unwrap()
+        } else {
+            Ephemeris::load_opm2_parts(
+                ["sun.opm2", "moon.opm2", "emb.opm2"].map(|name| path.join(name)),
+                crate::JplRelease::De442,
+            )
+            .unwrap()
+        };
+
+        let window = EclipseWindow::for_direction(
+            jd(2_460_408.5),
+            jd(2_460_410.5),
+            EclipseSearchDirection::Next,
+        );
+        let mut single_samples = [Vec::new(), Vec::new(), Vec::new()];
+        let mut chain_samples = [Vec::new(), Vec::new(), Vec::new()];
+        let mut rows = [Vec::new(), Vec::new(), Vec::new()];
+        for round in 0..7 {
+            for i in 0..3 {
+                let mode = (round + i) % 3;
+                let start = Instant::now();
+                for _ in 0..80 {
+                    std::hint::black_box(track_events(&mut eph, window, EVALUATIONS[mode], true));
+                }
+                if round > 0 {
+                    single_samples[mode].push(start.elapsed().as_secs_f64() * 1e6 / 80.0);
+                }
+                let mut cursor = jd(2_451_544.5);
+                let start = Instant::now();
+                let mut result = Vec::new();
+                for _ in 0..68 {
+                    let window = EclipseWindow::for_direction(
+                        cursor,
+                        cursor.add_seconds(370.0 * DAY).unwrap(),
+                        EclipseSearchDirection::Next,
+                    );
+                    let event = track_events(&mut eph, window, EVALUATIONS[mode], true)[0];
+                    assert!(event.maximum > cursor);
+                    cursor = event.maximum.add_seconds(1.0).unwrap();
+                    result.push(event);
+                }
+                if round > 0 {
+                    chain_samples[mode].push(start.elapsed().as_secs_f64() * 1e3);
+                }
+                rows[mode] = result;
+            }
+        }
+        let median = |a: &mut Vec<f64>| {
+            a.sort_by(f64::total_cmp);
+            (a[2] + a[3]) * 0.5
+        };
+        println!(
+            "{backend} single us (legacy exact nine-point): {:?}",
+            single_samples.each_mut().map(median)
+        );
+        println!(
+            "{backend} chain ms (legacy exact nine-point): {:?}",
+            chain_samples.each_mut().map(median)
+        );
+        track_compare(
+            &format!("{backend} 68-event chain"),
+            &rows[1],
+            &rows[2],
+            1.0,
+            2.0,
+        );
+
+        let window = EclipseWindow::inclusive(jd(SOLAR_TRACK_RANGE.0), jd(SOLAR_TRACK_RANGE.1));
+        let legacy = track_events(&mut eph, window, GlobalSolarEvaluation::Legacy, false);
+        let exact = track_events(&mut eph, window, GlobalSolarEvaluation::Exact, false);
+        let trial = track_events(&mut eph, window, GlobalSolarEvaluation::NinePoint, false);
+        assert_eq!(exact.len(), 2609);
+        track_compare(
+            &format!("{backend} wide range vs exact"),
+            &exact,
+            &trial,
+            1.0,
+            2.0,
+        );
+        // The legacy path interpolates corrections, so this comparison
+        // includes the change of position evaluator as well as the XYZ fit.
+        track_compare(
+            &format!("{backend} wide range vs legacy"),
+            &legacy,
+            &trial,
+            20.0,
+            20.0,
+        );
+
+        // Despite using the fit for classification, the known grazing and
+        // hybrid cases must agree with the same full-position evaluator.
+        for tt in [
+            2_319_695.705775463,
+            2_456_600.0330555555,
+            2_460_054.6791203702,
+        ] {
+            let w = EclipseWindow::inclusive(jd(tt - 0.7), jd(tt + 0.7));
+            let a = track_events(&mut eph, w, GlobalSolarEvaluation::Exact, false);
+            let b = track_events(&mut eph, w, GlobalSolarEvaluation::NinePoint, false);
+            assert_eq!(a.len(), 1);
+            track_compare(&format!("{backend} boundary case {tt}"), &a, &b, 1.0, 2.0);
+        }
+        if let Some(oracle) = std::env::var_os("LUNA_SOLAR_TRACK_CPP") {
+            compare_track_with_cpp(Path::new(&oracle), backend, &path, &trial);
+        }
+    }
+    assert!(ran, "set LUNA_SOLAR_TRACK_OPM2 or DE441_BSP");
+}
+
+#[test]
+#[ignore = "requires the two-file OPM2 fixture in Taiyin's private bench"]
+fn nine_point_solar_search_crosses_opm2_files() {
+    let path = PathBuf::from(std::env::var_os("LUNA_SOLAR_TRACK_SPLIT_OPM2").unwrap());
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["emb.opm2", "sun.opm2", "moon-left.opm2", "moon-right.opm2"].map(|n| path.join(n)),
+        crate::JplRelease::De442,
+    )
+    .unwrap();
+    let seed = meeus_solar_seed(meeus_index(jd(2_460_409.26284))).unwrap();
+    track::ApparentTrack::fit(seed, |tt| track::full_pair(&mut eph, tt)).unwrap();
+    let window = EclipseWindow::inclusive(jd(2_460_408.5), jd(2_460_410.5));
+    let exact = track_events(&mut eph, window, GlobalSolarEvaluation::Exact, true);
+    let trial = track_events(&mut eph, window, GlobalSolarEvaluation::NinePoint, true);
+    assert_eq!(exact.len(), 1);
+    track_compare("Rust split-file event", &exact, &trial, 1.0, 2.0);
+}
+
+#[test]
+#[ignore = "requires the DE442 OPM2 bundle; optional C++ prefix oracle"]
+fn global_solar_prefix_matches_repeated_next_on_opm2() {
+    const COUNT: usize = 68;
+    let path = PathBuf::from(std::env::var_os("LUNA_SOLAR_TRACK_OPM2").unwrap());
+    let mut eph = Ephemeris::load_opm2_parts(
+        ["sun.opm2", "moon.opm2", "emb.opm2"].map(|name| path.join(name)),
+        crate::JplRelease::De442,
+    )
+    .unwrap();
+    let start = jd(2_451_544.5);
+    let end = jd(2_463_350.5);
+    let mut timings = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut rows = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for round in 0..9 {
+        for offset in 0..4 {
+            let i = (round + offset) % 4;
+            let begin = Instant::now();
+            let events = match i {
+                2 => eph
+                    .search_first_solar_eclipses_tt(start, end, COUNT)
+                    .unwrap(),
+                3 => eph
+                    .collect_first_solar_eclipses_tt(
+                        start,
+                        end,
+                        COUNT,
+                        GlobalSolarEvaluation::NinePoint,
+                    )
+                    .unwrap(),
+                _ => {
+                    let mut cursor = start;
+                    let mut result = Vec::with_capacity(COUNT);
+                    for _ in 0..COUNT {
+                        let horizon = cursor.add_seconds(370.0 * DAY).unwrap();
+                        let event = if i == 0 {
+                            eph.search_solar_eclipse_tt(cursor, horizon)
+                                .unwrap()
+                                .unwrap()
+                        } else {
+                            let window = EclipseWindow::for_direction(
+                                cursor,
+                                horizon,
+                                EclipseSearchDirection::Next,
+                            );
+                            track_events(&mut eph, window, GlobalSolarEvaluation::NinePoint, true)
+                                [0]
+                        };
+                        cursor = event.maximum.add_seconds(1.0).unwrap();
+                        result.push(event);
+                    }
+                    result
+                }
+            };
+            if round > 0 {
+                timings[i].push(begin.elapsed().as_secs_f64() * 1e3);
+            }
+            rows[i] = events;
+        }
+    }
+    assert!(rows.iter().all(|r| r.len() == COUNT));
+    assert_eq!(rows[0], rows[2], "default positions, contacts and geometry");
+    assert_eq!(
+        rows[1], rows[3],
+        "nine-point positions, contacts and geometry"
+    );
+
+    let a = rows[0][0];
+    let b = rows[0][1];
+    assert_eq!(
+        eph.search_first_solar_eclipses_tt(a.maximum, b.maximum, COUNT)
+            .unwrap(),
+        [b],
+    );
+    assert_eq!(
+        eph.search_first_solar_eclipses_tt(start, end, 1).unwrap(),
+        [a]
+    );
+    assert!(eph
+        .search_first_solar_eclipses_tt(start, end, 0)
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        eph.search_first_solar_eclipses_tt(end, start, 0),
+        Err(Error::InvalidSearchInterval)
+    ));
+
+    println!("68 eclipses, repeated default / repeated nine-point / prefix default / prefix nine-point (ms): {:?}",
+        timings.each_mut().map(|values| {
+            values.sort_by(f64::total_cmp);
+            (values[3] + values[4]) * 0.5
+        }),
+    );
+    if let Some(oracle) = std::env::var_os("LUNA_SOLAR_TRACK_CPP_PREFIX") {
+        compare_track_with_cpp(Path::new(&oracle), "opm2", &path, &rows[3]);
+    }
 }
 
 #[test]
