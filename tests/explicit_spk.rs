@@ -58,6 +58,89 @@ fn spk(path: &Path, big_endian: bool, start: f64, base: f64, frame: i32) {
     write_segment(path, big_endian, start, start + 20.0, frame, 2, &words);
 }
 
+fn spk_pair(path: &Path, start: f64, base: f64, target: i32, center: i32) {
+    spk(path, false, start, base, 1);
+    let mut data = fs::read(path).unwrap();
+    data[1064..1068].copy_from_slice(&target.to_le_bytes());
+    data[1068..1072].copy_from_slice(&center.to_le_bytes());
+    fs::write(path, data).unwrap();
+}
+
+#[test]
+fn direct_spk_uses_the_winning_segment_even_when_its_center_changes() {
+    let dir = FixtureDir::new();
+    let direct = dir.file("direct.bsp");
+    let parent = dir.file("parent.bsp");
+    let overlay = dir.file("overlay.bsp");
+    spk_pair(&direct, 0.0, 100.0, 4, 0);
+    spk_pair(&parent, 0.0, 800.0, 3, 0);
+    spk_pair(&overlay, 10.0, 200.0, 4, 3);
+    let mut eph =
+        Ephemeris::load_spk_parts([&direct, &parent, &overlay], JplRelease::De441).unwrap();
+    let before = eph.state(4, 0, 9.5).unwrap();
+    assert_eq!(before.position_km[0], 101.8);
+    assert_eq!(before.velocity_km_s[0], 0.4);
+    let direct_to_parent = eph.state(4, 3, 10.0).unwrap();
+    assert_eq!(direct_to_parent.position_km[0], 198.0);
+    assert_eq!(direct_to_parent.velocity_km_s[0], 0.4);
+    let reversed = eph.state(3, 4, 10.0).unwrap();
+    assert_eq!(reversed.position_km[0], -198.0);
+    assert_eq!(reversed.velocity_km_s[0], -0.4);
+    let to_root = eph.state(4, 0, 10.0).unwrap();
+    assert_eq!(to_root.position_km[0], 1006.0);
+    assert_eq!(to_root.velocity_km_s[0], 0.8);
+}
+
+#[test]
+fn direct_spk_does_not_hide_a_cycle_above_the_requested_center() {
+    let dir = FixtureDir::new();
+    let direct = dir.file("direct.bsp");
+    let parent = dir.file("parent.bsp");
+    let tail = dir.file("tail.bsp");
+    spk_pair(&direct, 0.0, 100.0, 4, 3);
+    spk_pair(&parent, 0.0, 200.0, 3, 2);
+    spk_pair(&tail, 0.0, 300.0, 2, 3);
+    let mut eph = Ephemeris::load_spk_parts([direct, parent, tail], JplRelease::De441).unwrap();
+    for (t, c) in [(4, 3), (3, 4)] {
+        assert!(matches!(
+            eph.state(t, c, 5.0),
+            Err(Error::InvalidSpk("center-of-motion cycle"))
+        ));
+    }
+}
+
+#[test]
+fn shared_center_spk_evaluates_both_winning_legs_and_checks_the_tail() {
+    let dir = FixtureDir::new();
+    let target = dir.file("target.bsp");
+    let observer = dir.file("observer.bsp");
+    let newer = dir.file("newer.bsp");
+    let tail = dir.file("tail.bsp");
+    let cycle = dir.file("cycle.bsp");
+    spk_pair(&target, 0.0, 100.0, 4, 3);
+    spk_pair(&observer, 0.0, 800.0, 399, 3);
+    spk_pair(&newer, 10.0, 200.0, 4, 3);
+    spk_pair(&tail, 15.0, 300.0, 3, 2);
+    spk_pair(&cycle, 15.0, 400.0, 2, 3);
+    let mut eph =
+        Ephemeris::load_spk_parts([target, observer, newer, tail, cycle], JplRelease::De441)
+            .unwrap();
+    for (et, expected) in [(5.0, -700.0), (10.0, -610.0)] {
+        let forward = eph.state(4, 399, et).unwrap();
+        let reverse = eph.state(399, 4, et).unwrap();
+        assert_eq!(forward.position_km[0], expected);
+        assert_eq!(reverse.position_km[0], -expected);
+        assert_eq!(forward.velocity_km_s, [0.0; 3]);
+        assert_eq!(reverse.velocity_km_s, [0.0; 3]);
+    }
+    for (t, c) in [(4, 399), (399, 4)] {
+        assert!(matches!(
+            eph.state(t, c, 15.0),
+            Err(Error::InvalidSpk("center-of-motion cycle"))
+        ));
+    }
+}
+
 fn write_segment(
     path: &Path,
     big_endian: bool,

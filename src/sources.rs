@@ -679,6 +679,55 @@ impl Group {
         Ok(selected)
     }
 
+    fn chain_step(
+        &self,
+        cache: &mut SelectionCache,
+        body: i32,
+        et: Epoch,
+        tdb: JulianDate,
+        known: &mut bool,
+    ) -> Result<Option<(i32, Leg, f64)>, Error> {
+        if body == 0 {
+            return Ok(None);
+        }
+        if let Some(leg) = self.select(cache, body, None, et, tdb, known)? {
+            return Ok(Some((leg.center(), leg, 1.0)));
+        }
+        // Without a covering Earth segment, derive Earth relative to the
+        // EMB from a geocentric Moon leg.
+        if body == 399 {
+            return Ok(self
+                .select(cache, 301, Some(399), et, tdb, known)?
+                .map(|moon| (3, moon, -1.0 / (1.0 + EARTH_MOON_MASS_RATIO))));
+        }
+        Ok(None)
+    }
+
+    fn check_shared_tail(
+        &self,
+        cache: &mut SelectionCache,
+        mut body: i32,
+        et: Epoch,
+        tdb: JulianDate,
+    ) -> Result<(), Error> {
+        // Both ordinary chains validate this tail before evaluating either
+        // leg. Walk it once, retaining ambiguity and cycle errors (Brent).
+        let (mut anchor, mut span, mut distance) = (body, 1_usize, 0);
+        while let Some((parent, _, _)) = self.chain_step(cache, body, et, tdb, &mut false)? {
+            body = parent;
+            distance += 1;
+            if body == anchor {
+                return Err(Error::InvalidSource("center-of-motion cycle"));
+            }
+            if distance == span {
+                anchor = body;
+                span = span.saturating_mul(2);
+                distance = 0;
+            }
+        }
+        Ok(())
+    }
+
     fn chain(
         &self,
         cache: &mut SelectionCache,
@@ -692,18 +741,7 @@ impl Group {
                 return Err(Error::InvalidSource("center-of-motion cycle"));
             }
             let mut known = false;
-            let mut next = if body == 0 {
-                None
-            } else {
-                self.select(cache, body, None, et, tdb, &mut known)?
-                    .map(|leg| (leg.center(), leg, 1.0))
-            };
-            if body == 399 && next.is_none() {
-                next = self
-                    .select(cache, 301, Some(399), et, tdb, &mut known)?
-                    .map(|moon| (3, moon, -1.0 / (1.0 + EARTH_MOON_MASS_RATIO)));
-            }
-            match next {
+            match self.chain_step(cache, body, et, tdb, &mut known)? {
                 Some((parent, leg, factor)) => {
                     chain.push((body, Some((leg, factor)), known));
                     body = parent;
@@ -713,6 +751,19 @@ impl Group {
                     return Ok(chain);
                 }
             }
+        }
+    }
+}
+
+fn accumulate_leg<const ACCEL: bool>(
+    out: &mut (State, [f64; 3]),
+    (state, acceleration): (State, [f64; 3]),
+    scale: f64,
+) {
+    out.0.accumulate(state, scale);
+    if ACCEL {
+        for (v, a) in out.1.iter_mut().zip(acceleration) {
+            *v += scale * a;
         }
     }
 }
@@ -733,20 +784,37 @@ pub(crate) fn state<const ACCEL: bool>(
     }
     // Stop at the requested center for a direct leg; its parent may not be
     // mounted (and is not needed to evaluate the relative state).
-    if target != 0 {
-        if let Some(leg) = group.select(cache, target, None, et, tdb, &mut false)? {
-            if leg.center() == center {
-                return leg.evaluate::<ACCEL>(&mut evaluation, et, tdb, velocity);
-            }
-        }
+    let target_leg = if target != 0 {
+        group.select(cache, target, None, et, tdb, &mut false)?
+    } else {
+        None
+    };
+    if let Some(leg) = target_leg.as_ref().filter(|leg| leg.center() == center) {
+        return leg.evaluate::<ACCEL>(&mut evaluation, et, tdb, velocity);
     }
-    if center != 0 {
-        if let Some(leg) = group.select(cache, center, None, et, tdb, &mut false)? {
-            if leg.center() == target {
-                let (s, a) = leg.evaluate::<ACCEL>(&mut evaluation, et, tdb, velocity)?;
-                out.0.accumulate(s, -1.0);
-                return Ok((out.0, a.map(|v| -v)));
+    let center_leg = if center != 0 {
+        group.select(cache, center, None, et, tdb, &mut false)?
+    } else {
+        None
+    };
+    if let Some(leg) = center_leg.as_ref().filter(|leg| leg.center() == target) {
+        let (s, a) = leg.evaluate::<ACCEL>(&mut evaluation, et, tdb, velocity)?;
+        out.0.accumulate(s, -1.0);
+        return Ok((out.0, a.map(|v| -v)));
+    }
+    // DE kernels store both Moon and Earth relative to the EMB. Their
+    // winning legs already meet there, so no chain vectors are needed.
+    if let (Some(a @ Leg::Spk(_, sa)), Some(b @ Leg::Spk(_, sb))) = (&target_leg, &center_leg) {
+        if sa.center == sb.center {
+            group.check_shared_tail(cache, sa.center, et, tdb)?;
+            for (leg, sign) in [(a, 1.0), (b, -1.0)] {
+                accumulate_leg::<ACCEL>(
+                    &mut out,
+                    leg.evaluate::<ACCEL>(&mut evaluation, et, tdb, velocity)?,
+                    sign,
+                );
             }
+            return Ok(out);
         }
     }
     // Resolve each body's orbit unambiguously before following its center.
@@ -756,15 +824,11 @@ pub(crate) fn state<const ACCEL: bool>(
         if let Some(j) = b.iter().position(|(other, _, _)| id == other) {
             for (chain, count, sign) in [(&a, i, 1.0), (&b, j, -1.0)] {
                 for (leg, factor) in chain[..count].iter().filter_map(|(_, leg, _)| leg.as_ref()) {
-                    let scale = sign * factor;
-                    let (s, acceleration) =
-                        leg.evaluate::<ACCEL>(&mut evaluation, et, tdb, velocity)?;
-                    out.0.accumulate(s, scale);
-                    if ACCEL {
-                        for (v, a) in out.1.iter_mut().zip(acceleration) {
-                            *v += scale * a;
-                        }
-                    }
+                    accumulate_leg::<ACCEL>(
+                        &mut out,
+                        leg.evaluate::<ACCEL>(&mut evaluation, et, tdb, velocity)?,
+                        sign * factor,
+                    );
                 }
             }
             return Ok(out);

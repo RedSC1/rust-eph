@@ -173,7 +173,7 @@ use std::io;
 use std::path::Path;
 
 use frames::OfDateRotations;
-use spk::{Kernel, Segment};
+use spk::{Kernel, RecordCache, Segment};
 use time::Epoch;
 
 /// JPL solution selected by the caller. A generic SPK header does not certify
@@ -642,24 +642,57 @@ impl Ephemeris {
             }
             Source::Spk(kernels) => kernels,
         };
-        let target_chain = Self::chain(kernels, target, et)?;
-        let center_chain = Self::chain(kernels, center, et)?;
+        // Select each body's winning segment before testing its center.
+        // Filtering by the requested center first would revive older segments.
+        let target_leg = Self::spk_leg(kernels, target, et);
+        let forward = target_leg
+            .as_ref()
+            .filter(|leg| leg.segment.center == center)
+            .map(|leg| (leg, center, 1.0));
+        let center_leg = if forward.is_none() {
+            Self::spk_leg(kernels, center, et)
+        } else {
+            None
+        };
+        let direct = forward.or_else(|| {
+            center_leg
+                .as_ref()
+                .filter(|leg| leg.segment.center == target)
+                .map(|leg| (leg, target, -1.0))
+        });
+        if let Some((leg, tail, sign)) = direct {
+            Self::check_spk_tail(kernels, tail, et)?;
+            let mut out = (State::default(), [0.0; 3]);
+            Self::accumulate_spk_leg::<ACCEL>(
+                kernels, leg, et, &mut self.spk_records, sign, &mut out,
+            )?;
+            return Ok(out);
+        }
+        // A shared immediate center is already the first intersection.
+        // Validate its tail just as the full chains would, then evaluate
+        // target first and observer second in the original cache/sign order.
+        if let (Some(a), Some(b)) = (&target_leg, &center_leg) {
+            if a.segment.center == b.segment.center {
+                Self::check_spk_tail(kernels, a.segment.center, et)?;
+                let mut out = (State::default(), [0.0; 3]);
+                for (leg, sign) in [(a, 1.0), (b, -1.0)] {
+                    Self::accumulate_spk_leg::<ACCEL>(
+                        kernels, leg, et, &mut self.spk_records, sign, &mut out,
+                    )?;
+                }
+                return Ok(out);
+            }
+        }
+        let target_chain = Self::chain(kernels, target, et, target_leg)?;
+        let center_chain = Self::chain(kernels, center, et, center_leg)?;
         let mut out = (State::default(), [0.0; 3]);
         for (i, (id, _)) in target_chain.iter().enumerate() {
             if let Some(j) = center_chain.iter().position(|(other, _)| id == other) {
                 for (chain, count, sign) in [(&target_chain, i, 1.0), (&center_chain, j, -1.0)] {
-                    for leg in chain[..count].iter().filter_map(|(_, leg)| *leg) {
-                        let (state, acc) = kernels[leg.kernel].evaluate::<ACCEL>(
-                            leg.segment,
-                            et,
-                            &mut self.spk_records,
+                    for leg in chain[..count].iter().filter_map(|(_, leg)| leg.as_ref()) {
+                        Self::accumulate_spk_leg::<ACCEL>(
+                            kernels, leg, et, &mut self.spk_records, sign, &mut out,
                         )?;
-                        out.0.accumulate(state, sign);
-                        if ACCEL {
-                            for (out, a) in out.1.iter_mut().zip(acc) {
-                                *out += a * sign;
-                            }
-                        }
                     }
                 }
                 return Ok(out);
@@ -679,26 +712,71 @@ impl Ephemeris {
         }
     }
 
+    fn accumulate_spk_leg<const ACCEL: bool>(
+        kernels: &[Kernel],
+        leg: &Leg,
+        et: Epoch,
+        records: &mut RecordCache,
+        sign: f64,
+        out: &mut (State, [f64; 3]),
+    ) -> Result<(), Error> {
+        let (state, acc) = kernels[leg.kernel].evaluate::<ACCEL>(leg.segment, et, records)?;
+        out.0.accumulate(state, sign);
+        if ACCEL {
+            for (out, a) in out.1.iter_mut().zip(acc) {
+                *out += a * sign;
+            }
+        }
+        Ok(())
+    }
+
+    fn spk_leg(kernels: &[Kernel], body: i32, et: Epoch) -> Option<Leg> {
+        if body == 0 {
+            return None;
+        }
+        kernels
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(kernel, spk)| spk.segment(body, et).map(|segment| Leg { kernel, segment }))
+    }
+
+    fn check_spk_tail(kernels: &[Kernel], mut body: i32, et: Epoch) -> Result<(), Error> {
+        // The old chain builder rejected cycles even beyond the requested
+        // center. Keep that check without building either chain (Brent).
+        let (mut anchor, mut span, mut distance) = (body, 1_usize, 0);
+        while let Some(leg) = Self::spk_leg(kernels, body, et) {
+            body = leg.segment.center;
+            distance += 1;
+            if body == anchor {
+                return Err(Error::InvalidSpk("center-of-motion cycle"));
+            }
+            if distance == span {
+                anchor = body;
+                span = span.saturating_mul(2);
+                distance = 0;
+            }
+        }
+        Ok(())
+    }
+
     fn chain(
         kernels: &[Kernel],
         mut body: i32,
         et: Epoch,
+        mut leg: Option<Leg>,
     ) -> Result<Vec<(i32, Option<Leg>)>, Error> {
         let mut chain = Vec::new();
         loop {
             if chain.iter().any(|(id, _)| *id == body) {
                 return Err(Error::InvalidSpk("center-of-motion cycle"));
             }
-            let leg = if body == 0 {
-                None
-            } else {
-                kernels.iter().enumerate().rev().find_map(|(kernel, spk)| {
-                    spk.segment(body, et).map(|segment| Leg { kernel, segment })
-                })
-            };
             chain.push((body, leg));
             match leg {
-                Some(leg) => body = leg.segment.center,
+                Some(current) => {
+                    body = current.segment.center;
+                    leg = Self::spk_leg(kernels, body, et);
+                }
                 None => return Ok(chain),
             }
         }

@@ -67,6 +67,49 @@ fn spk_bytes(target: i32, center: i32) -> Vec<u8> {
 }
 
 #[test]
+fn named_spk_shared_center_keeps_tail_errors() {
+    const GROUP: &str = "shared_spk_center";
+    let temp = Temp::new();
+    let mount = |name: &str, data| {
+        let path = temp.0.join(name);
+        fs::write(&path, data).unwrap();
+        load_with_options(path, FileType::Spk, LoadOptions { id: Some(GROUP) }).unwrap();
+    };
+    let earth = spk_bytes(399, 3);
+    let mut moon = spk_bytes(301, 3);
+    moon[3088..3096].copy_from_slice(&200.0_f64.to_le_bytes());
+    moon[3096..3104].copy_from_slice(&90.0_f64.to_le_bytes());
+    mount("earth.bsp", earth);
+    mount("moon.bsp", moon);
+    let mut eph = Ephemeris::from_source(GROUP).unwrap();
+    let t = jd(2_451_545.).add_seconds(10.).unwrap();
+    for (target, center, sign) in [(301, 399, 1.), (399, 301, -1.)] {
+        let s = eph.state_tdb_jd(target, center, t).unwrap();
+        assert_eq!(s.position_km, [120. * sign, 0., 0.]);
+        assert_eq!(s.velocity_km_s, [2. * sign, 0., 0.]);
+        assert_eq!(
+            eph.position_tdb_jd(target, center, t).unwrap(),
+            s.position_km
+        );
+    }
+
+    // A missing common parent is fine; an invalid continuation is not.
+    mount("emb.bsp", spk_bytes(3, 2));
+    mount("cycle.bsp", spk_bytes(2, 3));
+    eph.set_default(GROUP).unwrap();
+    assert!(matches!(
+        eph.state_tdb_jd(301, 399, t),
+        Err(Error::InvalidSource("center-of-motion cycle"))
+    ));
+    mount("ambiguous-emb.bsp", spk_bytes(3, 0));
+    eph.set_default(GROUP).unwrap();
+    assert!(matches!(
+        eph.state_tdb_jd(301, 399, t),
+        Err(Error::AmbiguousTarget(3))
+    ));
+}
+
+#[test]
 fn native_apparent_rate_works_without_an_earth_orbit_or_target_acceleration() {
     use crate::{body_id, ApparentFrame};
 

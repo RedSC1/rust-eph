@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use rust_eph::{Ephemeris, Error, JplRelease};
+use rust_eph::{load_with_options, Ephemeris, Error, FileType, JplRelease, LoadOptions};
 
 #[test]
 #[ignore = "needs the full DE441 BSP and a locally built Taiyin oracle"]
@@ -10,6 +10,9 @@ fn same_bsp_as_taiyin() {
     let bsp = std::env::var_os("DE441_BSP").expect("set DE441_BSP");
     let oracle = std::env::var_os("TAIYIN_ORACLE").expect("set TAIYIN_ORACLE");
     let mut luna = Ephemeris::load_spk(&bsp, JplRelease::De441).unwrap();
+    let group = "de441_bsp_oracle";
+    load_with_options(&bsp, FileType::Spk, LoadOptions { id: Some(group) }).unwrap();
+    let mut named = Ephemeris::from_source(group).unwrap();
     const START: f64 = -479_654_827_200.0;
     const SEAM: f64 = -960_120_000.0;
     const END: f64 = 479_387_937_600.0;
@@ -93,6 +96,17 @@ fn same_bsp_as_taiyin() {
         let state = luna
             .state(target, center, et)
             .unwrap_or_else(|e| panic!("{target} relative to {center} at {et}: {e}"));
+        let named_state = named
+            .state(target, center, et)
+            .unwrap_or_else(|e| panic!("named {target} relative to {center} at {et}: {e}"));
+        assert_eq!(
+            named_state.position_km, state.position_km,
+            "{target} relative to {center} at {et}"
+        );
+        assert_eq!(
+            named_state.velocity_km_s, state.velocity_km_s,
+            "{target} relative to {center} at {et}"
+        );
         let norm = |values: [f64; 3], offset: usize| {
             (0..3)
                 .map(|i| (values[i] - expected[offset + i]).powi(2))
