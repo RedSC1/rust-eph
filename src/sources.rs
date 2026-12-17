@@ -15,8 +15,8 @@ use crate::file_store::Access;
 use crate::time::TidalOverride;
 use crate::{
     opm2, semi_analytic, spk, EopTable, Ephemeris, Epoch, Error, JplRelease, JulianDate,
-    KeplerFile, LeapSeconds, NutationModel, PrecessionModel, Source, StarAstrometry, StarCatalog,
-    State,
+    KeplerFile, LeapSeconds, NutationModel, PrecessionModel, SmallBodyCatalog, Source,
+    StarAstrometry, StarCatalog, State,
 };
 
 const EARTH_MOON_MASS_RATIO: f64 = 81.300_568_221_497_22;
@@ -29,6 +29,7 @@ pub enum FileType {
     Tsc1,
     Tsf1,
     Tke1,
+    Tkc1,
 }
 
 impl FileType {
@@ -39,6 +40,7 @@ impl FileType {
             Self::Tsc1 => "tsc1",
             Self::Tsf1 => "tsf1",
             Self::Tke1 => "tke1",
+            Self::Tkc1 => "tkc1",
         }
     }
 }
@@ -79,6 +81,7 @@ enum Mount {
     Spk(Arc<spk::Kernel>),
     Orbit(Arc<Orbit>),
     Kepler(Arc<KeplerFile>),
+    KeplerCatalog(Arc<SmallBodyCatalog>),
     SemiAnalytic,
 }
 
@@ -105,6 +108,8 @@ impl Ephemeris {
         // so do not substitute a fitted orbit for the caller's evaluator.
         !group.mounts.iter().any(|mount| {
             matches!(mount, Mount::Orbit(orbit) if matches!(orbit.target, 3 | 10 | 301 | 399))
+                || matches!(mount, Mount::KeplerCatalog(catalog)
+                    if [3, 10, 301, 399].iter().any(|&id| catalog.get(id).is_ok()))
         })
     }
 }
@@ -288,6 +293,11 @@ fn mount_path(
         FileType::Opm2 if path.is_dir() => Mount::Package(Arc::new(Package::new(path, access)?)),
         FileType::Opm2 => Mount::Opm(Arc::new(opm2::File::open(&path, None, access)?)),
         FileType::Tke1 => Mount::Kepler(Arc::new(KeplerFile::load_tke1(path)?)),
+        FileType::Tkc1 => Mount::KeplerCatalog(Arc::new(match access {
+            Access::Read => SmallBodyCatalog::load_tkc1(path)?,
+            // mount_path's mapped callers must keep the files immutable.
+            Access::Mapped => unsafe { SmallBodyCatalog::load_tkc1_mapped(path)? },
+        })),
         FileType::Tsc1 | FileType::Tsf1 => {
             let catalog = Arc::new(if format == FileType::Tsf1 {
                 StarCatalog::load_tsf1(&path)?
@@ -522,6 +532,7 @@ enum Leg {
     Spk(Arc<spk::Kernel>, spk::Segment),
     Orbit(Arc<Orbit>),
     Kepler(Arc<KeplerFile>),
+    KeplerCatalog(Arc<SmallBodyCatalog>, i32, i32),
     SemiAnalytic(semi_analytic::Route),
 }
 
@@ -538,6 +549,7 @@ impl Leg {
             Self::Spk(_, s) => s.center,
             Self::Orbit(o) => o.center,
             Self::Kepler(f) => f.center,
+            Self::KeplerCatalog(_, _, center) => *center,
             Self::SemiAnalytic(route) => route.center(),
         }
     }
@@ -553,6 +565,7 @@ impl Leg {
             Self::Opm(f) => f.evaluate::<ACCEL>(tdb, caches.opm),
             Self::Spk(f, s) => f.evaluate::<ACCEL>(*s, et, caches.spk),
             Self::Kepler(f) => f.evaluate::<ACCEL>(tdb),
+            Self::KeplerCatalog(catalog, target, _) => catalog.get(*target)?.evaluate::<ACCEL>(tdb),
             // Selection, ambiguity and coverage checks still run first.
             Self::SemiAnalytic(semi_analytic::Route::Sun) => {
                 Ok(caches.sun.evaluate::<ACCEL>(tdb, velocity))
@@ -607,6 +620,8 @@ impl Group {
                         .all(|&id| matches!(d.kernel(cache, id), Ok(None))) => {}
                 Mount::Orbit(o) if !LEGS.contains(&o.target) => {}
                 Mount::Kepler(f) if !LEGS.contains(&f.target) => {}
+                Mount::KeplerCatalog(catalog)
+                    if LEGS.iter().all(|&id| catalog.get(id).is_err()) => {}
                 // Stay on the ordinary geometry path if a mount could
                 // change any of the light-time legs under this stencil.
                 _ => return false,
@@ -664,6 +679,15 @@ impl Group {
                     (f.target == target && center.is_none_or(|c| c == f.center) && f.covers(tdb))
                         .then(|| Leg::Kepler(f.clone()))
                 }
+                Mount::KeplerCatalog(catalog) => match catalog.get(target) {
+                    Ok(body) => {
+                        *known = true;
+                        (center.is_none_or(|c| c == body.center_id()) && body.covers(tdb))
+                            .then(|| Leg::KeplerCatalog(catalog.clone(), target, body.center_id()))
+                    }
+                    Err(Error::MissingTarget(_)) => None,
+                    Err(error) => return Err(error),
+                },
                 Mount::SemiAnalytic => semi_analytic::route(target).and_then(|route| {
                     *known = true;
                     (center.is_none_or(|c| c == route.center()) && route.covers(tdb))

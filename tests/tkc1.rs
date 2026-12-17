@@ -88,6 +88,48 @@ fn fixture(records: &[(f64, f64, f64)]) -> Vec<u8> {
 }
 
 #[test]
+fn tdb_coverage_can_be_open_on_either_side() {
+    for (start, end) in [
+        (f64::NEG_INFINITY, JD0 + 30.0),
+        (JD0, f64::INFINITY),
+        (f64::NEG_INFINITY, f64::INFINITY),
+    ] {
+        let mut bytes = fixture(&[(JD0, JD0 + 30.0, 2.0)]);
+        for (at, value) in [
+            (68, start),
+            (76, end),
+            (OBJECT + 16, start),
+            (OBJECT + 24, end),
+            (ELEMENTS, start),
+            (ELEMENTS + 8, end),
+        ] {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let catalog = SmallBodyCatalog::from_tkc1_bytes(bytes).unwrap();
+        let body = catalog.get(ID).unwrap();
+        assert_eq!(
+            body.coverage_tdb(),
+            (
+                start.is_finite().then(|| jd(0.0)),
+                end.is_finite().then(|| jd(30.0))
+            )
+        );
+        assert_eq!(body.state_tdb_jd(jd(-1000.0)).is_ok(), start.is_infinite());
+        assert_eq!(body.state_tdb_jd(jd(1000.0)).is_ok(), end.is_infinite());
+        assert!(body.state_tdb_jd(jd(10.0)).is_ok());
+    }
+
+    for invalid in [f64::NAN, f64::INFINITY] {
+        let mut bytes = fixture(&[(JD0, JD0 + 30.0, 2.0)]);
+        bytes[68..76].copy_from_slice(&invalid.to_le_bytes());
+        assert!(matches!(
+            SmallBodyCatalog::from_tkc1_bytes(bytes),
+            Err(Error::InvalidTkc1(_))
+        ));
+    }
+}
+
+#[test]
 fn explicit_aliases_and_elliptic_state() {
     let input = fixture(&[(0.0, 30.0, 2.0)]);
     let catalog = SmallBodyCatalog::from_tkc1_bytes(input).unwrap();
@@ -99,7 +141,7 @@ fn explicit_aliases_and_elliptic_state() {
     assert_eq!(body.display_name(), "Ceres");
     assert_eq!(body.sbdb_spkid(), 20_000_001);
     assert_eq!(body.number(), Some(1));
-    assert_eq!(body.coverage_tdb(), (jd(0.0), jd(30.0)));
+    assert_eq!(body.coverage_tdb(), (Some(jd(0.0)), Some(jd(30.0))));
     let (state, acceleration) = body.state_with_acceleration_tdb_jd(jd(10.0)).unwrap();
     assert_eq!(
         state,

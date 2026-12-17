@@ -11,6 +11,10 @@ keywords = ["astronomy", "ephemeris", "jpl", "spk", "eclipse"]
 categories = ["science"]
 publish = false
 
+[[example]]
+name = "hamburg_neely"
+test = true
+
 [features]
 default = ["analytic-satellites"]
 analytic-satellites = []

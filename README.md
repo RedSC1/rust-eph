@@ -401,10 +401,13 @@ let state = ceres.state_tdb_jd(tdb)?;
 println!("relative to {}: {:?} km", ceres.center_id(), state.position_km);
 ```
 
-TKC1 is explicit and separate from `Ephemeris`: the catalog does not change
-SPK/OPM2 selection, and missing targets, uncovered epochs and gaps never fall
-back to another source. RustEph does not bundle the files; the Taiyin repository
-provides three catalogs under `data/kepler/sbdb/`.
+Opening a standalone `SmallBodyCatalog` does not modify any `Ephemeris`.
+Alternatively, mount the whole catalog once with
+`load_with_options(path, FileType::Tkc1, LoadOptions { id: Some("chart") })`
+in the same source group as the chosen ephemeris. Then the normal state and
+apparent-position methods can select a catalog target by ID. If two mounts
+provide the same covering route, resolution reports ambiguity. The Taiyin
+repository provides JPL small-body catalogs under `data/kepler/sbdb/`.
 
 `find()` and `get()` borrow a record from the catalog. Keep that record around
 if you will query it at multiple epochs; there is no separate per-object cache.
@@ -418,6 +421,9 @@ elliptic osculating elements with the same two-body model as Taiyin; it does
 not include perturbations, light time or aberration. `state_tdb_jd` returns
 km and km/s, and `state_with_acceleration_tdb_jd` also returns km/s². The
 Taiyin target ID returned by `target_id()` can differ from `sbdb_spkid()`.
+`coverage_tdb()` returns optional start and end dates; `None` denotes an
+unbounded endpoint and does not imply that the source for the orbit's center
+or the observer covers that date.
 
 For an apparent place, pass the catalog object to
 `eph.small_body_apparent_tt(ceres, tt, ApparentFrame::TrueEquatorOfDate)`.
@@ -461,6 +467,10 @@ with `load_with_options(path, FileType::Tke1, LoadOptions { id: Some("my-source"
 under the ID of a source that supplies the required center and observer states.
 TKE1 does not implicitly discover files, replace an existing mount, or supply
 an alternate orbit outside its declared coverage.
+
+The [Hamburg hypothetical-planet example](examples/hamburg_neely/README.md)
+provides one optional TKC1 catalog for all eight Neely orbits. They represent
+astrological constructs and are never mounted automatically.
 
 ## TT, UT1 and geocentric apparent position
 

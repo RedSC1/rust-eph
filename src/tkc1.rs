@@ -4,6 +4,7 @@ mod orbit;
 mod tke1;
 pub use tke1::KeplerFile;
 
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::path::Path;
 
@@ -38,7 +39,7 @@ pub struct CatalogSmallBody<'a> {
     display_name: &'a str,
     sbdb_spkid: u64,
     number: u32,
-    coverage: (JulianDate, JulianDate),
+    coverage: Coverage,
     elements: &'a [u8],
 }
 
@@ -238,10 +239,10 @@ impl CatalogSmallBody<'_> {
         (self.number != 0).then_some(self.number)
     }
 
-    /// The object's declared bounds, in TDB. Gaps between element intervals
-    /// inside these bounds still return `Error::OutOfCoverage`.
-    pub fn coverage_tdb(&self) -> (JulianDate, JulianDate) {
-        self.coverage
+    /// Declared TDB bounds; `None` means that end is open. Gaps between
+    /// element intervals still return `Error::OutOfCoverage`.
+    pub fn coverage_tdb(&self) -> (Option<JulianDate>, Option<JulianDate>) {
+        (self.coverage.start, self.coverage.end)
     }
 
     /// Geometric position (km) and velocity (km/s) at a split TDB Julian date.
@@ -257,9 +258,19 @@ impl CatalogSmallBody<'_> {
         self.evaluate::<true>(tdb)
     }
 
-    fn evaluate<const ACCEL: bool>(&self, tdb: JulianDate) -> Result<(State, [f64; 3]), Error> {
-        let (start, end) = self.coverage;
-        if tdb < start || tdb > end {
+    pub(crate) fn evaluate<const ACCEL: bool>(
+        &self,
+        tdb: JulianDate,
+    ) -> Result<(State, [f64; 3]), Error> {
+        Elements::parse(self.element_at(tdb)?)?.evaluate::<ACCEL>(tdb)
+    }
+
+    pub(crate) fn covers(&self, tdb: JulianDate) -> bool {
+        self.element_at(tdb).is_ok()
+    }
+
+    fn element_at(&self, tdb: JulianDate) -> Result<&[u8], Error> {
+        if !self.coverage.contains(tdb) {
             return Err(Error::OutOfCoverage(self.target_id));
         }
         let mut selected = None;
@@ -267,24 +278,49 @@ impl CatalogSmallBody<'_> {
             let window = span(f64_at(row, 0), f64_at(row, 8))?;
             // C++ sorts by start then end and takes the first covering row.
             // On an identical window keep the first record from the file.
-            if window.0 <= tdb && tdb <= window.1 && selected.is_none_or(|(best, _)| window < best)
-            {
+            if window.contains(tdb) && selected.is_none_or(|(best, _)| window.before(best)) {
                 selected = Some((window, row));
             }
         }
-        let (_, row) = selected.ok_or(Error::OutOfCoverage(self.target_id))?;
-        Elements::parse(row)?.evaluate::<ACCEL>(tdb)
+        selected
+            .map(|(_, row)| row)
+            .ok_or(Error::OutOfCoverage(self.target_id))
     }
 }
 
-fn span(start: f64, end: f64) -> Result<(JulianDate, JulianDate), Error> {
+#[derive(Clone, Copy, Debug)]
+struct Coverage {
+    start: Option<JulianDate>,
+    end: Option<JulianDate>,
+}
+
+impl Coverage {
+    fn contains(self, jd: JulianDate) -> bool {
+        self.start.is_none_or(|start| start <= jd) && self.end.is_none_or(|end| jd <= end)
+    }
+
+    fn before(self, rhs: Self) -> bool {
+        // Open right endpoints sort after finite endpoints.
+        (self.start, self.end.is_none(), self.end) < (rhs.start, rhs.end.is_none(), rhs.end)
+    }
+}
+
+fn span(start: f64, end: f64) -> Result<Coverage, Error> {
     let invalid = || Error::InvalidTkc1("invalid coverage interval");
-    let start = JulianDate::from_jd(start).map_err(|_| invalid())?;
-    let end = JulianDate::from_jd(end).map_err(|_| invalid())?;
-    if start >= end {
+    if !matches!(start.partial_cmp(&end), Some(Ordering::Less)) {
         return Err(invalid());
     }
-    Ok((start, end))
+    let bound = |jd, open| -> Result<_, Error> {
+        if jd == open {
+            Ok(None)
+        } else {
+            Ok(Some(JulianDate::from_jd(jd).map_err(|_| invalid())?))
+        }
+    };
+    Ok(Coverage {
+        start: bound(start, f64::NEG_INFINITY)?,
+        end: bound(end, f64::INFINITY)?,
+    })
 }
 
 fn lower_bound(mut hi: usize, before: impl Fn(usize) -> bool) -> usize {

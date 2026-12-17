@@ -62,7 +62,10 @@ impl Elements {
     ) -> Result<(State, [f64; 3]), Error> {
         let (day, fraction) = tdb.parts();
         let (epoch_day, epoch_fraction) = self.epoch.parts();
-        let dt = (day - epoch_day) as f64 + (fraction - epoch_fraction);
+        let dt = day
+            .checked_sub(epoch_day)
+            .map_or_else(|| day as f64 - epoch_day as f64, |days| days as f64)
+            + (fraction - epoch_fraction);
         let n = (self.mu / (self.a * self.a * self.a)).sqrt();
         let mean = normalize_angle(self.mean + n * dt);
         let eccentric = eccentric_anomaly(mean, self.e)?;
