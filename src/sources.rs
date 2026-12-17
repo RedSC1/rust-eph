@@ -14,8 +14,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 use crate::file_store::Access;
 use crate::time::TidalOverride;
 use crate::{
-    opm2, spk, EopTable, Ephemeris, Epoch, Error, JplRelease, JulianDate, KeplerFile, LeapSeconds,
-    NutationModel, PrecessionModel, Source, StarAstrometry, StarCatalog, State,
+    opm2, semi_analytic, spk, EopTable, Ephemeris, Epoch, Error, JplRelease, JulianDate,
+    KeplerFile, LeapSeconds, NutationModel, PrecessionModel, Source, StarAstrometry, StarCatalog,
+    State,
 };
 
 const EARTH_MOON_MASS_RATIO: f64 = 81.300_568_221_497_22;
@@ -78,6 +79,7 @@ enum Mount {
     Spk(Arc<spk::Kernel>),
     Orbit(Arc<Orbit>),
     Kepler(Arc<KeplerFile>),
+    SemiAnalytic,
 }
 
 #[derive(Clone, Default)]
@@ -171,6 +173,38 @@ fn check_id(id: &str) -> Result<(), Error> {
 fn register(id: &str, mount: Mount) -> Result<(), Error> {
     let mut registry = registry().write().map_err(|_| poisoned())?;
     Arc::make_mut(registry.entry(id)).mounts.push(mount);
+    Ok(())
+}
+
+/// Mount Taiyin's built-in heliocentric Mercury, Venus, Mars, Jupiter,
+/// Saturn, Uranus, Neptune, Earth–Moon and Pluto system-barycenter series,
+/// physical Earth/Sun, Moon/Earth, and Sun/SSB in a named source.
+///
+/// No files are opened. Coverage is JD TDB -470455 through 5373545,
+/// inclusive for the base models. With the default `analytic-satellites`
+/// feature, Mars, Jupiter, Neptune and Pluto also have physical-center and
+/// satellite routes, each over its own shorter model interval.
+/// This is not a fallback: overlapping orbits follow the normal ambiguity rules.
+/// A newly created group uses the DE441 historical tidal profile; adding
+/// this mount to an existing group leaves its profile unchanged.
+pub fn register_semi_analytic(id: &str) -> Result<(), Error> {
+    check_id(id)?;
+    let mut registry = registry().write().map_err(|_| poisoned())?;
+    let fresh = !registry.groups.contains_key(id);
+    let group = Arc::make_mut(registry.entry(id));
+    if group
+        .mounts
+        .iter()
+        .any(|m| matches!(m, Mount::SemiAnalytic))
+    {
+        return Err(Error::InvalidSource(
+            "semi-analytical ephemeris is already mounted in this source",
+        ));
+    }
+    if fresh {
+        group.tidal_acceleration = JplRelease::De441.tidal_profile();
+    }
+    group.mounts.push(Mount::SemiAnalytic);
     Ok(())
 }
 
@@ -413,8 +447,11 @@ impl Ephemeris {
         state::<false>(
             &group,
             &mut self.mounted_files,
-            &mut self.opm_segments,
-            &mut self.spk_records,
+            EvaluationCaches {
+                opm: &mut self.opm_segments,
+                spk: &mut self.spk_records,
+                sun: &mut self.sun_cache,
+            },
             target,
             center,
             Epoch::from_split_jd(tdb),
@@ -451,8 +488,11 @@ impl Ephemeris {
             return state::<false>(
                 group,
                 &mut self.mounted_files,
-                &mut self.opm_segments,
-                &mut self.spk_records,
+                EvaluationCaches {
+                    opm: &mut self.opm_segments,
+                    spk: &mut self.spk_records,
+                    sun: &mut self.sun_cache,
+                },
                 target,
                 center,
                 Epoch::from_split_jd(tdb),
@@ -482,6 +522,13 @@ enum Leg {
     Spk(Arc<spk::Kernel>, spk::Segment),
     Orbit(Arc<Orbit>),
     Kepler(Arc<KeplerFile>),
+    SemiAnalytic(semi_analytic::Route),
+}
+
+pub(crate) struct EvaluationCaches<'a> {
+    pub opm: &'a mut opm2::SegmentCache,
+    pub spk: &'a mut spk::RecordCache,
+    pub sun: &'a mut semi_analytic::SunCache,
 }
 
 impl Leg {
@@ -491,21 +538,26 @@ impl Leg {
             Self::Spk(_, s) => s.center,
             Self::Orbit(o) => o.center,
             Self::Kepler(f) => f.center,
+            Self::SemiAnalytic(route) => route.center(),
         }
     }
 
     fn evaluate<const ACCEL: bool>(
         &self,
-        opm: &mut opm2::SegmentCache,
-        spk: &mut spk::RecordCache,
+        caches: &mut EvaluationCaches<'_>,
         et: Epoch,
         tdb: JulianDate,
         velocity: bool,
     ) -> Result<(State, [f64; 3]), Error> {
         match self {
-            Self::Opm(f) => f.evaluate::<ACCEL>(tdb, opm),
-            Self::Spk(f, s) => f.evaluate::<ACCEL>(*s, et, spk),
+            Self::Opm(f) => f.evaluate::<ACCEL>(tdb, caches.opm),
+            Self::Spk(f, s) => f.evaluate::<ACCEL>(*s, et, caches.spk),
             Self::Kepler(f) => f.evaluate::<ACCEL>(tdb),
+            // Selection, ambiguity and coverage checks still run first.
+            Self::SemiAnalytic(semi_analytic::Route::Sun) => {
+                Ok(caches.sun.evaluate::<ACCEL>(tdb, velocity))
+            }
+            Self::SemiAnalytic(model) => Ok(model.evaluate::<ACCEL>(tdb, velocity)),
             Self::Orbit(o) => {
                 if ACCEL {
                     return Err(Error::CustomOrbitNeedsAcceleration(o.target));
@@ -612,6 +664,11 @@ impl Group {
                     (f.target == target && center.is_none_or(|c| c == f.center) && f.covers(tdb))
                         .then(|| Leg::Kepler(f.clone()))
                 }
+                Mount::SemiAnalytic => semi_analytic::route(target).and_then(|route| {
+                    *known = true;
+                    (center.is_none_or(|c| c == route.center()) && route.covers(tdb))
+                        .then_some(Leg::SemiAnalytic(route))
+                }),
             };
             if let Some(leg) = found {
                 if selected.replace(leg).is_some() {
@@ -663,8 +720,7 @@ impl Group {
 pub(crate) fn state<const ACCEL: bool>(
     group: &Group,
     cache: &mut SelectionCache,
-    opm: &mut opm2::SegmentCache,
-    spk: &mut spk::RecordCache,
+    mut evaluation: EvaluationCaches<'_>,
     target: i32,
     center: i32,
     et: Epoch,
@@ -680,14 +736,14 @@ pub(crate) fn state<const ACCEL: bool>(
     if target != 0 {
         if let Some(leg) = group.select(cache, target, None, et, tdb, &mut false)? {
             if leg.center() == center {
-                return leg.evaluate::<ACCEL>(opm, spk, et, tdb, velocity);
+                return leg.evaluate::<ACCEL>(&mut evaluation, et, tdb, velocity);
             }
         }
     }
     if center != 0 {
         if let Some(leg) = group.select(cache, center, None, et, tdb, &mut false)? {
             if leg.center() == target {
-                let (s, a) = leg.evaluate::<ACCEL>(opm, spk, et, tdb, velocity)?;
+                let (s, a) = leg.evaluate::<ACCEL>(&mut evaluation, et, tdb, velocity)?;
                 out.0.accumulate(s, -1.0);
                 return Ok((out.0, a.map(|v| -v)));
             }
@@ -701,7 +757,8 @@ pub(crate) fn state<const ACCEL: bool>(
             for (chain, count, sign) in [(&a, i, 1.0), (&b, j, -1.0)] {
                 for (leg, factor) in chain[..count].iter().filter_map(|(_, leg, _)| leg.as_ref()) {
                     let scale = sign * factor;
-                    let (s, acceleration) = leg.evaluate::<ACCEL>(opm, spk, et, tdb, velocity)?;
+                    let (s, acceleration) =
+                        leg.evaluate::<ACCEL>(&mut evaluation, et, tdb, velocity)?;
                     out.0.accumulate(s, scale);
                     if ACCEL {
                         for (v, a) in out.1.iter_mut().zip(acceleration) {

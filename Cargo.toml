@@ -2,7 +2,18 @@
 name = "rust-eph"
 version = "0.1.0"
 edition = "2021"
+description = "Rust ephemeris engine for JPL SPK and OPM2 files, apparent positions, and astronomical events."
+repository = "https://github.com/RedSC1/rust-eph"
+documentation = "https://github.com/RedSC1/rust-eph#readme"
+readme = "README.md"
+license = "Apache-2.0 AND BSD-3-Clause AND etalab-2.0 AND MIT"
+keywords = ["astronomy", "ephemeris", "jpl", "spk", "eclipse"]
+categories = ["science"]
 publish = false
+
+[features]
+default = ["analytic-satellites"]
+analytic-satellites = []
 
 [dependencies]
 memmap2 = "0.9.11"

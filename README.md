@@ -3,7 +3,17 @@
 A standalone Rust library for JPL DE441/DE442 ephemerides and astronomical
 events. It reads explicit SPK or OPM2 files and calculates apparent positions,
 rise and set, eclipses, lunar occultations, and planetary transits. It does
-not bundle ephemeris data. Native file mapping uses `memmap2`.
+not bundle JPL kernels or OPM2 files. A built-in semi-analytical source is
+available by explicit selection. Native file mapping uses `memmap2`.
+
+## License
+
+The RustEph and Taiyin portions use Apache-2.0 ([license text](TAIYIN-LICENSE)).
+ERFA-derived portions retain their three-clause BSD terms and attribution
+([ERFA license](ERFA-LICENSE)). The planetary tables retain the applicable
+[Etalab Open Licence 2.0](https://www.data.gouv.fr/pages/legal/licences/etalab-2-0)
+terms. See [NOTICE](NOTICE.md) for the separate attribution and licensing
+scope of the folded ELP-derived data.
 
 ## Quick start: one source for planets, stars, and eclipses
 
@@ -127,6 +137,132 @@ There is no directory discovery, SPK fallback or automatic physical-center
 substitution. Earth is reconstructed from the supplied EMB and geocentric Moon
 when a direct Earth entry is absent, as in the Taiyin major-body OPM2 products.
 Gzip-wrapped OPM2 files must be decompressed before loading.
+
+## Built-in semi-analytical source
+
+Use this source for heliocentric geometric or geocentric apparent positions
+and velocities without downloading an ephemeris file:
+
+```rust
+use rust_eph::{body_id, register_semi_analytic, ApparentCorrections, ApparentFrame, Ephemeris, JulianDate};
+
+register_semi_analytic("planets")?;
+let mut eph = Ephemeris::from_source("planets")?;
+let tdb = JulianDate::from_parts(2_451_545, 0.0)?;
+let mars = eph.state_tdb_jd(body_id::MARS_BARYCENTER, body_id::SUN, tdb)?;
+println!("{:?} km; {:?} km/s", mars.position_km, mars.velocity_km_s);
+let tt = JulianDate::from_parts(2_451_545, 0.0)?;
+let apparent = eph.apparent_kinematics_tt(
+    body_id::MARS_BARYCENTER, tt, ApparentFrame::TrueEclipticOfDate,
+    ApparentCorrections::default(),
+)?;
+println!("{:?} km; {:?} km/s", apparent.position_km, apparent.velocity_km_s);
+# Ok::<(), rust_eph::Error>(())
+```
+
+This source provides the nine planetary **system barycenters** relative to
+the Sun, including the Earth–Moon barycenter (`body_id::EMB`, 3) and the
+Pluto system barycenter (`body_id::PLUTO_BARYCENTER`, 9). It also provides
+physical Earth/Sun, Moon/Earth, and Sun/SSB, all in ICRF/J2000 axes. Inclusive
+JD TDB coverage is −470455 to 5373545 (approximately −6000 to +10000).
+Requests outside coverage fail. Earth/Sun uses the finished Earth series; it does not
+reconstruct the geocenter from a separate lunar state at runtime.
+
+Sun/SSB uses Taiyin's mass-weighted planetary-system sum with its compact
+interior, long-range exterior, and ten-year C² joins. EMB combines Taiyin's
+Earth and Moon states by mass. The Pluto system uses the existing composite
+series, with its high-precision interior spanning approximately 1600–2200.
+The apparent-place pipeline uses the resulting states for light time, solar
+deflection and aberration; reception and all required emission epochs must be covered.
+Each `Ephemeris` keeps four recent exact TDB entries for the built-in Sun/SSB
+state. This cache is separate from file selection and the SPK/OPM2 caches.
+Calculation methods require exclusive access (`&mut self`); use one
+instance per concurrent worker.
+
+The Moon uses Taiyin's folded, DE441-calibrated lunar series, not the
+original ELP tables or their reference code.
+Mount non-overlapping supplemental data under the same ID if needed; use a
+separate source ID for a complete JPL solution. Simultaneous routes for
+the same target are ambiguous, not an implicit fallback. Registering a
+new group selects the DE441 historical tidal preset; existing groups keep
+their configured preset.
+
+#### Built-in satellites and physical planet centers
+
+The default `analytic-satellites` Cargo feature adds Taiyin's 12 compact
+satellite orbits and four physical-center corrections to the same named
+source. Query them by `body_id` with `state_tdb_jd` as usual. For example,
+`state_tdb_jd(body_id::CHARON, body_id::PLUTO, tdb)` returns Charon relative
+to the physical center (999); `state_tdb_jd(body_id::PLUTO, body_id::PLUTO_BARYCENTER, tdb)`
+returns that center relative to the system barycenter (9).
+
+| System | Built-in satellites | Model |
+| --- | --- | --- |
+| Mars | Phobos, Deimos | MAR099 residual fits |
+| Jupiter | Io, Europa, Ganymede, Callisto | Compact L1.2 |
+| Neptune | Triton | NEP098 residual fit |
+| Pluto | Charon, Nix, Hydra, Kerberos, Styx | PLU060 residual and Poisson fits |
+
+Each satellite keeps its original C++ model interval. A physical-center
+correction requires the intersection of its satellites' intervals. The
+Jupiter and Neptune corrections only include the moons listed above. An
+out-of-range request errors; it does not substitute a system barycenter or
+switch sources. These compact models are not substitutes for precision
+satellite SPKs.
+
+For a size-sensitive build (such as a lite WebAssembly frontend), depend on
+`rust-eph` with `default-features = false` or build with
+`--no-default-features`. This leaves out the satellite evaluators and tables,
+not the planetary barycenters or Earth's Moon. The opt-out only controls what
+is compiled in; it does not select a source or provide a browser loader.
+
+To reproduce satellite parity against a locally built Taiyin:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/satellite_analytic_oracle.cpp \
+  "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rusteph-satellite-oracle
+RUSTEPH_SATELLITE_ANALYTIC_ORACLE=/tmp/rusteph-satellite-oracle \
+  cargo test --release --lib same_taiyin_satellites_and_primary_corrections -- --ignored --nocapture
+```
+
+#### Semi-analytic accuracy
+
+These are heliocentric geometric errors versus the original DE441 BSP,
+sampled at 401 epochs over 1600–2200 and 1,201 over the full range. They
+are RMS values, not worst-case bounds or apparent-position errors.
+
+| Target | 1600–2200 (km / arcsec) | Full coverage (km / arcsec) |
+| --- | ---: | ---: |
+| Mercury | 6.05 / 0.0216 | 25.37 / 0.0891 |
+| Venus | 10.49 / 0.0193 | 94.99 / 0.1797 |
+| Earth (physical center) | 15.40 / 0.0212 | 97.67 / 0.1335 |
+| Earth–Moon barycenter | 15.40 / 0.0212 | 97.67 / 0.1335 |
+| Mars | 40.55 / 0.0364 | 398.53 / 0.3585 |
+| Jupiter | 79.80 / 0.0209 | 773.38 / 0.2005 |
+| Saturn | 91.68 / 0.0132 | 2383.72 / 0.3150 |
+| Uranus | 373.02 / 0.0254 | 14431.59 / 1.0142 |
+| Neptune | 793.72 / 0.0347 | 6114.83 / 0.2592 |
+| Pluto system barycenter | 743.93 / 0.0189 | 791411.77 / 25.5634 |
+
+The following RMS errors use **geocentric apparent** positions and velocities
+in the true ecliptic of date, against the same pipeline using the DE441 BSP.
+The grids contain 401 modern and 2,401 full-range stratified epochs per body.
+Here velocity means the Cartesian vector difference in the stated axes.
+
+| Target | 1600–2200 (arcsec / m/s) | Full coverage (arcsec / m/s) |
+| --- | ---: | ---: |
+| Sun | 0.01950 / 0.00788 | 0.13691 / 0.06813 |
+| Mercury | 0.02283 / 0.01555 | 0.14622 / 0.09175 |
+| Venus | 0.03718 / 0.01025 | 0.23445 / 0.08457 |
+| Mars | 0.05626 / 0.01222 | 0.46766 / 0.09727 |
+| Jupiter | 0.02170 / 0.00968 | 0.20641 / 0.07563 |
+| Saturn | 0.01340 / 0.00989 | 0.32322 / 0.08904 |
+| Uranus | 0.02519 / 0.01979 | 1.00473 / 0.15293 |
+| Neptune | 0.03406 / 0.06290 | 0.25517 / 0.12525 |
+| Moon | 0.12997 / 0.00156 | 1.20608 / 0.00614 |
+
+These are agreement with DE441, not observational accuracy. Use an explicit
+SPK or OPM2 source when the compact series are not precise enough.
 
 ## Shared named ephemeris sources
 
@@ -2117,6 +2253,18 @@ the ΔT policy, or apply observed EOP corrections.
 GitHub Actions runs the self-contained `cargo test --locked` suite on Linux,
 macOS and Windows. The external data and C++ oracles are opt-in and are not
 downloaded by that workflow.
+
+To compare the built-in series, internal Pluto/Sun joins and state derivatives
+against the original C++ implementation, and apparent positions against DE441:
+
+```sh
+c++ -std=c++11 -O2 -I "$TAIYIN_SRC/include" tests/semi_analytic_oracle.cpp \
+    "$TAIYIN_BUILD/libtaiyin_ephemeris.a" -o /tmp/rusteph-semi-analytic
+DE441_BSP=/path/to/de441.bsp RUSTEPH_SEMI_ANALYTIC_ORACLE=/tmp/rusteph-semi-analytic \
+    cargo test --release --locked --lib matches_taiyin_and_measures_against_de441 -- --ignored --nocapture
+DE441_BSP=/path/to/de441.bsp \
+    cargo test --release --locked --test semi_analytic_de441 -- --ignored --nocapture
+```
 
 To verify explicit position options, stellar velocity, advanced sidereal
 output, and the complete eclipse map product using Taiyin's public APIs:

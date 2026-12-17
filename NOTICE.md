@@ -54,6 +54,68 @@ standard algorithms are adapted from ERFA v2.0.1 (NumFOCUS Foundation);
 see `ERFA-LICENSE`. ERFA is linked only by the optional external oracle,
 not the Rust runtime.
 
+## Built-in semi-analytical series
+
+The Rust evaluator ports the standalone heliocentric planetary routes of
+[Taiyin Ephemeris](https://github.com/RedSC1/taiyin-ephemeris)
+under Apache-2.0. Its implementation, term selection and DE441 calibration
+are Taiyin contributions. The transformed planetary tables retain the
+applicable data terms of the Space Service of the Paris Observatory
+(SE-OP), [Licence Ouverte / Open Licence 2.0](https://www.data.gouv.fr/pages/legal/licences/etalab-2-0);
+see [SE-OP's data terms](https://seop.obspm.fr/en/terms/).
+
+- Mercury, Venus, the physical Earth and Mars use the official IMCCE
+  [VSOP2013 solutions](https://ftp.imcce.fr/pub/ephem/planets/vsop2013/solution/)
+  (VSOP2013p1 through p4). Jupiter through Neptune use the official
+  [TOP2013 L/B/R table](https://ftp.imcce.fr/pub/ephem/planets/top2013/).
+  The upstream listings date these inputs to 2013-06-12.
+- The runtime transcribes the frozen Taiyin
+  `src/internal/long_range_lbr_coefficients.inc` (SHA-256
+  `4f8b9e28ad8b5cbcef41b37bc3803b2f75382bc09f7b9b8d09362139d9143066`)
+  with `tools/import_semi_analytic.py`. That artifact identifies
+  taiyin-lite revision `98cb7a07db154dd779815699af7b8ee4dca8674a`. The
+  original IMCCE files and the JPL DE441 calibration kernel are not bundled.
+  Sun/SSB uses Taiyin's mass-weighted planetary models and the NAIF DE440
+  GMs. The interior uses Taiyin's compact planetary coefficients from
+  `src/legacy/compact_primary_coefficients.inc` (SHA-256
+  `5c888a0e55fa1a8dc10fa41d6cc64ac0a6881a5efe68af815c3e5e4c459b1942`).
+  No legacy lunar evaluator or coefficient table is imported.
+
+The physical-Earth table incorporates a lunar offset at generation time.
+The separate runtime Moon table contains Taiyin's 1,241 folded terms and
+763 shared phases, calibrated to DE441 from ELP/MPP02. ELP is the work of
+Michelle Chapront-Touzé and Jean Chapront. ELP/MPP02 is by Jean Chapront
+and Gérard Francou, incorporating P. Bidart's MPP01 perturbations
+([paper](https://doi.org/10.1051/0004-6361:20030529)). The frozen Taiyin
+source is `src/internal/long_range_lunar_elp_coefficients.inc` (SHA-256
+`b31db9f914c0a1a9e8a8f640ec45541e55f76b80b813776b61698e529ec26351`).
+
+Only the finished runtime series is transcribed. The six original ELP/MPP02
+input tables, upstream implementation and documentation are not included.
+Apache-2.0 covers the maintainers' original implementation and original
+contributions to the fitted series. It is not a grant for upstream
+coefficients or rights in derived material that belong to upstream authors.
+As in Taiyin, upstream redistribution terms for ELP-derived data have not
+been confirmed. Retain the attribution when using the data.
+
+### Built-in satellite series
+
+`tools/import_satellite_series.py` transcribes the shipped Taiyin fits to
+MAR099 (Phobos and Deimos), PLU060 (Pluto's five moons), and NEP098 (Triton).
+It pins the Taiyin runtime artifacts by SHA-256 and records the original
+generator input hashes in the generated source. No original SPK files are
+included.
+
+The compact Galilean-moon L1.2 coefficients come from Taiyin's adapted
+[Astronomy Engine](https://github.com/cosinekitty/astronomy) subset,
+copyright 2019–2025 Don Cross, under MIT. See `ASTRONOMY-ENGINE-LICENSE`.
+The underlying L1.2 theory is by Duriez, Lainey, and Vienne.
+
+```sh
+python3 tools/import_semi_analytic.py /path/to/taiyin-ephemeris src/semi_analytic
+```
+
+
 The built-in house geometries and model-aware sidereal time were adapted from
 Taiyin's `src/astrology/house_systems.cpp` and `src/earth_rotation.cpp` under
 the same Apache-2.0 terms. Luna uses strict errors instead of the Taiyin cusp

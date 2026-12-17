@@ -1,4 +1,4 @@
-//! Geometric and apparent positions from explicitly supplied SPK or OPM2 data.
+//! Geometric and apparent ephemerides from explicitly selected sources.
 
 mod angular_events;
 mod apparent;
@@ -28,6 +28,7 @@ mod orbital;
 mod phenomena;
 mod planetary_events;
 mod rise_set;
+mod semi_analytic;
 mod sidereal;
 mod sidereal_terms;
 mod solar_eclipse;
@@ -119,8 +120,8 @@ pub use solar_transit::{
 };
 pub use sources::{
     central_difference, load, load_mapped, load_with_options, register_orbit,
-    register_tidal_acceleration, set_source_tidal_acceleration, EphemerisOptions, FileType,
-    LoadOptions,
+    register_semi_analytic, register_tidal_acceleration, set_source_tidal_acceleration,
+    EphemerisOptions, FileType, LoadOptions,
 };
 pub use stars::{CatalogStar, StarAstrometry, StarCatalog, StarMotionOptions, StarTarget};
 pub use time::{
@@ -438,6 +439,8 @@ impl From<io::Error> for Error {
 
 /// An explicitly configured ephemeris. It does not discover files or retry a
 /// failed ephemeris evaluation with another source. UTC estimation is opt-in.
+/// Calculations take exclusive access to this instance and its local caches.
+/// For parallel calculations, use separate instances.
 pub struct Ephemeris {
     release: JplRelease,
     source: Source,
@@ -452,6 +455,7 @@ pub struct Ephemeris {
     opm_segments: opm2::SegmentCache,
     spk_records: spk::RecordCache,
     mounted_files: sources::SelectionCache,
+    sun_cache: semi_analytic::SunCache,
 }
 
 enum Source {
@@ -523,6 +527,7 @@ impl Ephemeris {
             opm_segments: Default::default(),
             spk_records: Default::default(),
             mounted_files: Default::default(),
+            sun_cache: Default::default(),
         }
     }
 
@@ -580,8 +585,11 @@ impl Ephemeris {
             Source::Named(group) => sources::state::<false>(
                 group,
                 &mut self.mounted_files,
-                &mut self.opm_segments,
-                &mut self.spk_records,
+                sources::EvaluationCaches {
+                    opm: &mut self.opm_segments,
+                    spk: &mut self.spk_records,
+                    sun: &mut self.sun_cache,
+                },
                 target,
                 center,
                 Epoch::from_split_jd(tdb),
@@ -620,8 +628,11 @@ impl Ephemeris {
                 return sources::state::<ACCEL>(
                     group,
                     &mut self.mounted_files,
-                    &mut self.opm_segments,
-                    &mut self.spk_records,
+                    sources::EvaluationCaches {
+                        opm: &mut self.opm_segments,
+                        spk: &mut self.spk_records,
+                        sun: &mut self.sun_cache,
+                    },
                     target,
                     center,
                     et,
