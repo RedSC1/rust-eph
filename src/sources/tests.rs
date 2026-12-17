@@ -194,9 +194,29 @@ fn directory_resolution_uses_real_coverage_at_a_nominal_bucket_cut() {
 
 #[test]
 fn installed_opc_index_resolves_paths_and_prefers_the_new_file_at_a_cut() {
+    check_indexed_cut("test_indexed_cut", "next-part.opm2", false, |data| data);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn installed_opc_index_accepts_gzip_next_to_a_mapped_plain_file() {
+    check_indexed_cut(
+        "test_indexed_gzip_cut",
+        "next-part.opm2.gz",
+        true,
+        |data| opm2::gzip::tests::encode(&data),
+    );
+}
+
+fn check_indexed_cut(
+    name: &str,
+    second_path: &str,
+    mapped: bool,
+    wrap: impl FnOnce(Vec<u8>) -> Vec<u8>,
+) {
     let temp = Temp::new();
     let origin = 2_451_545.0;
-    let names = ["original-name.opm2", "next-part.opm2"];
+    let names = ["original-name.opm2", second_path];
     fs::write(
         temp.0.join(names[0]),
         orbit_bytes(origin, 0, 10, 0, [20, 40]),
@@ -204,7 +224,7 @@ fn installed_opc_index_resolves_paths_and_prefers_the_new_file_at_a_cut() {
     .unwrap();
     fs::write(
         temp.0.join(names[1]),
-        orbit_bytes(origin, 2, 10, 0, [60, 80]),
+        wrap(orbit_bytes(origin, 2, 10, 0, [60, 80])),
     )
     .unwrap();
 
@@ -231,16 +251,14 @@ fn installed_opc_index_resolves_paths_and_prefers_the_new_file_at_a_cut() {
     let length = index.len() as u64 - strings;
     index[32..40].copy_from_slice(&length.to_le_bytes());
     fs::write(temp.0.join("index.opc"), index).unwrap();
-    load_with_options(
-        &temp.0,
-        FileType::Opm2,
-        LoadOptions {
-            id: Some("test_indexed_cut"),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut eph = Ephemeris::from_source("test_indexed_cut").unwrap();
+    let options = LoadOptions { id: Some(name) };
+    if mapped {
+        // Both test inputs remain immutable until the ephemeris is dropped.
+        unsafe { load_mapped(&temp.0, FileType::Opm2, options) }.unwrap();
+    } else {
+        load_with_options(&temp.0, FileType::Opm2, options).unwrap();
+    }
+    let mut eph = Ephemeris::from_source(name).unwrap();
     let cut = jd(origin + 2.);
     for (time, x) in [
         (cut.add_seconds(-0.000001).unwrap(), 20.),

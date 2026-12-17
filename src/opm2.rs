@@ -8,6 +8,9 @@ use std::sync::Arc;
 use crate::file_store::{next_file_id, Access, Backing};
 use crate::{Error, JplRelease, JulianDate, State};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod gzip;
+
 const DAY: f64 = 86_400.0;
 const BOUNDARY_TOLERANCE_DAYS: f64 = 1e-9;
 const GRID_MISMATCH: &str = "declared coverage does not match segment grid";
@@ -313,6 +316,10 @@ pub(crate) struct File {
 
 impl File {
     pub fn open(path: &Path, release: Option<JplRelease>, access: Access) -> Result<Self, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if path.extension().is_some_and(|ext| ext == "gz") {
+            return Self::parse_image(Image::Bytes(gzip::open(path)?), release);
+        }
         let backing = Backing::open(path, access)?;
         let image = if backing.mapping().is_some() {
             Image::Mapped(backing)

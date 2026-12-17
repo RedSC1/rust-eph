@@ -136,7 +136,13 @@ covering file wins for overlapping data from the same solution.
 There is no directory discovery, SPK fallback or automatic physical-center
 substitution. Earth is reconstructed from the supplied EMB and geocentric Moon
 when a direct Earth entry is absent, as in the Taiyin major-body OPM2 products.
-Gzip-wrapped OPM2 files must be decompressed before loading.
+On native builds, `Ephemeris::load_opm2`, `load_opm2_parts` and named OPM2
+mounts also accept a `.opm2.gz` path. An indexed package can list that path
+explicitly in `index.opc`; name-based unindexed lookup still looks for
+`.opm2`. A gzip file is decoded into an owned buffer once per file open
+(up to 256 MiB uncompressed per file). Plain OPM2 still uses its existing
+read or mmap path. For larger files, decompress to disk first and open the
+plain OPM2. This does not add a WebAssembly loader.
 
 ## Built-in semi-analytical source
 
