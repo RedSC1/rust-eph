@@ -9,8 +9,8 @@ numerical ephemerides. RustEph implements the astronomical algorithms of
 Taiyin Ephemeris independently in Rust, without a C++ runtime or an
 automatic ephemeris fallback.
 
-**0.1.0 is in development.** See the [API and verification guide](docs/api-guide.md)
-and [changelog](CHANGELOG.md).
+**0.1.0 is in development.** See the [API and verification guide](docs/api-guide.md),
+[changelog](CHANGELOG.md) and [roadmap](ROADMAP.md).
 
 ## Highlights
 
