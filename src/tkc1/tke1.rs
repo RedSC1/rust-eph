@@ -176,6 +176,13 @@ impl KeplerFile {
         &self,
         tdb: JulianDate,
     ) -> Result<(State, [f64; 3]), Error> {
+        self.evaluate_components::<true, ACCEL>(tdb)
+    }
+
+    pub(crate) fn evaluate_components<const VELOCITY: bool, const ACCEL: bool>(
+        &self,
+        tdb: JulianDate,
+    ) -> Result<(State, [f64; 3]), Error> {
         if !self.covers(tdb) {
             return Err(Error::OutOfCoverage(self.target));
         }
@@ -185,6 +192,6 @@ impl KeplerFile {
             .find(|s| tdb <= s.end)
             .ok_or(Error::OutOfCoverage(self.target))?
             .orbit
-            .evaluate::<ACCEL>(tdb)
+            .evaluate_components::<VELOCITY, ACCEL>(tdb)
     }
 }

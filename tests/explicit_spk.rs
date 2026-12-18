@@ -3,7 +3,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rust_eph::{Ephemeris, Error, JplRelease, State};
+use rust_eph::{Ephemeris, Error, JplRelease, JulianDate, State};
+
+fn check_position_at(eph: &mut Ephemeris, target: i32, center: i32, t: JulianDate) -> State {
+    let state = eph.state_tdb_jd(target, center, t).unwrap();
+    assert_eq!(
+        eph.position_tdb_jd(target, center, t).unwrap(),
+        state.position_km
+    );
+    state
+}
 
 struct FixtureDir(PathBuf);
 
@@ -89,6 +98,14 @@ fn direct_spk_uses_the_winning_segment_even_when_its_center_changes() {
     let to_root = eph.state(4, 0, 10.0).unwrap();
     assert_eq!(to_root.position_km[0], 1006.0);
     assert_eq!(to_root.velocity_km_s[0], 0.8);
+    for seconds in [9.5, 10.0, 10.5] {
+        let t = JulianDate::from_parts(2451545, 0.0)
+            .unwrap()
+            .add_seconds(seconds)
+            .unwrap();
+        check_position_at(&mut eph, 4, 0, t);
+        check_position_at(&mut eph, 0, 4, t);
+    }
 }
 
 #[test]
@@ -132,6 +149,12 @@ fn shared_center_spk_evaluates_both_winning_legs_and_checks_the_tail() {
         assert_eq!(reverse.position_km[0], -expected);
         assert_eq!(forward.velocity_km_s, [0.0; 3]);
         assert_eq!(reverse.velocity_km_s, [0.0; 3]);
+        let t = JulianDate::from_parts(2451545, 0.0)
+            .unwrap()
+            .add_seconds(et)
+            .unwrap();
+        check_position_at(&mut eph, 4, 399, t);
+        check_position_at(&mut eph, 399, 4, t);
     }
     for (t, c) in [(4, 399), (399, 4)] {
         assert!(matches!(
@@ -223,6 +246,11 @@ fn type3_uses_stored_velocity_on_both_sides_of_the_record_boundary() {
             let state = eph.state(4, 0, et).unwrap();
             assert_eq!(state.position_km[0], pos);
             assert_eq!(state.velocity_km_s[0], speed);
+            let t = JulianDate::from_parts(2451545, 0.0)
+                .unwrap()
+                .add_seconds(et)
+                .unwrap();
+            check_position_at(&mut eph, 4, 0, t);
         }
     }
 }
@@ -258,7 +286,7 @@ fn type20_reads_axis_midpoints_and_scales_with_a_split_start() {
         );
         let mut eph = Ephemeris::load_spk(path, JplRelease::De441).unwrap();
         let midpoint = start.add_seconds(0.5 * span).unwrap();
-        let state = eph.state_tdb_jd(4, 0, midpoint).unwrap();
+        let state = check_position_at(&mut eph, 4, 0, midpoint);
         assert!((state.position_km[0] - 100_000.0).abs() < 1e-9);
         assert!((state.position_km[1] - 20_000.0).abs() < 1e-9);
         assert!((state.position_km[2] - 300_000.0).abs() < 1e-9);
@@ -266,8 +294,7 @@ fn type20_reads_axis_midpoints_and_scales_with_a_split_start() {
             assert!((v - expected * 1000.0 / span).abs() < 1e-14);
         }
         let sample = |eph: &mut Ephemeris, seconds| {
-            eph.state_tdb_jd(4, 0, start.add_seconds(seconds).unwrap())
-                .unwrap()
+            check_position_at(eph, 4, 0, start.add_seconds(seconds).unwrap())
         };
         assert!(sample(&mut eph, span - 1e-6).position_km[0] < 120_000.0);
         assert!(sample(&mut eph, span).position_km[0] > 180_000.0);
@@ -314,6 +341,11 @@ fn type21_epoch_tags_are_inclusive_and_do_not_overrun_the_last_directory_block()
             let state = eph.state(4, 0, et).unwrap();
             assert_eq!(state.position_km[0], pos);
             assert_eq!(state.velocity_km_s[0], speed);
+            let t = JulianDate::from_parts(2451545, 0.0)
+                .unwrap()
+                .add_seconds(et)
+                .unwrap();
+            check_position_at(&mut eph, 4, 0, t);
         }
         let end = count as f64 * 10.0;
         assert_eq!(
@@ -343,9 +375,7 @@ fn type21_split_epoch_distinguishes_both_sides_of_a_remote_tag() {
     let et = start + 100.0 * step;
     assert_eq!(et - 1e-6, et + 1e-6); // scalar ET cannot distinguish these times
     let point = |eph: &mut Ephemeris, seconds| {
-        eph.state_tdb_jd(4, 0, tag.add_seconds(seconds).unwrap())
-            .unwrap()
-            .position_km[0]
+        check_position_at(eph, 4, 0, tag.add_seconds(seconds).unwrap()).position_km[0]
     };
     assert!((point(&mut eph, -1e-6) - 100_000.0).abs() < 1e-5);
     assert_eq!(point(&mut eph, 0.0), 100_000.0);

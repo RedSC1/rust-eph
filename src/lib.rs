@@ -612,12 +612,31 @@ impl Ephemeris {
         center: i32,
         et: Epoch,
     ) -> Result<(State, [f64; 3]), Error> {
+        self.state_at_epoch_components::<true, ACCEL>(target, center, et)
+    }
+
+    fn position_at_epoch(
+        &mut self,
+        target: i32,
+        center: i32,
+        et: Epoch,
+    ) -> Result<[f64; 3], Error> {
+        self.state_at_epoch_components::<false, false>(target, center, et)
+            .map(|s| s.0.position_km)
+    }
+
+    fn state_at_epoch_components<const VELOCITY: bool, const ACCEL: bool>(
+        &mut self,
+        target: i32,
+        center: i32,
+        et: Epoch,
+    ) -> Result<(State, [f64; 3]), Error> {
         if target == center {
             return Ok((State::default(), [0.0; 3]));
         }
         let kernels = match &mut self.source {
             Source::Opm2(opm) => {
-                return opm.state_cached::<ACCEL>(
+                return opm.state_cached_components::<VELOCITY, ACCEL>(
                     target,
                     center,
                     et.split_jd()?,
@@ -637,7 +656,7 @@ impl Ephemeris {
                     center,
                     et,
                     et.split_jd()?,
-                    true,
+                    VELOCITY,
                 )
             }
             Source::Spk(kernels) => kernels,
@@ -663,8 +682,13 @@ impl Ephemeris {
         if let Some((leg, tail, sign)) = direct {
             Self::check_spk_tail(kernels, tail, et)?;
             let mut out = (State::default(), [0.0; 3]);
-            Self::accumulate_spk_leg::<ACCEL>(
-                kernels, leg, et, &mut self.spk_records, sign, &mut out,
+            Self::accumulate_spk_leg::<VELOCITY, ACCEL>(
+                kernels,
+                leg,
+                et,
+                &mut self.spk_records,
+                sign,
+                &mut out,
             )?;
             return Ok(out);
         }
@@ -676,8 +700,13 @@ impl Ephemeris {
                 Self::check_spk_tail(kernels, a.segment.center, et)?;
                 let mut out = (State::default(), [0.0; 3]);
                 for (leg, sign) in [(a, 1.0), (b, -1.0)] {
-                    Self::accumulate_spk_leg::<ACCEL>(
-                        kernels, leg, et, &mut self.spk_records, sign, &mut out,
+                    Self::accumulate_spk_leg::<VELOCITY, ACCEL>(
+                        kernels,
+                        leg,
+                        et,
+                        &mut self.spk_records,
+                        sign,
+                        &mut out,
                     )?;
                 }
                 return Ok(out);
@@ -690,8 +719,13 @@ impl Ephemeris {
             if let Some(j) = center_chain.iter().position(|(other, _)| id == other) {
                 for (chain, count, sign) in [(&target_chain, i, 1.0), (&center_chain, j, -1.0)] {
                     for leg in chain[..count].iter().filter_map(|(_, leg)| leg.as_ref()) {
-                        Self::accumulate_spk_leg::<ACCEL>(
-                            kernels, leg, et, &mut self.spk_records, sign, &mut out,
+                        Self::accumulate_spk_leg::<VELOCITY, ACCEL>(
+                            kernels,
+                            leg,
+                            et,
+                            &mut self.spk_records,
+                            sign,
+                            &mut out,
                         )?;
                     }
                 }
@@ -712,7 +746,7 @@ impl Ephemeris {
         }
     }
 
-    fn accumulate_spk_leg<const ACCEL: bool>(
+    fn accumulate_spk_leg<const VELOCITY: bool, const ACCEL: bool>(
         kernels: &[Kernel],
         leg: &Leg,
         et: Epoch,
@@ -720,7 +754,8 @@ impl Ephemeris {
         sign: f64,
         out: &mut (State, [f64; 3]),
     ) -> Result<(), Error> {
-        let (state, acc) = kernels[leg.kernel].evaluate::<ACCEL>(leg.segment, et, records)?;
+        let (state, acc) =
+            kernels[leg.kernel].evaluate_components::<VELOCITY, ACCEL>(leg.segment, et, records)?;
         out.0.accumulate(state, sign);
         if ACCEL {
             for (out, a) in out.1.iter_mut().zip(acc) {

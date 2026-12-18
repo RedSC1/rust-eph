@@ -249,7 +249,7 @@ impl Ephemeris {
         let target_now = if target == SUN {
             obs.sun.position
         } else {
-            self.state_at_epoch(target, SSB, obs.reception)?.position_km
+            self.position_at_epoch(target, SSB, obs.reception)?
         };
         let from_sun = obs.motion.difference(obs.sun);
         let (position, p, distance, delay) = self.astrometric_direction(

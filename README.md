@@ -225,6 +225,51 @@ DE442_BSP=/path/to/de442.bsp DE442_OPM2_BUNDLE=/path/to/de442-full \
 
 ## Performance
 
+### Native comparison on Arch Linux
+
+Intel Core i7-4785T, one CPU core, GCC 16.2.1 and Rust 1.96.0 release
+builds. RustEph and Taiyin C++ use the same DE441 v2 OPM2 shard; Swiss
+Ephemeris 2.10.03 and 3.00.01 use their own DE441 SE1 and SE3 data. Each
+measurement is the median of seven warm rounds, excluding initialization
+and file loading. Swiss uses its ordinary per-body calls at the same epoch;
+the batch rows use RustEph's and Taiyin's same-epoch batch interfaces.
+
+| Workload | RustEph | Taiyin C++ | Swiss 2.10.03 | Swiss 3.00.01 |
+| --- | ---: | ---: | ---: | ---: |
+| Sun apparent position + velocity, sequential (µs) | 13.27 | 19.13 | 12.50 | 15.09 |
+| Sun apparent position + velocity, spread over 30 years (µs) | 25.46 | 19.94 | 26.76 | 31.19 |
+| Random single-body apparent state, 1900–2000 (µs) | 36.87 | 36.07 | 30.94 | 35.78 |
+| 10-body geometric ICRF chart, batch (µs/chart) | 7.88 | 22.97 | 7.05 | 9.11 |
+| 10-body astrometric ICRF chart, batch (µs/chart) | 26.90 | 80.70 | 27.67 | 43.88 |
+| 10-body apparent ICRF chart, batch (µs/chart) | 29.87 | 85.70 | 30.05 | 46.21 |
+| 10-body apparent chart, individual calls (µs/chart) | 55.03 | 119.51 | 50.08 | 59.94 |
+| 10-body apparent chart, batch (µs/chart) | 40.26 | 94.30 | 50.08 | 59.94 |
+| 10-body apparent chart, spread over 30 years, batch (µs/chart) | 65.06 | 99.40 | 82.60 | 96.65 |
+| 10-body apparent chart, random epochs, batch (µs/chart) | 77.79 | 121.58 | 96.58 | 110.23 |
+| Consecutive global solar eclipses, 68 events (ms/event) | 0.443 | 0.626 | 1.462 | 1.908 |
+| Consecutive global lunar eclipses, 69 events (ms/event) | 0.253 | 0.470 | 0.851 | 1.172 |
+| Next local solar eclipse, Dallas, 30 queries (ms/query) | 2.881 | 4.692 | 5.676 | 9.157 |
+
+Position workloads include velocity, using each engine's native models.
+All four engines agreed on the global eclipse classifications. Local eclipse
+visibility conventions differ near sunset; these timings compare native
+workloads, not identical output conventions. Taiyin C++ also provides general
+source routing and automatic fallback, while RustEph requires explicit sources.
+These measurements reflect those design choices, not a universal speed ranking.
+
+The [comparison driver](examples/compare_performance.rs) can be run against
+the same `shard-025-jd-2382295` from the
+[DE441 v2 data release](https://github.com/RedSC1/taiyin-ephemeris/releases/tag/opm2-de441-full-v2):
+
+```sh
+cargo run --release --locked --example compare_performance -- /path/to/shard-025-jd-2382295
+```
+
+For the full timings, other engines' drivers and numerical verification,
+see the [native comparison notes](https://github.com/RedSC1/taiyin-ephemeris/tree/main/benchmark/native_comparison).
+
+### BSP, OPM2 and built-in series on Apple M5
+
 Native release build on an Apple M5 (arm64, Rust 1.95.0), with
 the same original DE442 BSP and DE442 OPM2 dataset. Position benchmarks
 use 2,048 different epochs at 15-minute intervals from J2000, including
@@ -242,8 +287,8 @@ of seven warm rounds, excluding initialization and file loading.
 | Global solar eclipse, average per event (68 events) | 65.094 | 84.923 | — |
 | Global lunar eclipse, average per event (69 events) | 27.483 | 40.801 | — |
 
-These are single-machine throughput measurements, not performance
-guarantees or a comparison against different libraries. In particular,
+These earlier single-machine throughput measurements compare data backends,
+not different libraries or CPU architectures. In particular,
 the direct state and full apparent-position paths have different
 computational costs; the built-in series trade compact distribution
 for trigonometric evaluation work.

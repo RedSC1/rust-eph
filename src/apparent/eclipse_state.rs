@@ -122,14 +122,14 @@ impl Ephemeris {
         let reception = tdb_from_tt(tt, self.tdb_model);
         let mut observer = self.state_at_epoch(EARTH, SSB, reception)?;
         observer.accumulate(offset, 1.0);
-        let sun = self.state_at_epoch(SUN, SSB, reception)?.position_km;
+        let sun = self.position_at_epoch(SUN, SSB, reception)?;
         let from_sun = sub(observer.position_km, sun);
         let mut pair = [[0.0; 3]; 2];
         for (v, target) in pair.iter_mut().zip(ECLIPSE_TARGETS) {
             let target_pos = if target == SUN {
                 sun
             } else {
-                self.state_at_epoch(target, SSB, reception)?.position_km
+                self.position_at_epoch(target, SSB, reception)?
             };
             let (source, p, distance, _) = self.astrometric_direction(
                 target,
@@ -168,16 +168,16 @@ impl Ephemeris {
             unit_rate(from_sun.position_km, from_sun.velocity_km_s)?;
         let mut out = [sun; 2];
         for (state, target) in out.iter_mut().zip(ECLIPSE_TARGETS) {
-            let body = if target == SUN {
-                sun
+            let target_now = if target == SUN {
+                sun.position_km
             } else {
-                self.state_at_epoch(target, SSB, reception)?
+                self.position_at_epoch(target, SSB, reception)?
             };
             let (position, p, distance, delay) = self.astrometric_direction(
                 target,
                 reception,
                 earth.position_km,
-                sub(body.position_km, earth.position_km),
+                sub(target_now, earth.position_km),
             )?;
             let emitted_velocity = self
                 .state_at_epoch(target, SSB, reception.shifted(-delay))?

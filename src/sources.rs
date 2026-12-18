@@ -94,6 +94,12 @@ pub(crate) struct Group {
 }
 
 impl Group {
+    pub(super) fn has_custom_orbits(&self) -> bool {
+        self.mounts
+            .iter()
+            .any(|mount| matches!(mount, Mount::Orbit(_)))
+    }
+
     pub(super) fn tidal_acceleration(&self) -> Option<f64> {
         self.tidal_acceleration
     }
@@ -494,6 +500,21 @@ impl Ephemeris {
         center: i32,
         tdb: JulianDate,
     ) -> Result<[f64; 3], Error> {
+        if target == center {
+            return Ok([0.0; 3]);
+        }
+        // Keep the exact caller-provided split date for OPM2, just as in
+        // state_tdb_jd; converting through ET can lose a final fraction bit.
+        if let Source::Opm2(opm) = &self.source {
+            return opm
+                .state_cached_components::<false, false>(
+                    target,
+                    center,
+                    tdb,
+                    &mut self.opm_segments,
+                )
+                .map(|s| s.0.position_km);
+        }
         if let Source::Named(group) = &self.source {
             return state::<false>(
                 group,
@@ -511,8 +532,7 @@ impl Ephemeris {
             )
             .map(|s| s.0.position_km);
         }
-        self.state_tdb_jd(target, center, tdb)
-            .map(|s| s.position_km)
+        self.position_at_epoch(target, center, Epoch::from_split_jd(tdb))
     }
 }
 
@@ -562,10 +582,35 @@ impl Leg {
         velocity: bool,
     ) -> Result<(State, [f64; 3]), Error> {
         match self {
-            Self::Opm(f) => f.evaluate::<ACCEL>(tdb, caches.opm),
-            Self::Spk(f, s) => f.evaluate::<ACCEL>(*s, et, caches.spk),
-            Self::Kepler(f) => f.evaluate::<ACCEL>(tdb),
-            Self::KeplerCatalog(catalog, target, _) => catalog.get(*target)?.evaluate::<ACCEL>(tdb),
+            Self::Opm(f) => {
+                if velocity || ACCEL {
+                    f.evaluate::<ACCEL>(tdb, caches.opm)
+                } else {
+                    f.evaluate_components::<false, false>(tdb, caches.opm)
+                }
+            }
+            Self::Spk(f, s) => {
+                if velocity || ACCEL {
+                    f.evaluate::<ACCEL>(*s, et, caches.spk)
+                } else {
+                    f.evaluate_components::<false, false>(*s, et, caches.spk)
+                }
+            }
+            Self::Kepler(f) => {
+                if velocity || ACCEL {
+                    f.evaluate::<ACCEL>(tdb)
+                } else {
+                    f.evaluate_components::<false, false>(tdb)
+                }
+            }
+            Self::KeplerCatalog(catalog, target, _) => {
+                let body = catalog.get(*target)?;
+                if velocity || ACCEL {
+                    body.evaluate::<ACCEL>(tdb)
+                } else {
+                    body.evaluate_components::<false, false>(tdb)
+                }
+            }
             // Selection, ambiguity and coverage checks still run first.
             Self::SemiAnalytic(semi_analytic::Route::Sun) => {
                 Ok(caches.sun.evaluate::<ACCEL>(tdb, velocity))

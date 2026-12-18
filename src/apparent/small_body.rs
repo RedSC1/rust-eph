@@ -90,18 +90,19 @@ impl Ephemeris {
             false,
             PositionMode::default(),
             None,
+            None,
             |eph, et| {
-                let relative = body.state_tdb_jd(et.split_jd()?)?.position_km;
+                let relative = body
+                    .evaluate_components::<false, false>(et.split_jd()?)?
+                    .0
+                    .position_km;
                 let center = body.center_id();
                 if center == SSB {
                     return Ok(relative);
                 }
                 // The center follows the body to the retarded epoch. Adding a
                 // reception-time Sun before iterating would change the solution.
-                Ok(add(
-                    relative,
-                    eph.state_at_epoch(center, SSB, et)?.position_km,
-                ))
+                Ok(add(relative, eph.position_at_epoch(center, SSB, et)?))
             },
         )
     }

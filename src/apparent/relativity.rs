@@ -505,6 +505,7 @@ impl Ephemeris {
             tdb_from_tt(tt, self.tdb_model),
             offset,
             options,
+            None,
         )
     }
 
@@ -515,13 +516,14 @@ impl Ephemeris {
         reception: Epoch,
         offset: Option<(State, Vector)>,
         options: PositionOptions<'_>,
+        mut shared: Option<&mut super::batch::BatchReception>,
     ) -> Result<(Motion, f64), Error> {
         let PositionOptions { mode, corrections } = options;
         validate_body_position_observer(target, observer_id, mode, corrections)?;
         let (mut observer, mut observer_acceleration) = if ACCEL || mode.aberration() {
-            self.state_at_epoch_with_derivatives::<true>(observer_id, SSB, reception)?
+            self.reception_state::<true>(observer_id, reception, &mut shared)?
         } else {
-            self.state_at_epoch_with_derivatives::<false>(observer_id, SSB, reception)?
+            self.reception_state::<false>(observer_id, reception, &mut shared)?
         };
         if let Some((offset, acceleration)) = offset {
             observer.accumulate(offset, 1.0);
@@ -540,14 +542,14 @@ impl Ephemeris {
                     .iter()
                     .any(|d| d.body_id == SUN && d.schwarzschild_radius_km > 0.0))
         {
-            let (sun, a) = self.state_at_epoch_with_derivatives::<ACCEL>(SUN, SSB, reception)?;
+            let (sun, a) = self.reception_state::<ACCEL>(SUN, reception, &mut shared)?;
             Some(Motion::from_state(sun, a))
         } else {
             None
         };
         let target_now = match sun.filter(|_| target == SUN) {
             Some(sun) => sun.position,
-            None => self.state_at_epoch(target, SSB, reception)?.position_km,
+            None => self.position_at_epoch(target, SSB, reception)?,
         };
         let (source, delay) = if mode.shapiro(corrections) {
             let light = self.solve_multi_shapiro(
@@ -556,7 +558,7 @@ impl Ephemeris {
                 reception,
                 observer.position,
                 target_now,
-                |eph, epoch| Ok(eph.state_at_epoch(target, SSB, epoch)?.position_km),
+                |eph, epoch| eph.position_at_epoch(target, SSB, epoch),
             )?;
             (
                 self.multi_shapiro_source_motion::<ACCEL>(
@@ -613,11 +615,8 @@ impl Ephemeris {
             let center = if let Some(sun) = sun.filter(|_| deflector.body_id == SUN) {
                 sun
             } else {
-                let (state, acceleration) = self.state_at_epoch_with_derivatives::<ACCEL>(
-                    deflector.body_id,
-                    SSB,
-                    reception,
-                )?;
+                let (state, acceleration) =
+                    self.reception_state::<ACCEL>(deflector.body_id, reception, &mut shared)?;
                 Motion::from_state(state, acceleration)
             };
             let relative = observer.difference(center);
@@ -782,9 +781,7 @@ impl Ephemeris {
                 if deflector.body_id == target || deflector.schwarzschild_radius_km == 0.0 {
                     continue;
                 }
-                let center = eph
-                    .state_at_epoch(deflector.body_id, SSB, epoch)?
-                    .position_km;
+                let center = eph.position_at_epoch(deflector.body_id, SSB, epoch)?;
                 let (_, _, sum, range) =
                     shapiro_geometry(sub(observer, center), sub(emitted, center), distance)?;
                 correction += deflector.schwarzschild_radius_km
@@ -823,15 +820,32 @@ impl Ephemeris {
         reception: Epoch,
         observer: Vector,
         source: Vector,
+        p: Vector,
+        model: DeflectionModel,
+    ) -> Result<Vector, Error> {
+        self.deflect_by_bodies_with_reception(
+            target, deflectors, reception, observer, source, p, model, None,
+        )
+    }
+
+    pub(super) fn deflect_by_bodies_with_reception(
+        &mut self,
+        target: Option<i32>,
+        deflectors: &[Deflector],
+        reception: Epoch,
+        observer: Vector,
+        source: Vector,
         mut p: Vector,
         model: DeflectionModel,
+        mut shared: Option<&mut super::batch::BatchReception>,
     ) -> Result<Vector, Error> {
         for deflector in deflectors {
             if Some(deflector.body_id) == target || deflector.schwarzschild_radius_km == 0.0 {
                 continue;
             }
             let center = self
-                .state_at_epoch(deflector.body_id, SSB, reception)?
+                .reception_state::<false>(deflector.body_id, reception, &mut shared)?
+                .0
                 .position_km;
             let from_deflector = sub(observer, center);
             let (e, distance) = direction(from_deflector)?;

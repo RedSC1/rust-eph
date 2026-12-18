@@ -8,7 +8,7 @@ pub(super) const TYPE21_TERMS: usize = 25;
 const RECORD_TOLERANCE: f64 = 1e-12;
 
 /// Type 3 stores six polynomials, including velocity independently of position.
-pub(super) fn eval_type3<const ACCEL: bool>(
+pub(super) fn eval_type3<const VELOCITY: bool, const ACCEL: bool>(
     word: impl Fn(usize) -> f64,
     n: usize,
     x: f64,
@@ -32,11 +32,13 @@ pub(super) fn eval_type3<const ACCEL: bool>(
         let mut dv = 0.0;
         for i in 0..n {
             let p = word(2 + axis * n + i);
-            let v = word(2 + (axis + 3) * n + i);
             state.position_km[axis] += p * terms[i];
-            state.velocity_km_s[axis] += v * terms[i];
-            if ACCEL {
-                dv += v * derivatives[i];
+            if VELOCITY {
+                let v = word(2 + (axis + 3) * n + i);
+                state.velocity_km_s[axis] += v * terms[i];
+                if ACCEL {
+                    dv += v * derivatives[i];
+                }
             }
         }
         if ACCEL {
@@ -108,7 +110,7 @@ impl Type20Grid {
 }
 
 /// Type 20 integrates the velocity polynomials from each record's midpoint.
-pub(super) fn eval_type20<const ACCEL: bool>(
+pub(super) fn eval_type20<const VELOCITY: bool, const ACCEL: bool>(
     word: impl Fn(usize) -> f64,
     words: usize,
     grid: Type20Grid,
@@ -158,7 +160,9 @@ pub(super) fn eval_type20<const ACCEL: bool>(
         let mut p = 0.0;
         for i in 0..n {
             let c = word(start + i);
-            v += c * terms[i];
+            if VELOCITY {
+                v += c * terms[i];
+            }
             p += c * integrals[i];
             if ACCEL {
                 a += c * derivatives[i];
@@ -166,7 +170,9 @@ pub(super) fn eval_type20<const ACCEL: bool>(
         }
         state.position_km[axis] =
             word(start + n) * grid.distance_scale + radius * velocity_scale * p;
-        state.velocity_km_s[axis] = v * velocity_scale;
+        if VELOCITY {
+            state.velocity_km_s[axis] = v * velocity_scale;
+        }
         if ACCEL {
             acceleration[axis] = a * velocity_scale / radius;
         }
@@ -175,7 +181,7 @@ pub(super) fn eval_type20<const ACCEL: bool>(
 }
 
 /// Type 21: same MDA recurrence and summation order as Taiyin/SPICELIB.
-pub(super) fn eval_type21(
+pub(super) fn eval_type21<const VELOCITY: bool>(
     word: impl Fn(usize) -> f64,
     maxdim: usize,
     et: Epoch,
@@ -235,11 +241,13 @@ pub(super) fn eval_type21(
         let v = word(maxdim + 2 + 2 * axis);
         state.position_km[axis] = p + delta * (v + delta * sum(axis, ks, &w));
     }
-    for j in 1..=jx {
-        w[j + ks - 1] = fc[j] * w[j + ks - 2] - wc[j - 1] * w[j + ks - 1];
-    }
-    for axis in 0..3 {
-        state.velocity_km_s[axis] = word(maxdim + 2 + 2 * axis) + delta * sum(axis, ks - 1, &w);
+    if VELOCITY {
+        for j in 1..=jx {
+            w[j + ks - 1] = fc[j] * w[j + ks - 2] - wc[j - 1] * w[j + ks - 1];
+        }
+        for axis in 0..3 {
+            state.velocity_km_s[axis] = word(maxdim + 2 + 2 * axis) + delta * sum(axis, ks - 1, &w);
+        }
     }
     Ok(state)
 }
@@ -253,11 +261,17 @@ mod tests {
         let record = [
             0.0, 5.0, 100.0, 10.0, 0.0, 0.0, 0.0, 0.0, 13.0, 20.0, 0.0, 0.0, 0.0, 0.0,
         ];
-        let (state, accel) = eval_type3::<true>(|i| record[i], 2, 0.5, 5.0);
+        let (state, accel) = eval_type3::<true, true>(|i| record[i], 2, 0.5, 5.0);
         assert_eq!(state.position_km, [105.0, 0.0, 0.0]);
         assert_eq!(state.velocity_km_s, [23.0, 0.0, 0.0]);
         assert_eq!(accel, [4.0, 0.0, 0.0]);
-        assert_eq!(state, eval_type3::<false>(|i| record[i], 2, 0.5, 5.0).0);
+        assert_eq!(
+            state,
+            eval_type3::<true, false>(|i| record[i], 2, 0.5, 5.0).0
+        );
+        let position = eval_type3::<false, false>(|i| record[i], 2, 0.5, 5.0).0;
+        assert_eq!(position.position_km, state.position_km);
+        assert_eq!(position.velocity_km_s, [0.0; 3]);
     }
 
     #[test]
@@ -267,7 +281,7 @@ mod tests {
             1.0, 2.0, 3.0, 100.0, -2.0, -3.0, 4.0, 20.0, 0.5, 0.0, 0.0, 300.0,
         ];
         let epoch = Epoch::from_seconds(0.5 * DAY);
-        let (state, accel) = eval_type20::<true>(|i| record[i], 12, grid, 0, epoch).unwrap();
+        let (state, accel) = eval_type20::<true, true>(|i| record[i], 12, grid, 0, epoch).unwrap();
         assert_eq!(state.position_km[0], 99_750.0);
         assert_eq!(state.velocity_km_s[0], 0.5 * 1000.0 / DAY);
         for (a, expected) in accel.into_iter().zip([8.0, 5.0, 0.0]) {
@@ -275,9 +289,14 @@ mod tests {
         }
         assert_eq!(
             state,
-            eval_type20::<false>(|i| record[i], 12, grid, 0, epoch)
+            eval_type20::<true, false>(|i| record[i], 12, grid, 0, epoch)
                 .unwrap()
                 .0
         );
+        let position = eval_type20::<false, false>(|i| record[i], 12, grid, 0, epoch)
+            .unwrap()
+            .0;
+        assert_eq!(position.position_km, state.position_km);
+        assert_eq!(position.velocity_km_s, [0.0; 3]);
     }
 }

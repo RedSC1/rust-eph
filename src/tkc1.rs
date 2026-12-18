@@ -262,7 +262,14 @@ impl CatalogSmallBody<'_> {
         &self,
         tdb: JulianDate,
     ) -> Result<(State, [f64; 3]), Error> {
-        Elements::parse(self.element_at(tdb)?)?.evaluate::<ACCEL>(tdb)
+        self.evaluate_components::<true, ACCEL>(tdb)
+    }
+
+    pub(crate) fn evaluate_components<const VELOCITY: bool, const ACCEL: bool>(
+        &self,
+        tdb: JulianDate,
+    ) -> Result<(State, [f64; 3]), Error> {
+        Elements::parse(self.element_at(tdb)?)?.evaluate_components::<VELOCITY, ACCEL>(tdb)
     }
 
     pub(crate) fn covers(&self, tdb: JulianDate) -> bool {

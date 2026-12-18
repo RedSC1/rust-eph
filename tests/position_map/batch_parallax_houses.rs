@@ -108,6 +108,45 @@ fn assert_first_error(rows: &[Vec<f64>]) {
 }
 
 #[test]
+#[ignore = "requires DE441 OPM2"]
+fn shared_reception_matches_individual_positions_and_states() {
+    let mut batch = source();
+    let mut singles = source();
+    let targets = [10, 301, 999999, 1, 301, 4, 10];
+    for t in [jd(2415021, 0.0), jd(2451545, 0.0), jd(2460409, 0.27)] {
+        for frame in [ApparentFrame::Icrf, ApparentFrame::TrueEclipticOfDate] {
+            for mode in [
+                PositionMode::Geometric,
+                PositionMode::Astrometric,
+                PositionMode::default(),
+            ] {
+                let options = PositionOptions {
+                    mode,
+                    ..Default::default()
+                };
+                let positions = batch.positions_tt_with_options(&targets, t, frame, options);
+                let states = batch
+                    .states_tt_with_position_options(&targets, t, frame, options)
+                    .unwrap();
+                for ((target, p), s) in targets.into_iter().zip(positions).zip(states) {
+                    let expected_p = singles.position_tt_with_options(target, t, frame, options);
+                    let expected_s =
+                        singles.state_tt_with_position_options(target, t, frame, options);
+                    assert_eq!(p.is_err(), expected_p.is_err());
+                    assert_eq!(s.is_err(), expected_s.is_err());
+                    if let (Ok(p), Ok(expected)) = (p, expected_p) {
+                        assert_eq!(p, expected);
+                    }
+                    if let (Ok(s), Ok(expected)) = (s, expected_s) {
+                        assert_eq!(s, expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires DE441 OPM2, TSC1 and the C++ oracle"]
 fn same_epoch_batches_match_taiyin_and_keep_failed_rows() {
     let mut eph = source();

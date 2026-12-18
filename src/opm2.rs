@@ -33,21 +33,29 @@ impl Image {
     }
 }
 
+struct DecodedSegment {
+    coefficients: Vec<f64>,
+    transform: Transform,
+}
+
 #[derive(Default)]
-pub(crate) struct SegmentCache(VecDeque<((u64, usize), Vec<f64>)>);
+pub(crate) struct SegmentCache(VecDeque<((u64, usize), DecodedSegment)>);
 
 impl SegmentCache {
-    fn coefficients(&mut self, file: &File, segment: usize) -> Result<&[f64], Error> {
+    fn segment(&mut self, file: &File, segment: usize) -> Result<&DecodedSegment, Error> {
         let key = (file.id, segment);
         if let Some(index) = self.0.iter().position(|(id, _)| *id == key) {
             let hit = self.0.remove(index).unwrap();
             self.0.push_back(hit);
         } else {
-            let coefficients = file.decode_segment(segment)?;
+            let decoded = DecodedSegment {
+                coefficients: file.decode_segment(segment)?,
+                transform: file.segment_transform(segment)?,
+            };
             if self.0.len() == 32 {
                 self.0.pop_front();
             }
-            self.0.push_back((key, coefficients));
+            self.0.push_back((key, decoded));
         }
         Ok(&self.0.back().unwrap().1)
     }
@@ -529,50 +537,8 @@ impl File {
         Ok(out)
     }
 
-    #[cfg(test)]
-    fn state_with_derivatives<const ACCEL: bool>(
-        &self,
-        t: JulianDate,
-    ) -> Result<(State, Vec3), Error> {
-        self.evaluate::<ACCEL>(t, &mut SegmentCache::default())
-    }
-
-    pub fn evaluate<const ACCEL: bool>(
-        &self,
-        t: JulianDate,
-        cache: &mut SegmentCache,
-    ) -> Result<(State, Vec3), Error> {
-        let segment = self.select_segment(t)?;
-        let coefficients = cache.coefficients(self, segment)?;
-        let tau =
-            2.0 * (days_from(t, self.starts[segment]) + self.left_pad) / self.domain_days - 1.0;
-        let scale = 2.0 / self.domain_days;
-        let n = self.terms_per_axis;
-        let mut p = [0.0; 3];
-        let mut v = [0.0; 3];
-        let mut a = [0.0; 3];
-        for axis in 0..3 {
-            let start = axis * n;
-            let (pos, rate, second) =
-                cheb_derivatives::<ACCEL>(&coefficients[start..start + n], tau);
-            let (pos, rate, second) = if let Model::Shared { shapes, .. } = &self.model {
-                if axis < 2 {
-                    let (base, base_rate, base_second) =
-                        cheb_derivatives::<ACCEL>(&shapes[axis], tau);
-                    (base + pos, base_rate + rate, base_second + second)
-                } else {
-                    (pos, rate, second)
-                }
-            } else {
-                (pos, rate, second)
-            };
-            (p[axis], v[axis]) = (pos, rate * scale);
-            if ACCEL {
-                a[axis] = second * scale * scale;
-            }
-        }
-
-        let transform = match &self.model {
+    fn segment_transform(&self, segment: usize) -> Result<Transform, Error> {
+        Ok(match &self.model {
             Model::Raw => Transform::Identity,
             Model::Shared { frame, .. } => {
                 let (a, b) = self.frame_mid;
@@ -585,7 +551,7 @@ impl File {
                 };
                 let mut param = [0.0; 4];
                 for (to, row) in param.iter_mut().zip(frame) {
-                    *to = cheb(row, x).0;
+                    *to = cheb_components::<false, false>(row, x).0;
                 }
                 if frame.len() == 4 {
                     // Keep the two normalizations in the C++ state path.
@@ -611,9 +577,72 @@ impl File {
                     .map(|c| c[0] + c[1] * t + c[2] * (w * t).cos() + c[3] * (w * t).sin());
                 Transform::regular(param[0], param[1], param[2])
             }
-        };
+        })
+    }
+
+    #[cfg(test)]
+    fn state_with_derivatives<const ACCEL: bool>(
+        &self,
+        t: JulianDate,
+    ) -> Result<(State, Vec3), Error> {
+        self.evaluate::<ACCEL>(t, &mut SegmentCache::default())
+    }
+
+    pub fn evaluate<const ACCEL: bool>(
+        &self,
+        t: JulianDate,
+        cache: &mut SegmentCache,
+    ) -> Result<(State, Vec3), Error> {
+        self.evaluate_components::<true, ACCEL>(t, cache)
+    }
+
+    pub(crate) fn evaluate_components<const VELOCITY: bool, const ACCEL: bool>(
+        &self,
+        t: JulianDate,
+        cache: &mut SegmentCache,
+    ) -> Result<(State, Vec3), Error> {
+        debug_assert!(!ACCEL || VELOCITY);
+        let segment = self.select_segment(t)?;
+        let decoded = cache.segment(self, segment)?;
+        let coefficients = &decoded.coefficients;
+        let tau =
+            2.0 * (days_from(t, self.starts[segment]) + self.left_pad) / self.domain_days - 1.0;
+        let scale = 2.0 / self.domain_days;
+        let n = self.terms_per_axis;
+        let mut p = [0.0; 3];
+        let mut v = [0.0; 3];
+        let mut a = [0.0; 3];
+        for axis in 0..3 {
+            let start = axis * n;
+            let (pos, rate, second) =
+                cheb_components::<VELOCITY, ACCEL>(&coefficients[start..start + n], tau);
+            let (pos, rate, second) = if let Model::Shared { shapes, .. } = &self.model {
+                if axis < 2 {
+                    let (base, base_rate, base_second) =
+                        cheb_components::<VELOCITY, ACCEL>(&shapes[axis], tau);
+                    (base + pos, base_rate + rate, base_second + second)
+                } else {
+                    (pos, rate, second)
+                }
+            } else {
+                (pos, rate, second)
+            };
+            p[axis] = pos;
+            if VELOCITY {
+                v[axis] = rate * scale;
+            }
+            if ACCEL {
+                a[axis] = second * scale * scale;
+            }
+        }
+
+        let transform = &decoded.transform;
         let position_km = transform.apply(p);
-        let velocity_km_s = transform.apply(v).map(|x| x / DAY);
+        let velocity_km_s = if VELOCITY {
+            transform.apply(v).map(|x| x / DAY)
+        } else {
+            [0.0; 3]
+        };
         let acceleration = if ACCEL {
             transform.apply(a).map(|x| x / (DAY * DAY))
         } else {
@@ -638,26 +667,69 @@ impl File {
 }
 
 // Mirrors chebyshev_eval_with_first_derivative in src/chebyshev.cpp.
+#[cfg(test)]
 fn cheb(c: &[f64], x: f64) -> (f64, f64) {
     let (v, d, _) = cheb_derivatives::<false>(c, x);
     (v, d)
 }
 
+#[cfg(test)]
 fn cheb_derivatives<const ACCEL: bool>(c: &[f64], x: f64) -> (f64, f64, f64) {
+    cheb_components::<true, ACCEL>(c, x)
+}
+
+fn cheb_components<const VELOCITY: bool, const ACCEL: bool>(c: &[f64], x: f64) -> (f64, f64, f64) {
+    // mul_add already requires fused rounding. Select hardware FMA on x86
+    // when available rather than a libm call at every recurrence step.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: the runtime check includes OS support.
+        return unsafe { cheb_components_fma::<VELOCITY, ACCEL>(c, x) };
+    }
+    cheb_components_impl::<VELOCITY, ACCEL>(c, x)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "fma")]
+unsafe fn cheb_components_fma<const VELOCITY: bool, const ACCEL: bool>(
+    c: &[f64],
+    x: f64,
+) -> (f64, f64, f64) {
+    cheb_components_impl::<VELOCITY, ACCEL>(c, x)
+}
+
+#[inline(always)]
+fn cheb_components_impl<const VELOCITY: bool, const ACCEL: bool>(
+    c: &[f64],
+    x: f64,
+) -> (f64, f64, f64) {
     let (mut b1, mut b2, mut d1, mut d2) = (0.0, 0.0, 0.0, 0.0);
     let (mut a1, mut a2) = (0.0, 0.0);
     for &c in c[1..].iter().rev() {
         let b = (2.0 * x).mul_add(b1, -b2) + c;
-        let d = (2.0 * x).mul_add(d1, -d2) + 2.0 * b1;
-        if ACCEL {
-            (a1, a2) = ((2.0 * x).mul_add(a1, -a2) + 4.0 * d1, a1);
+        if VELOCITY {
+            let d = (2.0 * x).mul_add(d1, -d2) + 2.0 * b1;
+            if ACCEL {
+                (a1, a2) = ((2.0 * x).mul_add(a1, -a2) + 4.0 * d1, a1);
+            }
+            (d1, d2) = (d, d1);
         }
-        (b1, b2, d1, d2) = (b, b1, d, d1);
+        (b1, b2) = (b, b1);
     }
     (
         x.mul_add(b1, -b2) + c[0],
-        x.mul_add(d1, -d2) + b1,
-        x.mul_add(a1, -a2) + 2.0 * d1,
+        if VELOCITY {
+            x.mul_add(d1, -d2) + b1
+        } else {
+            0.0
+        },
+        // Keep the legacy value of the unrequested second derivative for
+        // the velocity-only helper; callers only consume it when ACCEL.
+        if VELOCITY {
+            x.mul_add(a1, -a2) + 2.0 * d1
+        } else {
+            0.0
+        },
     )
 }
 
@@ -797,11 +869,21 @@ impl Set {
         t: JulianDate,
         cache: &mut SegmentCache,
     ) -> Result<(State, Vec3), Error> {
+        self.state_cached_components::<true, ACCEL>(target, center, t, cache)
+    }
+
+    pub(crate) fn state_cached_components<const VELOCITY: bool, const ACCEL: bool>(
+        &self,
+        target: i32,
+        center: i32,
+        t: JulianDate,
+        cache: &mut SegmentCache,
+    ) -> Result<(State, Vec3), Error> {
         if let Some(f) = self.direct(target, center, t) {
-            return f.evaluate::<ACCEL>(t, cache);
+            return f.evaluate_components::<VELOCITY, ACCEL>(t, cache);
         }
         if let Some(f) = self.direct(center, target, t) {
-            let (state, acc) = f.evaluate::<ACCEL>(t, cache)?;
+            let (state, acc) = f.evaluate_components::<VELOCITY, ACCEL>(t, cache)?;
             let mut out = State::default();
             out.accumulate(state, -1.0);
             return Ok((out, acc.map(|a| -a)));
@@ -813,7 +895,7 @@ impl Set {
             if let Some(j) = center_chain.iter().position(|(other, _)| id == other) {
                 for (chain, count, sign) in [(&target_chain, i, 1.0), (&center_chain, j, -1.0)] {
                     for Leg(file, factor) in chain[..count].iter().filter_map(|(_, leg)| *leg) {
-                        let (state, acc) = file.evaluate::<ACCEL>(t, cache)?;
+                        let (state, acc) = file.evaluate_components::<VELOCITY, ACCEL>(t, cache)?;
                         let scale = sign * factor;
                         out.0.accumulate(state, scale);
                         if ACCEL {
@@ -857,6 +939,30 @@ pub(crate) mod tests {
         let x = 0.25;
         assert_eq!(cheb_derivatives::<true>(&c, x), (-1.625, 8.0, 20.0));
         assert_eq!(cheb(&c, x), (-1.625, 8.0));
+    }
+
+    #[test]
+    fn dispatched_fma_preserves_fused_recurrence_bits() {
+        let c = (0..51)
+            .map(|i| ((i * 17 + 3) as f64).sin() * 1e-3_f64.powi(i % 4))
+            .collect::<Vec<_>>();
+        for i in 0..=1024 {
+            let x = i as f64 / 512.0 - 1.0;
+            let position = cheb_components::<false, false>(&c, x);
+            assert_eq!(
+                position.0.to_bits(),
+                cheb_derivatives::<true>(&c, x).0.to_bits()
+            );
+            assert_eq!([position.1, position.2], [0.0; 2]);
+            assert_eq!(
+                cheb_derivatives::<false>(&c, x),
+                cheb_components_impl::<true, false>(&c, x)
+            );
+            assert_eq!(
+                cheb_derivatives::<true>(&c, x),
+                cheb_components_impl::<true, true>(&c, x)
+            );
+        }
     }
 
     fn raw_file(source: u32, start_index: i64, body_x: [u8; 2]) -> Vec<u8> {
@@ -953,6 +1059,53 @@ pub(crate) mod tests {
             assert_eq!([a.0.position_km[0], b.0.position_km[0]], [10.0, 20.0]);
         }
         assert_eq!(cache.0.len(), 2);
+    }
+
+    #[test]
+    fn decoded_segment_reuses_rotation_for_all_components_at_seams() {
+        let models = [
+            Model::Raw,
+            Model::Shared {
+                shapes: [vec![1., 0.1], vec![2., -0.2]],
+                frame: vec![[0.1, 0.03], [0.2, 0.02], [0.3, -0.04]],
+            },
+            Model::Shared {
+                shapes: [vec![1., 0.1], vec![2., -0.2]],
+                frame: vec![[0.1, 0.03], [0.2, 0.02], [1., -0.04], [0.3, 0.01]],
+            },
+            Model::Lunar {
+                coefficients: [[0.1, 0.02, 0.03, 0.04]; 3],
+                origin: 2451545.0,
+                unit_days: 10.,
+                period_years: 2.,
+            },
+        ];
+        for model in models {
+            let mut file = parse_de441(&raw_file(1, 0, [20, 40])).unwrap();
+            file.model = model;
+            let seam = file.starts[1];
+            let mut cache = SegmentCache::default();
+            for offset in [-0.001, 0.0, 0.001, -0.001, 0.001] {
+                let t = seam.add_seconds(offset).unwrap();
+                let cached = file.evaluate::<true>(t, &mut cache).unwrap();
+                let fresh = file.state_with_derivatives::<true>(t).unwrap();
+                assert_eq!(cached, fresh);
+                assert_eq!(file.evaluate::<false>(t, &mut cache).unwrap().0, cached.0);
+                let position = file
+                    .evaluate_components::<false, false>(t, &mut cache)
+                    .unwrap();
+                assert_eq!(position.0.position_km, cached.0.position_km);
+                assert_eq!(position.0.velocity_km_s, [0.0; 3]);
+                assert_eq!(position.1, [0.0; 3]);
+                let index = file.select_segment(t).unwrap();
+                let probe = [1., 2., 3.];
+                assert_eq!(
+                    cache.segment(&file, index).unwrap().transform.apply(probe),
+                    file.segment_transform(index).unwrap().apply(probe)
+                );
+            }
+            assert_eq!(cache.0.len(), 2);
+        }
     }
 
     #[test]

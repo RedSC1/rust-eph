@@ -2,8 +2,8 @@ use crate::body_id::{EARTH, MOON, SSB};
 use crate::time::{tdb_from_tt, Epoch};
 use crate::{ApparentFrame, Ephemeris, Error, JulianDate, State};
 
-mod batch;
 mod barycenter;
+mod batch;
 mod eclipse_state;
 mod kinematics;
 mod longitude_rate;
@@ -279,7 +279,7 @@ impl Ephemeris {
         geometric: Vector,
     ) -> Result<(Vector, Vector, f64, f64), Error> {
         solve_light_time(reception, observer, geometric, |et| {
-            Ok(self.state_at_epoch(target, SSB, et)?.position_km)
+            self.position_at_epoch(target, SSB, et)
         })
     }
 
@@ -292,14 +292,14 @@ impl Ephemeris {
     ) -> Result<[Vector; 2], Error> {
         let reception = tdb_from_tt(tt, self.tdb_model);
         let earth = self.state_at_epoch(EARTH, SSB, reception)?;
-        let sun = self.state_at_epoch(SUN, SSB, reception)?.position_km;
+        let sun = self.position_at_epoch(SUN, SSB, reception)?;
         let from_sun = sub(earth.position_km, sun);
         let mut positions_au = [[0.0; 3]; 2];
         for (position_au, target) in positions_au.iter_mut().zip(ECLIPSE_TARGETS) {
             let body = if target == SUN {
                 sun
             } else {
-                self.state_at_epoch(target, SSB, reception)?.position_km
+                self.position_at_epoch(target, SSB, reception)?
             };
             let (source, p, distance, _) = self.astrometric_direction(
                 target,
@@ -352,13 +352,10 @@ impl Ephemeris {
         targets: [i32; N],
     ) -> Result<[Vector; N], Error> {
         let reception = tdb_from_tt(tt, self.tdb_model);
-        let earth = self.state_at_epoch(EARTH, SSB, reception)?.position_km;
+        let earth = self.position_at_epoch(EARTH, SSB, reception)?;
         let mut pair = [[0.0; 3]; N];
         for (p, target) in pair.iter_mut().zip(targets) {
-            *p = sub(
-                self.state_at_epoch(target, SSB, reception)?.position_km,
-                earth,
-            );
+            *p = sub(self.position_at_epoch(target, SSB, reception)?, earth);
         }
         Ok(pair)
     }
@@ -373,11 +370,11 @@ impl Ephemeris {
         let earth = self.state_at_epoch(EARTH, SSB, reception)?;
         let mut bodies = [[0.0; 3]; N];
         for (p, target) in bodies.iter_mut().zip(targets) {
-            *p = self.state_at_epoch(target, SSB, reception)?.position_km;
+            *p = self.position_at_epoch(target, SSB, reception)?;
         }
         let sun = match targets.iter().position(|&t| t == SUN) {
             Some(i) => bodies[i],
-            None => self.state_at_epoch(SUN, SSB, reception)?.position_km,
+            None => self.position_at_epoch(SUN, SSB, reception)?,
         };
         let from_sun = sub(earth.position_km, sun);
         let (_, sun_distance) = direction(from_sun)?;
@@ -393,10 +390,7 @@ impl Ephemeris {
                     reception,
                     earth.position_km,
                     body,
-                    |eph, epoch| {
-                        eph.state_at_epoch(target, SSB, epoch)
-                            .map(|s| s.position_km)
-                    },
+                    |eph, epoch| eph.position_at_epoch(target, SSB, epoch),
                 )?;
                 (ray.source, ray.unit, ray.distance)
             } else {
@@ -546,7 +540,8 @@ impl Ephemeris {
             target == SUN,
             PositionMode::default(),
             corrections.map(|options| (target, options)),
-            |eph, et| Ok(eph.state_at_epoch(target, SSB, et)?.position_km),
+            None,
+            |eph, et| eph.position_at_epoch(target, SSB, et),
         )
     }
 
@@ -566,6 +561,7 @@ impl Ephemeris {
             frame,
             offset,
             options,
+            None,
         )
     }
 
@@ -577,6 +573,7 @@ impl Ephemeris {
         frame: ApparentFrame,
         offset: Option<State>,
         options: PositionOptions<'_>,
+        shared: Option<&mut batch::BatchReception>,
     ) -> Result<ApparentCartesian, Error> {
         validate_body_position_observer(target, observer, options.mode, options.corrections)?;
         self.apparent_cartesian_from(
@@ -587,7 +584,8 @@ impl Ephemeris {
             target == SUN,
             options.mode,
             Some((target, options.corrections)),
-            |eph, et| Ok(eph.state_at_epoch(target, SSB, et)?.position_km),
+            shared,
+            |eph, et| eph.position_at_epoch(target, SSB, et),
         )
     }
 
@@ -600,6 +598,7 @@ impl Ephemeris {
         is_sun: bool,
         mode: PositionMode,
         corrections: Option<(i32, ApparentCorrections<'_>)>,
+        mut shared: Option<&mut batch::BatchReception>,
         mut position_ssb: impl FnMut(&mut Self, Epoch) -> Result<Vector, Error>,
     ) -> Result<ApparentCartesian, Error> {
         if let Some((_, options)) = corrections {
@@ -607,7 +606,7 @@ impl Ephemeris {
                 options.validate()?;
             }
         }
-        let body = self.state_at_epoch(observer_id, SSB, reception)?;
+        let (body, _) = self.reception_state::<false>(observer_id, reception, &mut shared)?;
         let observer = match offset {
             None => body,
             Some(o) => State {
@@ -620,7 +619,9 @@ impl Ephemeris {
             let sun_pos = if is_sun {
                 target_pos
             } else {
-                self.state_at_epoch(SUN, SSB, reception)?.position_km
+                self.reception_state::<false>(SUN, reception, &mut shared)?
+                    .0
+                    .position_km
             };
             Some(sub(observer.position_km, sun_pos))
         } else {
@@ -654,7 +655,7 @@ impl Ephemeris {
         };
         let icrf = if let Some((target, options)) = corrections {
             let deflected = if mode.deflection() {
-                self.deflect_by_bodies(
+                self.deflect_by_bodies_with_reception(
                     Some(target),
                     options.deflectors,
                     reception,
@@ -662,6 +663,7 @@ impl Ephemeris {
                     source,
                     p,
                     options.deflection_model,
+                    shared.as_deref_mut(),
                 )?
             } else {
                 p

@@ -171,6 +171,65 @@ fn native_apparent_rate_works_without_an_earth_orbit_or_target_acceleration() {
 }
 
 #[test]
+fn light_time_requests_target_velocity_only_at_the_final_emission_epoch() {
+    use crate::{body_id, ApparentFrame, PositionMode, PositionOptions};
+    const GROUP: &str = "light_time_position_only";
+    const TARGET: i32 = 900_045;
+    let tt = jd(2_451_545.0);
+    let coverage = (
+        tt.add_seconds(-3600.).unwrap(),
+        tt.add_seconds(3600.).unwrap(),
+    );
+    let velocities = Arc::new(AtomicUsize::new(0));
+    let positions = Arc::new(AtomicUsize::new(0));
+    register_orbit(
+        GROUP,
+        body_id::EARTH,
+        0,
+        coverage,
+        |_| Ok([1.0e8, 0., 0.]),
+        |_| Ok([0.; 3]),
+    )
+    .unwrap();
+    let vc = velocities.clone();
+    let pc = positions.clone();
+    register_orbit(
+        GROUP,
+        TARGET,
+        0,
+        coverage,
+        move |t| {
+            pc.fetch_add(1, Ordering::Relaxed);
+            Ok([2.0e8, 1.0e8 + 23.0 * t.seconds_since(tt), 2.0e7])
+        },
+        move |_| {
+            vc.fetch_add(1, Ordering::Relaxed);
+            Ok([0., 23., 0.])
+        },
+    )
+    .unwrap();
+    let mut eph = Ephemeris::from_source(GROUP).unwrap();
+    let options = PositionOptions {
+        mode: PositionMode::Astrometric,
+        ..Default::default()
+    };
+    let p = eph
+        .position_tt_with_options(TARGET, tt, ApparentFrame::Icrf, options)
+        .unwrap();
+    assert_eq!(velocities.load(Ordering::Relaxed), 0);
+    assert!(positions.load(Ordering::Relaxed) > 2);
+    positions.store(0, Ordering::Relaxed);
+    let s = eph
+        .state_tt_with_position_options(TARGET, tt, ApparentFrame::Icrf, options)
+        .unwrap();
+    assert_eq!(velocities.load(Ordering::Relaxed), 1);
+    assert!(positions.load(Ordering::Relaxed) > 2);
+    for (x, y) in p.position_km.into_iter().zip(s.position_km) {
+        assert!((x - y).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn named_group_combines_mapped_opm2_and_spk_without_switching_tidal_policy() {
     let temp = Temp::new();
     fs::write(

@@ -247,7 +247,7 @@ impl Ephemeris {
                         reception,
                         observer.position_km,
                         target_now,
-                        |eph, epoch| Ok(eph.state_at_epoch(id, SSB, epoch)?.position_km),
+                        |eph, epoch| eph.position_at_epoch(id, SSB, epoch),
                     )?;
                     sources[i] = if SPEED {
                         self.multi_shapiro_source_motion::<false>(

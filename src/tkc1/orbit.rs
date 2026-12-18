@@ -56,7 +56,7 @@ impl Elements {
         })
     }
 
-    pub(super) fn evaluate<const ACCEL: bool>(
+    pub(super) fn evaluate_components<const VELOCITY: bool, const ACCEL: bool>(
         &self,
         tdb: JulianDate,
     ) -> Result<(State, [f64; 3]), Error> {
@@ -76,7 +76,6 @@ impl Elements {
             return Err(Error::KeplerEvaluationFailed);
         }
         let b = self.a * (1.0 - self.e * self.e).sqrt();
-        let de_dt = n / denom;
 
         let cos_o = self.node.cos();
         let sin_o = self.node.sin();
@@ -97,7 +96,12 @@ impl Elements {
         ];
         let rotate = |x, y| rotation.map(|[a, b]| a * x + b * y);
         let position = rotate(self.a * (c - self.e), b * s);
-        let velocity = rotate(-self.a * s * de_dt, b * c * de_dt);
+        let velocity = if VELOCITY {
+            let de_dt = n / denom;
+            rotate(-self.a * s * de_dt, b * c * de_dt)
+        } else {
+            [0.0; 3]
+        };
         let acceleration = if ACCEL {
             let [x, y, z] = position;
             let r2 = x * x + y * y + z * z;

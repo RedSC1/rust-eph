@@ -92,6 +92,11 @@ fn same_opm2_files_match_cpp_including_internal_seams() {
             let state = eph
                 .state_tdb_jd(target, center, t)
                 .unwrap_or_else(|e| panic!("{target}/{center} at {t:?}: {e}"));
+            assert_eq!(
+                eph.position_tdb_jd(target, center, t).unwrap(),
+                state.position_km,
+                "position-only {target}/{center} at {t:?}"
+            );
             states.push((target, center, t, state));
         }
     }

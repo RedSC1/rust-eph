@@ -394,13 +394,23 @@ impl Kernel {
         et: Epoch,
         records: &mut RecordCache,
     ) -> Result<(State, [f64; 3]), Error> {
+        self.evaluate_components::<true, ACCEL>(s, et, records)
+    }
+
+    pub(crate) fn evaluate_components<const VELOCITY: bool, const ACCEL: bool>(
+        &self,
+        s: Segment,
+        et: Epoch,
+        records: &mut RecordCache,
+    ) -> Result<(State, [f64; 3]), Error> {
+        debug_assert!(!ACCEL || VELOCITY);
         let rec = match s.format {
             Format::Type2 { init, interval } | Format::Type3 { init, interval } => {
                 record_index(init, interval, s.count, et)
             }
             Format::Type20(grid) => grid.record_index(s.count, et)?,
             Format::Type21 { maxdim, epochs } => {
-                let state = self.evaluate_type21(s, maxdim, epochs, et, records)?;
+                let state = self.evaluate_type21::<VELOCITY>(s, maxdim, epochs, et, records)?;
                 let acceleration = if ACCEL {
                     // Same 0.001-day velocity stencil as the C++ SPK reader.
                     self.type21_acceleration(s, maxdim, epochs, et, state, records)?
@@ -420,7 +430,7 @@ impl Kernel {
         let word = |i| record[i];
         if let Format::Type20(grid) = s.format {
             let (state, acceleration) =
-                eval_type20::<ACCEL>(word, s.words as usize, grid, rec, et)?;
+                eval_type20::<VELOCITY, ACCEL>(word, s.words as usize, grid, rec, et)?;
             return checked_state(state, acceleration);
         }
         let mid = record[0];
@@ -433,7 +443,7 @@ impl Kernel {
         }
         if matches!(s.format, Format::Type3 { .. }) {
             let (state, acceleration) =
-                eval_type3::<ACCEL>(word, (s.words as usize - 2) / 6, x, radius);
+                eval_type3::<VELOCITY, ACCEL>(word, (s.words as usize - 2) / 6, x, radius);
             return checked_state(state, acceleration);
         }
         let n = (s.words as usize - 2) / 3;
@@ -442,8 +452,9 @@ impl Kernel {
         for (axis, acc) in acceleration.iter_mut().enumerate() {
             let offset = 2 + axis * n;
             let coeff = |i| record[offset + i];
-            let (position, derivative, second) = chebyshev_derivatives::<ACCEL>(n, coeff, x);
-            let velocity = derivative / radius;
+            let (position, derivative, second) =
+                chebyshev_components::<VELOCITY, ACCEL>(n, coeff, x);
+            let velocity = if VELOCITY { derivative / radius } else { 0.0 };
             if ACCEL {
                 *acc = second / (radius * radius);
             }
@@ -456,7 +467,7 @@ impl Kernel {
         Ok((out, acceleration))
     }
 
-    fn evaluate_type21(
+    fn evaluate_type21<const VELOCITY: bool>(
         &self,
         s: Segment,
         maxdim: usize,
@@ -476,7 +487,7 @@ impl Kernel {
             bytes,
             self.endian,
         )?;
-        eval_type21(|i| record[i], maxdim, et)
+        eval_type21::<VELOCITY>(|i| record[i], maxdim, et)
     }
 
     fn type21_acceleration(
@@ -493,8 +504,8 @@ impl Kernel {
         let after = -et.seconds_from(s.end);
         let (left, right, span) = if before >= STEP && after >= STEP {
             (
-                self.evaluate_type21(s, maxdim, epochs, et.shifted(-STEP), records)?,
-                self.evaluate_type21(s, maxdim, epochs, et.shifted(STEP), records)?,
+                self.evaluate_type21::<true>(s, maxdim, epochs, et.shifted(-STEP), records)?,
+                self.evaluate_type21::<true>(s, maxdim, epochs, et.shifted(STEP), records)?,
                 2.0 * STEP,
             )
         } else if after > 0.0 && before <= after {
@@ -506,7 +517,7 @@ impl Kernel {
             };
             (
                 current,
-                self.evaluate_type21(s, maxdim, epochs, next, records)?,
+                self.evaluate_type21::<true>(s, maxdim, epochs, next, records)?,
                 h,
             )
         } else if before > 0.0 {
@@ -517,7 +528,7 @@ impl Kernel {
                 et.shifted(-h)
             };
             (
-                self.evaluate_type21(s, maxdim, epochs, prev, records)?,
+                self.evaluate_type21::<true>(s, maxdim, epochs, prev, records)?,
                 current,
                 h,
             )
@@ -559,7 +570,16 @@ fn record_index(init: f64, interval: f64, count: u64, et: Epoch) -> u64 {
     idx
 }
 
+#[cfg(test)]
 fn chebyshev_derivatives<const ACCEL: bool>(
+    n: usize,
+    coeff: impl Fn(usize) -> f64,
+    x: f64,
+) -> (f64, f64, f64) {
+    chebyshev_components::<true, ACCEL>(n, coeff, x)
+}
+
+fn chebyshev_components<const VELOCITY: bool, const ACCEL: bool>(
     n: usize,
     coeff: impl Fn(usize) -> f64,
     x: f64,
@@ -568,16 +588,23 @@ fn chebyshev_derivatives<const ACCEL: bool>(
     let (mut a1, mut a2) = (0.0, 0.0);
     for i in (1..n).rev() {
         let b = coeff(i) + (2.0 * x) * b1 - b2;
-        let d = 2.0 * b1 + (2.0 * x) * d1 - d2;
-        if ACCEL {
-            (a1, a2) = (4.0 * d1 + (2.0 * x) * a1 - a2, a1);
+        if VELOCITY {
+            let d = 2.0 * b1 + (2.0 * x) * d1 - d2;
+            if ACCEL {
+                (a1, a2) = (4.0 * d1 + (2.0 * x) * a1 - a2, a1);
+            }
+            (d1, d2) = (d, d1);
         }
-        (b1, b2, d1, d2) = (b, b1, d, d1);
+        (b1, b2) = (b, b1);
     }
     (
         coeff(0) + x * b1 - b2,
-        b1 + x * d1 - d2,
-        2.0 * d1 + x * a1 - a2,
+        if VELOCITY { b1 + x * d1 - d2 } else { 0.0 },
+        if VELOCITY {
+            2.0 * d1 + x * a1 - a2
+        } else {
+            0.0
+        },
     )
 }
 
