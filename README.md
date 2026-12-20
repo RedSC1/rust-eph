@@ -36,7 +36,7 @@ automatic ephemeris fallback.
 
 ## Installation and quick start
 
-For a crates.io release, add the dependency to your Rust application:
+Add the library from crates.io to your Rust application:
 
 ```sh
 cargo add rust-eph@0.1.0

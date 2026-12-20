@@ -1,14 +1,14 @@
 # Roadmap
 
-Last reviewed: 2026-12-18
-Next release: 0.1.0 (unreleased)
+Last reviewed: 2026-12-20
+Release baseline: 0.1.0
 
 RustEph is a standalone native Rust astronomical ephemeris. Its scope is
 precise positions, observational astronomy and astrology, with explicit
 ephemeris selection and no automatic fallback. Taiyin Ephemeris remains a
 separate C++ engine with its own routing architecture and optional modules.
 
-## 0.1.0 — Current development baseline
+## 0.1.0 — Initial release baseline
 
 | Area | Implemented |
 | --- | --- |
@@ -27,9 +27,9 @@ the concrete interfaces and verification details. The default native build
 has been exercised on macOS, Linux and Windows, including a configuration
 without the optional satellite models.
 
-## Before the first release
+## Release validation
 
-- Finish the versioned API reference, examples and data-source documentation.
+- Maintain the versioned API reference, examples and data-source documentation.
 - Re-run the package and platform validation on the final release commit,
   including native and no-default-features configurations, BSP, OPM2 and
   gzip-wrapped OPM2. Check the optional data and feature boundaries.
@@ -41,9 +41,8 @@ without the optional satellite models.
   and publishing readiness. Existing lunar-series attribution and licensing
   qualifications remain in [NOTICE.md](NOTICE.md).
 
-The crate metadata is prepared for an explicit crates.io release. CI does
-not publish. Publishing and opening the repository are separate release
-decisions, not automatic build steps.
+The crate is released explicitly to crates.io. CI verifies packages and does
+not publish automatically.
 
 ## Later work
 

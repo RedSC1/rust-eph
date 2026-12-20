@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 — 2026-12-20
 
 Initial RustEph release. Select one explicit ephemeris source for an
 instance; missing coverage or targets do not switch it to another source.
@@ -33,9 +33,11 @@ instance; missing coverage or targets do not switch it to another source.
 
 ### Package validation
 
-The local package passed its self-contained tests on macOS, Arch Linux, and
+The package passed its self-contained tests on macOS, Arch Linux, and
 native Windows in both feature configurations. Windows was tested with the
 GNU target and Rust's bundled LLD. On each platform, native OPM2 and
 `.opm2.gz` gave bit-identical positions, velocities, and accelerations over
-76,187 DE442 test states. See the [README](README.md) for the data-source
+76,187 DE442 test states. Release CI also passed the default and
+no-default-features suites on macOS, Linux, and Windows, plus crate package
+verification. See the [README](README.md) for the data-source
 trade-offs and [NOTICE](NOTICE.md) for coefficient attribution and terms.
