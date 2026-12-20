@@ -297,12 +297,15 @@ fn map_from_layers(path: SolarEclipsePath, layers: &MapLayers) -> SolarEclipseMa
         (&path.south_limit, SouthLimit, true),
         (&layers.core_begin, BeginHorizon, false),
     ];
-    let core = if core_parts.iter().all(|p| {
+    let [north, end, south, begin] = core_parts.map(|p| {
         p.0.iter()
             .filter(|v| v.latitude_deg.is_finite() && v.longitude_deg.is_finite())
             .count()
-            >= 2
-    }) {
+    });
+    let two_sided = north >= 2 && south >= 2 && begin >= 2 && end >= 2;
+    let north_only = north >= 2 && south == 0 && begin == 0 && end >= 2;
+    let south_only = south >= 2 && north == 0 && begin >= 2 && end == 0;
+    let core = if two_sided || north_only || south_only {
         ring(&core_parts)
     } else {
         None

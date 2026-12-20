@@ -34,7 +34,7 @@ fn norm(v: Vector) -> f64 {
     dot(v, v).sqrt()
 }
 
-fn surface(geo: Geo, gast: f64) -> Vector {
+pub(super) fn surface(geo: Geo, gast: f64) -> Vector {
     let (sin_lat, cos_lat) = geo.lat.sin_cos();
     let (sin_lon, cos_lon) = geo.lon.sin_cos();
     let n = WGS84_A_M / (1.0 - WGS84_E2 * sin_lat * sin_lat).sqrt();

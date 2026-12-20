@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Fix polar central solar eclipses with only one physical core limit.
+  Extend that limit across the actual core-cone overlap and close it with
+  the continuous horizon curve. Circular-limb route widths now use the
+  swept visible core envelope rather than the sampled map, including on
+  the TT and UT1 batch routes.
+
 ## 0.1.0 — 2026-12-20
 
 Initial RustEph release. Select one explicit ephemeris source for an

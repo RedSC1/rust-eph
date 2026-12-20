@@ -91,19 +91,25 @@ pub(super) fn cap(
     eph: &mut Ephemeris,
     polynomial: &Polynomial,
     peak: JulianDate,
-    contact: JulianDate,
+    first_contact: JulianDate,
+    last_contact: JulianDate,
     samples: usize,
     desired_start: Point,
     desired_end: Point,
 ) -> Result<Vec<Point>, Error> {
-    let r = RouteSample::at(eph, polynomial, peak, contact)?;
+    let r = RouteSample::at(
+        eph,
+        polynomial,
+        peak,
+        midpoint(first_contact, last_contact)?,
+    )?;
     let speed = r.velocity[0].hypot(r.velocity[1]);
     if !(speed > 1.0e-14) {
         return Err(Error::SolarEclipseDidNotConverge);
     }
     let half_span = (4.0 * r.e.l2.abs() / speed).clamp(10.0 / 1440.0, 60.0 / 1440.0);
-    let start = shift_days(contact, -half_span)?;
-    let end = shift_days(contact, half_span)?;
+    let start = shift_days(first_contact, -half_span)?;
+    let end = shift_days(last_contact, half_span)?;
     let mut at = |tt| samples_at(eph, polynomial, peak, tt);
     let has_root = |roots: &[Option<Point>; 2]| roots.iter().any(Option::is_some);
 

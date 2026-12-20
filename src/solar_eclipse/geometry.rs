@@ -224,6 +224,20 @@ impl Cone {
     }
 }
 
+/// Core cone overlap at a Besselian polynomial epoch, without requiring a
+/// central-axis intersection.
+pub(super) fn core_cone_discriminant(
+    x: f64,
+    y: f64,
+    zeta: f64,
+    radius: f64,
+    dec_deg: f64,
+    moon_ratio: f64,
+) -> Result<f64, Error> {
+    let w = PI / 2.0 + dec_deg * PI / 180.0;
+    Cone::new(-x, y, zeta, radius, w.cos(), w.sin(), moon_ratio).maximum()
+}
+
 pub(super) struct Shadow {
     x: f64,
     y: f64,

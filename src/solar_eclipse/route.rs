@@ -7,17 +7,18 @@ mod horizon;
 mod map;
 mod profiled;
 mod row;
+mod width;
 
 pub use boundary::LocalSolarEclipseBoundary;
 pub use contacts::SolarEclipsePartialContactCurves;
 pub use horizon::SolarEclipseHorizonCurves;
-pub use row::{SolarEclipseRoutePoint, SolarEclipseRouteRow};
 use horizon::{HorizonProjections, HorizonSweep};
 use map::MapLayers;
 pub use map::{
-    SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge, SolarEclipseMapProduct,
-    SolarEclipseMapVertex, SolarEclipseMagnitudeCurves, SolarEclipsePolygon,
+    SolarEclipseMagnitudeCurves, SolarEclipseMap, SolarEclipseMapBounds, SolarEclipseMapEdge,
+    SolarEclipseMapProduct, SolarEclipseMapVertex, SolarEclipsePolygon,
 };
+pub use row::{SolarEclipseRoutePoint, SolarEclipseRouteRow};
 
 use std::f64::consts::{PI, TAU};
 
@@ -353,13 +354,14 @@ enum GridSpacing {
     DenseAtEnds,
 }
 
-fn route_sample_ranges(
-    eclipse: SolarEclipse,
-) -> Result<([JulianDate; 2], [JulianDate; 2]), Error> {
+fn route_sample_ranges(eclipse: SolarEclipse) -> Result<([JulianDate; 2], [JulianDate; 2]), Error> {
     let peak = eclipse.maximum;
     let core = match (eclipse.contacts.c1, eclipse.contacts.c4) {
         (Some(start), Some(end)) if end > start => [start, end],
-        _ => [shift_days(peak, -3.0 / 24.0)?, shift_days(peak, 3.0 / 24.0)?],
+        _ => [
+            shift_days(peak, -3.0 / 24.0)?,
+            shift_days(peak, 3.0 / 24.0)?,
+        ],
     };
     let wide = if eclipse.contacts.p4 > eclipse.contacts.p1 {
         [eclipse.contacts.p1, eclipse.contacts.p4]
@@ -367,6 +369,37 @@ fn route_sample_ranges(
         core
     };
     Ok((core, wide))
+}
+
+fn core_overlap_span(
+    polynomial: &Polynomial,
+    peak: JulianDate,
+    partial_begin: JulianDate,
+    partial_end: JulianDate,
+    moon_ratio: f64,
+) -> Result<[JulianDate; 2], Error> {
+    let discriminant = |tt| {
+        let e = polynomial.route_at(days_from(tt, peak) * 24.0);
+        super::geometry::core_cone_discriminant(e.x, e.y, e.zeta, e.l2, e.d_deg, moon_ratio)
+    };
+    let contact = |mut outside: JulianDate| -> Result<JulianDate, Error> {
+        let mut inside = peak;
+        let outer = discriminant(outside)?;
+        let inner = discriminant(inside)?;
+        if !(outer.is_finite() && inner.is_finite() && outer <= 0.0 && inner >= 0.0) {
+            return Err(Error::SolarEclipseDidNotConverge);
+        }
+        for _ in 0..40 {
+            let mid = shift_days(outside, days_from(inside, outside) / 2.0)?;
+            if discriminant(mid)? >= 0.0 {
+                inside = mid;
+            } else {
+                outside = mid;
+            }
+        }
+        Ok(inside)
+    };
+    Ok([contact(partial_begin)?, contact(partial_end)?])
 }
 
 fn padded_epochs(
@@ -407,14 +440,24 @@ struct RouteSample {
 
 impl RouteSample {
     fn instantaneous_limit(
-        &self, radius: f64, side: f64, contour: Contour, away: bool,
-        moon_ratio: f64, limb: Option<&ProfiledLimb<'_>>,
+        &self,
+        radius: f64,
+        side: f64,
+        contour: Contour,
+        away: bool,
+        moon_ratio: f64,
+        limb: Option<&ProfiledLimb<'_>>,
     ) -> Result<Option<Geo>, Error> {
         if let Some(limb) = limb {
             return limb.boundary(self, radius, side, contour, away);
         }
         Ok(self.frame.instantaneous_shadow_limit(
-            self.axis, self.velocity, self.e.zeta, radius, side, moon_ratio,
+            self.axis,
+            self.velocity,
+            self.e.zeta,
+            radius,
+            side,
+            moon_ratio,
         ))
     }
 
@@ -561,14 +604,18 @@ impl Ephemeris {
 
     /// Instantaneous TT shadow with explicit optics, circular radius and optional TLL1.
     pub fn solar_eclipse_where_tt_with_models(
-        &mut self, tt: JulianDate, models: EclipseModels<'_>,
+        &mut self,
+        tt: JulianDate,
+        models: EclipseModels<'_>,
     ) -> Result<SolarEclipseWhere, Error> {
         self.solar_eclipse_where(tt, self.tt_to_ut1(tt)?, models)
     }
 
     /// As [`Self::solar_eclipse_where_tt_with_models`], at a UT1 epoch.
     pub fn solar_eclipse_where_ut1_with_models(
-        &mut self, ut1: JulianDate, models: EclipseModels<'_>,
+        &mut self,
+        ut1: JulianDate,
+        models: EclipseModels<'_>,
     ) -> Result<SolarEclipseWhere, Error> {
         self.solar_eclipse_where(self.ut1_to_tt(ut1)?, ut1, models)
     }
@@ -608,7 +655,15 @@ impl Ephemeris {
         let (e, [dx, dy]) = instantaneous_route(states, gast, models.moon_radius.km())?;
         let frame = Frame::at(&e, gast);
         let axis = [-e.x, e.y];
-        Ok((RouteSample { e, axis, velocity: [-dx, dy], frame }, states.map(|s| s.position_km)))
+        Ok((
+            RouteSample {
+                e,
+                axis,
+                velocity: [-dx, dy],
+                frame,
+            },
+            states.map(|s| s.position_km),
+        ))
     }
 
     fn solar_eclipse_where(
@@ -622,9 +677,16 @@ impl Ephemeris {
         let center = sample.frame.shadow_axis(sample.axis);
         let away = sample.core_radius(center) < 0.0;
         let limit = |radius, side, contour, away| -> Result<_, Error> {
-            Ok(sample.instantaneous_limit(
-                radius, side, contour, away, models.moon_radius.km() / profiled::EARTH_KM, limb.as_ref(),
-            )?.map(|geo| path_point_at(tt, ut1, geo)))
+            Ok(sample
+                .instantaneous_limit(
+                    radius,
+                    side,
+                    contour,
+                    away,
+                    models.moon_radius.km() / profiled::EARTH_KM,
+                    limb.as_ref(),
+                )?
+                .map(|geo| path_point_at(tt, ut1, geo)))
         };
         let center_line = center.map(|(geo, _)| path_point_at(tt, ut1, geo));
         let mut north_limit = limit(sample.e.l2, 1.0, Contour::Core, away)?;
@@ -730,7 +792,10 @@ impl Ephemeris {
         for tt in padded_epochs(wide_start, wide_end, samples, GridSpacing::Uniform)? {
             let tt = tt?;
             let sample = RouteSample::at(self, &polynomial, peak, tt)?;
-            if let Some(sweep) = map.as_deref_mut().and_then(|layers| layers.partial.as_mut()) {
+            if let Some(sweep) = map
+                .as_deref_mut()
+                .and_then(|layers| layers.partial.as_mut())
+            {
                 sweep.sample(self, tt, &sample)?;
             }
             let projections = HorizonProjections::at(&sample);
@@ -788,66 +853,81 @@ impl Ephemeris {
         ] {
             points.reserve(samples + 2);
         }
-        let mut center_was_valid = false;
-        let (mut raw_north_state, mut raw_south_state) = (None, None);
-        for tt in padded_epochs(start, end, samples, GridSpacing::DenseAtEnds)? {
-            let tt = tt?;
-            let sample = RouteSample::at(self, &polynomial, peak, tt)?;
-            let RouteSample {
-                ref e,
-                axis,
-                velocity,
-                frame,
-            } = sample;
-            let center = frame.shadow_axis(axis);
-            let center_valid = center.is_some();
-            if center_valid != center_was_valid {
-                if let Some((geo, _)) = frame.endpoint(axis, velocity, center_valid) {
-                    push(
-                        self,
-                        &mut path.center_line,
-                        if center_valid { start } else { end },
-                        geo,
-                    )?;
-                }
-                center_was_valid = center_valid;
-            }
-            if start <= tt && tt <= end {
-                if let Some((geo, _)) = center {
-                    push(self, &mut path.center_line, tt, geo)?;
-                }
-            }
+        let mut sample_core_span =
+            |path: &mut SolarEclipsePath, start, end, include_center| -> Result<(), Error> {
+                let mut center_was_valid = false;
+                let (mut raw_north_state, mut raw_south_state) = (None, None);
+                for tt in padded_epochs(start, end, samples, GridSpacing::DenseAtEnds)? {
+                    let tt = tt?;
+                    let sample = RouteSample::at(self, &polynomial, peak, tt)?;
+                    let RouteSample {
+                        ref e,
+                        axis,
+                        velocity,
+                        frame,
+                    } = sample;
+                    let center = frame.shadow_axis(axis);
+                    let center_valid = center.is_some();
+                    if include_center && center_valid != center_was_valid {
+                        if let Some((geo, _)) = frame.endpoint(axis, velocity, center_valid) {
+                            push(
+                                self,
+                                &mut path.center_line,
+                                if center_valid { start } else { end },
+                                geo,
+                            )?;
+                        }
+                        center_was_valid = center_valid;
+                    }
+                    if include_center && start <= tt && tt <= end {
+                        if let Some((geo, _)) = center {
+                            push(self, &mut path.center_line, tt, geo)?;
+                        }
+                    }
 
-            let mut north = sample.limit(e.l2, 1.0, moon_ratio, &mut raw_north_state);
-            let mut south = sample.limit(e.l2, -1.0, moon_ratio, &mut raw_south_state);
-            let core_radius = center.map_or(e.l2, |(_, z)| e.l2 + e.tan_f2 * z);
-            if let Some(limb) = ProfiledLimb::at(self, tt, &sample, models)? {
-                limb.refine(
-                    &sample,
-                    e.l2,
-                    1.0,
-                    Contour::Core,
-                    core_radius < 0.0,
-                    &mut north,
-                )?;
-                limb.refine(
-                    &sample,
-                    e.l2,
-                    -1.0,
-                    Contour::Core,
-                    core_radius < 0.0,
-                    &mut south,
-                )?;
-            }
-            if core_radius < 0.0 {
-                std::mem::swap(&mut north, &mut south);
-            }
-            for (limit, points) in [
-                (north, &mut path.north_limit),
-                (south, &mut path.south_limit),
-            ] {
-                append_limit(self, points, tt, limit)?;
-            }
+                    let mut north = sample.limit(e.l2, 1.0, moon_ratio, &mut raw_north_state);
+                    let mut south = sample.limit(e.l2, -1.0, moon_ratio, &mut raw_south_state);
+                    let core_radius = center.map_or(e.l2, |(_, z)| e.l2 + e.tan_f2 * z);
+                    if let Some(limb) = ProfiledLimb::at(self, tt, &sample, models)? {
+                        limb.refine(
+                            &sample,
+                            e.l2,
+                            1.0,
+                            Contour::Core,
+                            core_radius < 0.0,
+                            &mut north,
+                        )?;
+                        limb.refine(
+                            &sample,
+                            e.l2,
+                            -1.0,
+                            Contour::Core,
+                            core_radius < 0.0,
+                            &mut south,
+                        )?;
+                    }
+                    if core_radius < 0.0 {
+                        std::mem::swap(&mut north, &mut south);
+                    }
+                    for (limit, points) in [
+                        (north, &mut path.north_limit),
+                        (south, &mut path.south_limit),
+                    ] {
+                        append_limit(self, points, tt, limit)?;
+                    }
+                }
+                Ok(())
+            };
+        sample_core_span(&mut path, start, end, true)?;
+        if path.north_limit.is_empty() != path.south_limit.is_empty() {
+            // The surviving core limit can extend far beyond the axis
+            // C1/C4 interval. Sample the actual cone overlap before
+            // closing it against the horizon.
+            let [core_start, core_end] =
+                core_overlap_span(&polynomial, peak, wide_start, wide_end, moon_ratio)?;
+            path.north_limit.clear();
+            path.south_limit.clear();
+            sample_core_span(&mut path, core_start, core_end, false)?;
         }
         for points in [
             &mut path.center_line,
@@ -857,19 +937,54 @@ impl Ephemeris {
             points.sort_by(|a, b| a.jd_tt.partial_cmp(&b.jd_tt).expect("finite Julian dates"));
         }
         if let Some(layers) = map {
-            if path.north_limit.len() >= 2 && path.south_limit.len() >= 2 {
-                let north = &path.north_limit;
-                let south = &path.south_limit;
-                layers.core_begin =
-                    core_horizon::cap(self, &polynomial, peak, start, samples, south[0], north[0])?;
+            let north = &path.north_limit;
+            let south = &path.south_limit;
+            if north.len() >= 2 && south.len() >= 2 {
+                layers.core_begin = core_horizon::cap(
+                    self,
+                    &polynomial,
+                    peak,
+                    start,
+                    start,
+                    samples,
+                    south[0],
+                    north[0],
+                )?;
                 layers.core_end = core_horizon::cap(
                     self,
                     &polynomial,
                     peak,
                     end,
+                    end,
                     samples,
                     north[north.len() - 1],
                     south[south.len() - 1],
+                )?;
+            } else if north.len() >= 2 && south.is_empty() {
+                let first = north[0];
+                let last = north[north.len() - 1];
+                layers.core_end = core_horizon::cap(
+                    self,
+                    &polynomial,
+                    peak,
+                    first.jd_tt,
+                    last.jd_tt,
+                    samples,
+                    last,
+                    first,
+                )?;
+            } else if south.len() >= 2 && north.is_empty() {
+                let first = south[0];
+                let last = south[south.len() - 1];
+                layers.core_begin = core_horizon::cap(
+                    self,
+                    &polynomial,
+                    peak,
+                    first.jd_tt,
+                    last.jd_tt,
+                    samples,
+                    first,
+                    last,
                 )?;
             }
         }

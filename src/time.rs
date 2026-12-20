@@ -354,6 +354,9 @@ fn hermite(x: f64, p0: f64, p1: f64, m0: f64, m1: f64) -> f64 {
 }
 
 fn base_delta_t(year: f64) -> f64 {
+    if year >= 2026.0 {
+        return future_delta_t(year);
+    }
     if year < -820.0 {
         return parabola(year);
     }
@@ -371,11 +374,6 @@ fn base_delta_t(year: f64) -> f64 {
         return historical_spline(year).0;
     }
     let last = ANNUAL.len() - 1;
-    let last_year = (ANNUAL_START + last as i64) as f64;
-    if year >= last_year {
-        let transition = (1.0 - (year - last_year) / 100.0).max(0.0);
-        return parabola(year) - (parabola(last_year) - ANNUAL[last]) * transition;
-    }
     let row = (year - ANNUAL_START as f64).floor() as usize;
     let prev = row.saturating_sub(1);
     let next = (row + 2).min(last);
@@ -388,6 +386,43 @@ fn base_delta_t(year: f64) -> f64 {
         m0,
         m1,
     )
+}
+
+// Same IERS Bulletin A 2026-12-17 forecast and Skyfield-style long-term
+// bridge as Taiyin. The old annual interpolation is unchanged before 2026.
+fn future_delta_t(year: f64) -> f64 {
+    const START: f64 = 2026.0;
+    const MIDDLE: f64 = 2027.0;
+    const END: f64 = 2027.978082191781;
+    const LONG_END: f64 = 2800.0;
+    const P0: f64 = 69.11;
+    const P1: f64 = 69.3090088;
+    const P2: f64 = 69.502062;
+    const M0: f64 = (69.10 - 69.1376779) / 2.0;
+    const M1: f64 = (P2 - P0) / (END - START);
+    const M2: f64 = 0.20390351342465754;
+    let future = |y: f64| {
+        let u = (y - 1825.0) / 100.0;
+        -320.0 + 32.5 * u * u
+    };
+    if year >= LONG_END {
+        return future(year);
+    }
+    if year >= END {
+        let span = LONG_END - END;
+        return hermite(
+            (year - END) / span,
+            P2,
+            future(LONG_END),
+            M2 * span,
+            65.0 * (LONG_END - 1825.0) / 10000.0 * span,
+        );
+    }
+    if year >= MIDDLE {
+        let span = END - MIDDLE;
+        return hermite((year - MIDDLE) / span, P1, P2, M1 * span, M2 * span);
+    }
+    hermite(year - START, P0, P1, M0, M1)
 }
 
 fn adjusted_delta_t(year: f64, acceleration: f64) -> f64 {
@@ -498,6 +533,31 @@ mod tests {
         for year in [-1000, -720, 1800, 1950, 1953, 2000] {
             let jd = JulianDate::from_parts(january_first(year), 0.0).unwrap();
             assert_eq!(eph.delta_t_seconds(jd), base_delta_t(decimal_year(jd)));
+        }
+    }
+
+    #[test]
+    fn future_delta_t_matches_taiyin_and_joins_smoothly() {
+        for (year, expected) in [
+            (2025.5, 69.122116143750006),
+            (2026.0, 69.11),
+            (2027.0, 69.3090088),
+            (2027.978082191781, 69.502062),
+            (2050.0, 76.3378921926207),
+            (2100.0, 109.07749479585654),
+            (2200.0, 244.31863448227213),
+            (2500.0, 1167.0686628600656),
+            (2800.0, 2769.53125),
+            (3000.0, 4167.03125),
+        ] {
+            assert!((base_delta_t(year) - expected).abs() < 1e-10, "{year}");
+        }
+        for year in [2026.0, 2027.0, 2027.978082191781, 2800.0] {
+            let h = 1e-5;
+            let center = base_delta_t(year);
+            let left = (center - base_delta_t(year - h)) / h;
+            let right = (base_delta_t(year + h) - center) / h;
+            assert!((left - right).abs() < 2e-5, "{year}");
         }
     }
 

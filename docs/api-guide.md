@@ -1659,8 +1659,11 @@ you also need half-magnitude limits, solar altitude and azimuth, and
 central-phase width and duration. Each available `SolarEclipseRoutePoint`
 contains the unrefracted direction of the Sun at that sea-level position,
 including at a boundary when the center line is absent. Width is measured
-across the track, not simply between the two longitudes. Partial rows can
-have penumbral limits without a central width or duration. Use
+across the swept visible track, not simply between the two instantaneous
+limits. Circular limbs use the continuous Besselian envelope and geometric
+solar horizon; width does not depend on map sampling. TLL1 uses the
+profiled core polygon. Partial rows can have penumbral limits without a
+central width or duration. Use
 `solar_eclipse_route_rows_tt(start, end, step_minutes, models)` or
 `solar_eclipse_route_rows_ut1` for a table over an interval.
 
@@ -1729,6 +1732,9 @@ if let Some(map) = eph.solar_eclipse_map_tt(JulianDate::from_jd(2_460_409.26)?, 
 
 Rings use Taiyin's geographic boundary order, include the central horizon
 caps where present, and repeat the first geographic vertex at the end.
+For one-sided polar paths the surviving core limit extends over the full
+core-cone contact interval and is closed by a continuous horizon curve.
+The opposite limit remains empty; a second physical limit is not invented.
 Every vertex carries its boundary curve, TT, UT1, and both normalized and
 unwrapped longitude. `crosses_antimeridian` tells a renderer when normalized
 longitudes jump across the date line. For a ring that winds around a pole,

@@ -56,7 +56,8 @@ pub struct SolarEclipseRouteRow {
     pub south_limit: Option<SolarEclipseRoutePoint>,
     pub half_magnitude_north_limit: Option<SolarEclipseRoutePoint>,
     pub half_magnitude_south_limit: Option<SolarEclipseRoutePoint>,
-    /// Width measured perpendicular to the ground track, including horizon caps.
+    /// Width perpendicular to the swept visible core track, including horizon
+    /// caps. Circular limbs use the continuous Besselian envelope.
     pub path_width_km: Option<f64>,
     /// Duration of the central phase at the site; refined with TLL1 when selected.
     pub duration_seconds: Option<f64>,
@@ -76,7 +77,11 @@ fn tangent(center: Geo, point: Geo) -> PlanePoint {
     [distance * s, distance * c]
 }
 
-fn track_unit(center: Geo, before: Option<Geo>, after: Option<Geo>) -> Option<PlanePoint> {
+pub(super) fn track_unit(
+    center: Geo,
+    before: Option<Geo>,
+    after: Option<Geo>,
+) -> Option<PlanePoint> {
     if before.is_none() && after.is_none() {
         return None;
     }
@@ -122,7 +127,7 @@ fn polygon_width(poly: &SolarEclipsePolygon, center: Geo, track: PlanePoint) -> 
     (lo < 0.0 && hi > 0.0).then_some(hi - lo)
 }
 
-fn as_geo(point: impl Into<SolarEclipsePathPoint>) -> Geo {
+pub(super) fn as_geo(point: impl Into<SolarEclipsePathPoint>) -> Geo {
     let point = point.into();
     Geo {
         lon: point.longitude_deg.to_radians(),
@@ -332,28 +337,38 @@ impl Ephemeris {
                 circumstances.sun_azimuth_deg,
             ),
         ));
-        let a = self.route_center_at(tt.add_seconds(-10.0)?, models)?;
-        let b = self.route_center_at(tt.add_seconds(10.0)?, models)?;
-        if let Some(track) = a
-            .zip(b)
-            .and_then(|(a, b)| track_unit(center, Some(a), Some(b)))
-        {
-            if let Some((north, south)) = row.north_limit.zip(row.south_limit) {
-                row.path_width_km = self
-                    .intersected_route_width(tt, center, track, models)?
-                    .or_else(|| {
-                        let width = (normal_projection(tangent(center, as_geo(north)), track)
-                            - normal_projection(tangent(center, as_geo(south)), track))
-                        .abs();
-                        (width > 0.0).then_some(width)
-                    });
+        if models.limb.is_none() {
+            if close_width {
+                row.path_width_km =
+                    super::width::CircularCorePath::new(self, tt, models)?.width(&row)?;
             }
-            if close_width && circumstances.sun_altitude_deg < 12.0 {
-                if let Some(poly) = self
-                    .solar_eclipse_map_tt_with_models(tt, 256, models)?
-                    .and_then(|m| m.core)
+        } else {
+            let a = self.route_center_at(tt.add_seconds(-10.0)?, models)?;
+            let b = self.route_center_at(tt.add_seconds(10.0)?, models)?;
+            if let Some(track) = a
+                .zip(b)
+                .and_then(|(a, b)| track_unit(center, Some(a), Some(b)))
+            {
+                if let Some((north, south)) = row.north_limit.zip(row.south_limit) {
+                    row.path_width_km = self
+                        .intersected_route_width(tt, center, track, models)?
+                        .or_else(|| {
+                            let width = (normal_projection(tangent(center, as_geo(north)), track)
+                                - normal_projection(tangent(center, as_geo(south)), track))
+                            .abs();
+                            (width > 0.0).then_some(width)
+                        });
+                }
+                if close_width
+                    && (circumstances.sun_altitude_deg < 12.0 || row.path_width_km.is_none())
                 {
-                    row.path_width_km = polygon_width(&poly, center, track).or(row.path_width_km);
+                    if let Some(poly) = self
+                        .solar_eclipse_map_tt_with_models(tt, 256, models)?
+                        .and_then(|m| m.core)
+                    {
+                        row.path_width_km =
+                            polygon_width(&poly, center, track).or(row.path_width_km);
+                    }
                 }
             }
         }
@@ -449,6 +464,13 @@ impl Ephemeris {
             let group = &mut rows[first..last];
             if group.len() == 1 {
                 group[0] = self.route_row(group[0].jd_tt, group[0].jd_ut1, models, true)?;
+            } else if models.limb.is_none() {
+                if let Some(center_row) = group.iter().find(|r| r.center_line.is_some()) {
+                    let path = super::width::CircularCorePath::new(self, center_row.jd_tt, models)?;
+                    for row in group.iter_mut() {
+                        row.path_width_km = path.width(row)?;
+                    }
+                }
             } else if group.iter().any(|r| r.center_line.is_some()) {
                 let near = group[group.len() / 2].jd_tt;
                 if let Some(poly) = self
