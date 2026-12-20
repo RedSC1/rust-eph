@@ -1,11 +1,11 @@
 [package]
 name = "rust-eph"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Native Rust ephemeris engine with built-in analytical models, JPL SPK and OPM2, astronomical events, and astrology."
 repository = "https://github.com/RedSC1/rust-eph"
 homepage = "https://github.com/RedSC1/rust-eph"
-documentation = "https://docs.rs/rust-eph/0.1.0"
+documentation = "https://docs.rs/rust-eph/0.1.1"
 readme = "README.md"
 license = "Apache-2.0 AND BSD-3-Clause AND etalab-2.0 AND MIT"
 keywords = ["astronomy", "ephemeris", "jpl", "spk", "eclipse"]

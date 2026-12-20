@@ -10,7 +10,7 @@ numerical ephemerides. RustEph implements the astronomical algorithms of
 Taiyin Ephemeris independently in Rust, without a C++ runtime or an
 automatic ephemeris fallback.
 
-**Version 0.1.0.** See the [API and verification guide](docs/api-guide.md),
+**Version 0.1.1.** See the [API and verification guide](docs/api-guide.md),
 [changelog](CHANGELOG.md) and [roadmap](ROADMAP.md).
 
 ## Highlights
@@ -39,7 +39,7 @@ automatic ephemeris fallback.
 Add the library from crates.io to your Rust application:
 
 ```sh
-cargo add rust-eph@0.1.0
+cargo add rust-eph@0.1.1
 ```
 
 To use a local checkout instead, set the path in your application's
@@ -93,7 +93,7 @@ corrections in a registry installation, use:
 
 ```toml
 [dependencies]
-rust-eph = { version = "0.1.0", default-features = false }
+rust-eph = { version = "0.1.1", default-features = false }
 ```
 
 Use [named source groups](docs/api-guide.md#shared-named-ephemeris-sources)

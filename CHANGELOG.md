@@ -1,12 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - Fix polar central solar eclipses with only one physical core limit.
   Extend that limit across the actual core-cone overlap and close it with
   the continuous horizon curve. Circular-limb route widths now use the
   swept visible core envelope rather than the sampled map, including on
   the TT and UT1 batch routes.
+- Use the same future ΔT prediction as Taiyin 1.4.1. Historical ΔT and
+  tidal-acceleration corrections are unchanged.
+- Add regression coverage for the inverse conversion at the first supported
+  UTC epoch.
 
 ## 0.1.0 — 2026-12-20
 
