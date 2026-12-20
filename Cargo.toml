@@ -2,14 +2,16 @@
 name = "rust-eph"
 version = "0.1.0"
 edition = "2021"
-description = "Rust ephemeris engine for JPL SPK and OPM2 files, apparent positions, and astronomical events."
+description = "Native Rust ephemeris engine with built-in analytical models, JPL SPK and OPM2, astronomical events, and astrology."
 repository = "https://github.com/RedSC1/rust-eph"
-documentation = "https://github.com/RedSC1/rust-eph#readme"
+homepage = "https://github.com/RedSC1/rust-eph"
+documentation = "https://docs.rs/rust-eph/0.1.0"
 readme = "README.md"
 license = "Apache-2.0 AND BSD-3-Clause AND etalab-2.0 AND MIT"
 keywords = ["astronomy", "ephemeris", "jpl", "spk", "eclipse"]
 categories = ["science"]
-publish = false
+# Prepared for an explicit first release; CI validates but does not publish.
+publish = ["crates-io"]
 
 [[example]]
 name = "hamburg_neely"

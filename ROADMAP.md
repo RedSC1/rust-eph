@@ -41,8 +41,9 @@ without the optional satellite models.
   and publishing readiness. Existing lunar-series attribution and licensing
   qualifications remain in [NOTICE.md](NOTICE.md).
 
-The crate currently sets `publish = false`. Publishing and opening the
-repository are separate release decisions, not automatic build steps.
+The crate metadata is prepared for an explicit crates.io release. CI does
+not publish. Publishing and opening the repository are separate release
+decisions, not automatic build steps.
 
 ## Later work
 

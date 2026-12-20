@@ -1,15 +1,16 @@
 # RustEph
 
-A native Rust astronomical ephemeris library for precise solar-system
-positions, observational astronomy, and astrological calculations.
+A standalone native Rust astronomical ephemeris engine for precise
+solar-system positions, observational astronomy, and astrological
+calculations.
 
 Use the built-in analytical series without external data, or explicitly
-select JPL SPK/BSP or compact [Taiyin OPM2](https://github.com/RedSC1/taiyin-ephemeris)
+select JPL SPK/BSP or compact [Taiyin OPM2](https://github.com/RedSC1/taiyin-ephemeris/blob/v1.4.0/docs/opm2.md)
 numerical ephemerides. RustEph implements the astronomical algorithms of
 Taiyin Ephemeris independently in Rust, without a C++ runtime or an
 automatic ephemeris fallback.
 
-**0.1.0 is in development.** See the [API and verification guide](docs/api-guide.md),
+**Version 0.1.0.** See the [API and verification guide](docs/api-guide.md),
 [changelog](CHANGELOG.md) and [roadmap](ROADMAP.md).
 
 ## Highlights
@@ -33,9 +34,16 @@ automatic ephemeris fallback.
   instance-local decoded segment and calculation caches. Separate
   calculation instances can run independently in parallel.
 
-## Quick start
+## Installation and quick start
 
-Add a local checkout to your application's `Cargo.toml`:
+For a crates.io release, add the dependency to your Rust application:
+
+```sh
+cargo add rust-eph@0.1.0
+```
+
+To use a local checkout instead, set the path in your application's
+`Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -59,12 +67,33 @@ fn main() -> Result<(), rust_eph::Error> {
 ```
 
 This calculates the geometric Mars-system barycentric state relative to Earth
-at J2000 TDB. For numerical ephemerides, choose the corresponding source:
+at J2000 TDB. For numerical ephemerides, explicitly open the source that you
+want to use. For example, a local original DE442 BSP:
 
 ```rust
+use rust_eph::{Ephemeris, JplRelease};
+
 let mut eph = Ephemeris::load_spk("de442.bsp", JplRelease::De442)?;
-// Or, with the corresponding OPM2 files:
+```
+
+Or the [DE442 OPM2 major-body bundle](https://github.com/RedSC1/taiyin-ephemeris/tree/v1.4.0/data/ephemerides/opm2/major-bodies/de442-full):
+
+```rust
+use rust_eph::{Ephemeris, JplRelease};
+
+let files = [
+    "sun", "emb", "moon", "mercury", "venus", "mars",
+    "jupiter", "saturn", "uranus", "neptune", "pluto",
+].map(|body| format!("de442-full/{body}.opm2"));
 let mut eph = Ephemeris::load_opm2_parts(files, JplRelease::De442)?;
+```
+
+To omit the optional analytical satellite tables and physical-center
+corrections in a registry installation, use:
+
+```toml
+[dependencies]
+rust-eph = { version = "0.1.0", default-features = false }
 ```
 
 Use [named source groups](docs/api-guide.md#shared-named-ephemeris-sources)
@@ -116,7 +145,7 @@ assumed simply from porting the algorithms.
 | Built-in planetary and lunar series | Approximately −6000 to +10000 | Compiled into RustEph |
 | Built-in 12 satellite models and 4 physical-center corrections | Model-specific intervals | Default optional Cargo feature |
 | Original JPL SPK/BSP | Kernel-dependent; DE441 and DE442 release presets | User-supplied |
-| DE442 OPM2 | 1550–2650 | 4.09 MB major-body dataset, available from Taiyin Ephemeris |
+| DE442 OPM2 | 1550–2650 | [4.09 MB major-body dataset](https://github.com/RedSC1/taiyin-ephemeris/tree/v1.4.0/data/ephemerides/opm2/major-bodies/de442-full) |
 | Full DE441 OPM2 v2 | Approximately 30,370 years | 109.55 MiB unpacked; [106.00 MiB ZIP download](https://github.com/RedSC1/taiyin-ephemeris/releases/tag/opm2-de441-full-v2) |
 | TSC1/TSF1 stars and TKC1/TKE1 orbital catalogs | Catalog-dependent | User-supplied |
 
@@ -204,13 +233,13 @@ in mas) published by Taiyin are:
 | Mars | 0.032 / 0.056 | 0.031 / 0.059 |
 | Jupiter | 0.141 / 0.201 | 0.140 / 0.246 |
 | Saturn | 0.017 / 0.029 | 0.018 / 0.040 |
-| Uranus | 0.013 / 0.023 | 0.013 / 0.023 |
+| Uranus | 0.013 / 0.022 | 0.013 / 0.023 |
 | Neptune | 0.012 / 0.016 | 0.012 / 0.022 |
 | Pluto | 0.011 / 0.018 | 0.011 / 0.020 |
 
 1 mas = 0.001″. The full heliocentric tables, speed errors, sampling
 methodology, and comparisons with Swiss Ephemeris data are in Taiyin's
-[data-package documentation](https://github.com/RedSC1/taiyin-ephemeris/blob/main/docs/ephemeris_data_packages.md).
+[data-package documentation](https://github.com/RedSC1/taiyin-ephemeris/blob/v1.4.0/docs/ephemeris_data_packages.md).
 
 RustEph's own DE442 reader check compared 2,080 Cartesian states
 (16 target/center pairs at 130 epochs) to the original BSP. The sampled
@@ -266,7 +295,7 @@ cargo run --release --locked --example compare_performance -- /path/to/shard-025
 ```
 
 For the full timings, other engines' drivers and numerical verification,
-see the [native comparison notes](https://github.com/RedSC1/taiyin-ephemeris/tree/main/benchmark/native_comparison).
+see the [native comparison notes](https://github.com/RedSC1/taiyin-ephemeris/tree/v1.4.0/benchmark/native_comparison).
 
 ### BSP, OPM2 and built-in series on Apple M5
 
@@ -308,6 +337,8 @@ cargo build --release --locked
 cargo test --locked
 # Omits the twelve satellite tables and physical-center corrections:
 cargo build --release --locked --no-default-features
+cargo test --locked --no-default-features
+cargo doc --no-deps --locked
 ```
 
 The default `analytic-satellites` feature adds models for Phobos, Deimos,
@@ -317,7 +348,8 @@ remain available, and compatible numerical files can still supply
 satellite states. See the [satellite coverage guide](docs/api-guide.md#built-in-satellites-and-physical-planet-centers).
 
 GitHub Actions exercises the self-contained tests on Linux, macOS and
-Windows. External-data checks are opt-in. The
+Windows with and without the satellite tables. External-data checks are
+opt-in. The
 [verification guide](docs/api-guide.md#verification) documents the inputs
 and commands used for numerical and event parity against Taiyin and
 comparison with independent references.
@@ -337,9 +369,16 @@ comparison with independent references.
 
 ## License
 
-RustEph and the Taiyin-derived implementation use
+RustEph's original implementation and the Taiyin-derived implementation use
 [Apache-2.0](TAIYIN-LICENSE). ERFA-derived code, SE-OP planetary tables
 and compact Galilean satellite tables retain their applicable
-BSD-3-Clause, Etalab Open Licence 2.0 and MIT terms. See
-[NOTICE](NOTICE.md) for the separate attribution and licensing scope of
-the folded lunar coefficients and other third-party material.
+BSD-3-Clause, Etalab Open Licence 2.0 and MIT terms.
+
+The built-in lunar series contains ELP/MPP02-derived coefficients calibrated
+to DE441. As in Taiyin, redistribution terms for the upstream coefficients
+and derived tables have not been confirmed. The Apache-2.0 grant covers
+original implementation code; it does not grant redistribution rights to
+those coefficient tables in source or compiled form. A replacement lunar
+series is planned. See [NOTICE](NOTICE.md) for the complete attribution and
+the scope of the applicable licenses. This qualification is separate from
+the JPL-derived OPM2 Moon data.

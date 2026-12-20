@@ -24,3 +24,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       - name: Run self-contained tests
         run: cargo +stable test --locked
+      - name: Run tests without analytical satellites
+        run: cargo +stable test --locked --no-default-features
+      - name: Verify crate packaging
+        if: runner.os == 'Linux'
+        run: cargo +stable package --locked

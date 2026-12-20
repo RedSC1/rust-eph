@@ -2997,11 +2997,15 @@ and [NAIF SPK](https://naif.jpl.nasa.gov/pub/naif/toolkit_docs/C/req/spk.html).
 
 ## License
 
-The RustEph and Taiyin portions use Apache-2.0 ([license text](../TAIYIN-LICENSE)).
+The original RustEph and Taiyin implementation code uses Apache-2.0
+([license text](../TAIYIN-LICENSE)).
 ERFA-derived portions retain their three-clause BSD terms and attribution
 ([ERFA license](../ERFA-LICENSE)). The planetary tables retain the applicable
 [Etalab Open Licence 2.0](https://www.data.gouv.fr/pages/legal/licences/etalab-2-0)
 terms. The compact Galilean-moon tables retain the
 [Astronomy Engine MIT notice](../ASTRONOMY-ENGINE-LICENSE).
-See [NOTICE](../NOTICE.md) for the separate attribution and licensing scope of
-the folded ELP-derived data.
+The legacy ELP/MPP02 and derived-table redistribution terms have not been
+confirmed. The implementation's Apache-2.0 license does not grant
+redistribution rights to the ELP-derived coefficient tables in source or
+compiled form. See [NOTICE](../NOTICE.md) for attribution, provenance and
+the planned replacement of the lunar series.

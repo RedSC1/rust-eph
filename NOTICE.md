@@ -1,9 +1,18 @@
-# Time and apparent-place sources
+# RustEph NOTICE
+
+Copyright 2026 RedSC1.
+
+Unless noted otherwise, RustEph's original implementation and documentation
+are licensed under Apache-2.0 (see `TAIYIN-LICENSE`). Third-party software,
+model coefficients and data retain their applicable terms and attribution;
+the project's code license does not replace those terms.
+
+## Time and apparent-place sources
 
 The Rust ΔT tables, baseline interpolation and short TT/TDB model follow
 [Taiyin Ephemeris](https://github.com/RedSC1/taiyin-ephemeris), copyright 2026
 RedSC1, at revision `e2821d5`. The applicable Apache-2.0 license text is in
-`TAIYIN-LICENSE`. Luna ports the calculations to Rust and adds an explicit
+`TAIYIN-LICENSE`. RustEph ports the calculations to Rust and adds an explicit
 DE441 time preset and split-epoch SPK evaluation.
 
 - The historical spline follows Table S5 of Morrison et al., *Addendum
@@ -90,13 +99,29 @@ and Gérard Francou, incorporating P. Bidart's MPP01 perturbations
 source is `src/internal/long_range_lunar_elp_coefficients.inc` (SHA-256
 `b31db9f914c0a1a9e8a8f640ec45541e55f76b80b813776b61698e529ec26351`).
 
-Only the finished runtime series is transcribed. The six original ELP/MPP02
-input tables, upstream implementation and documentation are not included.
-Apache-2.0 covers the maintainers' original implementation and original
-contributions to the fitted series. It is not a grant for upstream
-coefficients or rights in derived material that belong to upstream authors.
-As in Taiyin, upstream redistribution terms for ELP-derived data have not
-been confirmed. Retain the attribution when using the data.
+Only the finished runtime series is transcribed. Taiyin's candidate pool was
+converted in DE405 mode from the six published ELP/MPP02 files
+`ELP_MAIN.S1` through `ELP_MAIN.S3` and `ELP_PERT.S1` through `ELP_PERT.S3`.
+The complete upstream coefficient package, upstream implementation and
+documentation are not included. See Taiyin's
+[coefficient provenance](https://github.com/RedSC1/taiyin-ephemeris/blob/v1.4.0/docs/ephemeris_provenance.md)
+for input identity and processing details.
+
+The upstream coefficients retain their original attribution and any applicable
+copyrights. Redistribution terms for the legacy ELP/MPP02 release and the
+derived tables have not been confirmed. For this built-in model, RustEph and
+Taiyin's Apache-2.0 grant covers only their original implementation, including
+conversion, fitting and evaluation code. It does not grant redistribution
+rights to the coefficient tables, including the DE441-calibrated tables,
+whether in source or compiled form. This also applies to the ELP-derived
+contribution incorporated into the physical-Earth table. The generated
+coefficients are kept separate from the evaluators, and a replacement lunar
+series is planned.
+
+The residual was fitted against the NASA/JPL DE441 planetary and lunar
+ephemeris. The DE441 BSP is a regeneration and verification input and is not
+bundled with RustEph. This notice concerns the built-in semi-analytical
+model, not the separate JPL-derived OPM2 Moon data.
 
 ### Built-in satellite series
 
@@ -118,7 +143,7 @@ python3 tools/import_semi_analytic.py /path/to/taiyin-ephemeris src/semi_analyti
 
 The built-in house geometries and model-aware sidereal time were adapted from
 Taiyin's `src/astrology/house_systems.cpp` and `src/earth_rotation.cpp` under
-the same Apache-2.0 terms. Luna uses strict errors instead of the Taiyin cusp
+the same Apache-2.0 terms. RustEph uses strict errors instead of the Taiyin cusp
 fallback or a Koch approximation. `tests/house_oracle.cpp` links Swiss
 Ephemeris only as an external reference; no Swiss code or library is included
 in the Rust crate.
@@ -173,14 +198,14 @@ contacts from five-point cubic shadow elements. Direct shadow roots and
 the optional C++ adapter are test references only.
 
 Observer-dependent lunar eclipse visibility follows Taiyin's
-`src/runtime/eclipse/local_lunar_eclipse.cpp` under the same terms. Luna's
+`src/runtime/eclipse/local_lunar_eclipse.cpp` under the same terms. RustEph's
 bounded search skips invisible events; its test oracle uses the C++ local
 projection with the same ephemeris files.
 
 The global solar eclipse direct solver follows Taiyin's
 `solar_eclipse_besselian_solver.cpp`, `solar_shadow_geometry.cpp` and the
 position-only correction interpolation in `fast_apparent.cpp` under the
-same Apache-2.0 terms. Luna uses its existing new-moon search for conjunctions.
+same Apache-2.0 terms. RustEph uses its existing new-moon search for conjunctions.
 
 The local circular-limb solar eclipse solver follows Taiyin's
 `local_solar_eclipse.cpp` and `solar_besselian.cpp` at public revision
