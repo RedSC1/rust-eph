@@ -66,6 +66,32 @@ fn tai_tt_round_trip_preserves_leap_second_and_exact_midnight() {
 }
 
 #[test]
+fn first_supported_utc_epoch_is_inverted_by_tai_boundary() {
+    let leaps = LeapSeconds::from_iers_list(
+        "#@ 2303683200\n2272060800 10 # 1972-01-01\n2287785600 11 # 1972-07-01\n",
+    )
+    .unwrap();
+    for seconds in [0.0, 1e-9, 1.0, 10.0, 35.0, 36.0, 59.0] {
+        let label = utc(1972, 1, 1, 0, 0, seconds);
+        same_label(
+            leaps.tt_to_utc(leaps.utc_to_tt(label).unwrap()).unwrap(),
+            label,
+        );
+    }
+    let first = leaps.utc_to_tt(utc(1972, 1, 1, 0, 0, 0.0)).unwrap();
+    assert!(matches!(
+        leaps.tt_to_utc(first.add_seconds(-1e-6).unwrap()),
+        Err(Error::LeapSecondsOutOfCoverage)
+    ));
+    // Rubber-second UTC before 1972 is deliberately unsupported, not
+    // silently interpreted using the first (or latest) leap-second offset.
+    assert!(matches!(
+        leaps.utc_to_tt(utc(1960, 1, 1, 0, 0, 0.0)),
+        Err(Error::LeapSecondsOutOfCoverage)
+    ));
+}
+
+#[test]
 fn ordinary_days_negative_leap_and_expiration_are_not_guessed() {
     let leaps =
         LeapSeconds::from_iers_list(&LEAPS.replace("3692217600 37", "3692217600 35")).unwrap();
