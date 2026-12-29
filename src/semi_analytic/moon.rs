@@ -33,7 +33,11 @@ pub(super) fn icrf<const ORDER: u8>(tdb: JulianDate) -> [Jet<ORDER>; 3] {
         coordinates[axis] = coordinates[axis] + powers[degree] * subtotal;
     }
     let [l, b, r] = coordinates;
-    let [nx, ny, nz] = lbr_to_cartesian(l + polynomial(&data::MEAN_LONGITUDE, x), b, r / AU_KM);
+    let mean = &data::MEAN_LONGITUDE;
+    let l = l
+        + super::linear_longitude(tdb, data::SCALE_DAYS, mean[1])
+        + (Jet::constant(mean[0]) + powers[2] * polynomial(&mean[2..], x));
+    let [nx, ny, nz] = lbr_to_cartesian(l, b, r / AU_KM);
     let centuries = x * 80.0;
     let p = polynomial(&data::PRECESSION_P, centuries) * centuries;
     let q = polynomial(&data::PRECESSION_Q, centuries) * centuries;

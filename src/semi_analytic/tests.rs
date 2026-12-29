@@ -6,6 +6,52 @@ fn jd(value: f64) -> JulianDate {
 }
 
 #[test]
+fn remote_new_moon() {
+    let group = "test-remote-new-moon";
+    register_semi_analytic(group).unwrap();
+    let mut eph = Ephemeris::from_source(group).unwrap();
+    let root = eph
+        .search_lunar_phase_ut1(jd(5337041.0), jd(5337042.0), crate::LunarPhase::NewMoon)
+        .unwrap()
+        .unwrap();
+    let tt = eph.ut1_to_tt(root).unwrap();
+    let frame = crate::ApparentFrame::TrueEclipticOfDate;
+    let mut angle = |time| {
+        eph.apparent_tt_in_frame(301, time, frame)
+            .unwrap()
+            .longitude_rad
+            - eph
+                .apparent_tt_in_frame(SUN, time, frame)
+                .unwrap()
+                .longitude_rad
+    };
+    let samples: Vec<_> = (-32..=32)
+        .map(|i| {
+            angle(
+                tt.add_seconds(f64::from(i) * 86400.0 / (1u64 << 30) as f64)
+                    .unwrap(),
+            )
+        })
+        .collect();
+    let jump = samples
+        .windows(2)
+        .map(|v| (v[1] - v[0]).abs())
+        .fold(0.0, f64::max);
+    // Taiyin C++ 3e8e223, semi-analytic, UT1. Also check the range
+    // search used by calendar clients, not just the single-root solver.
+    let expected = JulianDate::from_parts(5337041, 0.23856712505721).unwrap();
+    assert!(root.seconds_since(expected).abs() < 0.001);
+    let crossings = eph
+        .search_lunar_phase_crossings_ut1(0.0, jd(5337040.0), jd(5337043.0), None)
+        .unwrap();
+    assert_eq!(crossings.len(), 1);
+    assert!(crossings[0].seconds_since(expected).abs() < 0.001);
+    assert!(samples[0] < 0.0 && samples[64] > 0.0);
+    assert!(samples.windows(2).all(|v| v[1] > v[0]));
+    assert!(jump < 5e-10);
+}
+
+#[test]
 fn explicit_mount_checks_coverage_and_does_not_substitute_other_bodies() {
     let group = "test-semi-analytic-standalone";
     register_semi_analytic(group).unwrap();
