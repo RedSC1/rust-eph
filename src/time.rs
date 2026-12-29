@@ -388,13 +388,13 @@ fn base_delta_t(year: f64) -> f64 {
     )
 }
 
-// Same IERS Bulletin A 2026-12-17 forecast and Skyfield-style long-term
+// Same IERS Bulletin A 2026-12-17 forecast and 200-year periodic
 // bridge as Taiyin. The old annual interpolation is unchanged before 2026.
 fn future_delta_t(year: f64) -> f64 {
     const START: f64 = 2026.0;
     const MIDDLE: f64 = 2027.0;
     const END: f64 = 2027.978082191781;
-    const LONG_END: f64 = 2800.0;
+    const LONG_END: f64 = END + 200.0;
     const P0: f64 = 69.11;
     const P1: f64 = 69.3090088;
     const P2: f64 = 69.502062;
@@ -403,7 +403,11 @@ fn future_delta_t(year: f64) -> f64 {
     const M2: f64 = 0.20390351342465754;
     let future = |y: f64| {
         let u = (y - 1825.0) / 100.0;
-        -320.0 + 32.5 * u * u
+        // Offset anchors the 1500 / 18.613-year cycles to P2 at END.
+        -293.9754415302561
+            + 32.50725 * u * u
+            + 348.7880578 * (0.41887902047863906 * u).cos()
+            + 0.58635 * (0.33756972584642919 * (y - 2013.91314)).sin()
     };
     if year >= LONG_END {
         return future(year);
@@ -415,7 +419,7 @@ fn future_delta_t(year: f64) -> f64 {
             P2,
             future(LONG_END),
             M2 * span,
-            65.0 * (LONG_END - 1825.0) / 10000.0 * span,
+            0.9710321129081669 * span, // periodic derivative at LONG_END, scaled by span
         );
     }
     if year >= MIDDLE {
@@ -543,16 +547,16 @@ mod tests {
             (2026.0, 69.11),
             (2027.0, 69.3090088),
             (2027.978082191781, 69.502062),
-            (2050.0, 76.3378921926207),
-            (2100.0, 109.07749479585654),
-            (2200.0, 244.31863448227213),
-            (2500.0, 1167.0686628600656),
-            (2800.0, 2769.53125),
-            (3000.0, 4167.03125),
+            (2050.0, 75.12918044167697),
+            (2100.0, 95.94877435888078),
+            (2200.0, 167.13572676517316),
+            (2500.0, 855.8079820551554),
+            (2800.0, 2591.81562783489),
+            (3000.0, 4266.494523492896),
         ] {
             assert!((base_delta_t(year) - expected).abs() < 1e-10, "{year}");
         }
-        for year in [2026.0, 2027.0, 2027.978082191781, 2800.0] {
+        for year in [2026.0, 2027.0, 2027.978082191781, 2227.978082191781] {
             let h = 1e-5;
             let center = base_delta_t(year);
             let left = (center - base_delta_t(year - h)) / h;
