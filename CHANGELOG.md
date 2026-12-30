@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- After the last forecast point in December 2027, ΔT now transitions over
+  200 years to a quadratic trend with periodic terms. Future TT–UT1 conversions
+  and event times can change. Historical data and tidal corrections are unchanged.
+
 ## 0.1.1
 
 - Fix polar central solar eclipses with only one physical core limit.

@@ -21,7 +21,11 @@ DE441 time preset and split-epoch SPK evaluation.
 - Taiyin's 1962–2025 January control points are derived from the
   [IERS 20 C04 series](https://hpiers.obspm.fr/eop-pc/products/combined/C04.html)
   and [published TAI−UTC history](https://hpiers.obspm.fr/iers/bul/bulc/UTC-TAI.history).
-  Earlier annual points and later forecasts are inherited from the Taiyin model.
+  Earlier annual points are inherited from the Taiyin model.
+- Short-term ΔT values use IERS Bulletin A (17 December 2026).
+  The 200-year Hermite bridge and long-term extrapolation adapted from
+  the earlier js-ephemeris-lite periodic model are not IERS predictions.
+  <https://datacenter.iers.org/bulletins.php>
 - The historical lunar-acceleration correction convention is documented by
   [NASA's eclipse catalog](https://eclipse.gsfc.nasa.gov/SEcat5/secular.html) and
   [R. H. van Gent](https://webspace.science.uu.nl/~gent0113/deltat/deltat_modern.htm).

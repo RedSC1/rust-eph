@@ -160,6 +160,16 @@ impl<const ORDER: u8> Jet<ORDER> {
         )
     }
 
+    fn cos_with_tail(self, tail: f64) -> Self {
+        let (s, c) = self.value.sin_cos();
+        let (sine, cosine) = (s + c * tail, c - s * tail);
+        Self::new(
+            cosine,
+            -sine * self.first,
+            -sine * self.second - cosine * self.first * self.first,
+        )
+    }
+
     fn sin_cos(self) -> (Self, Self) {
         let (s, c) = self.value.sin_cos();
         (
@@ -267,6 +277,18 @@ fn polynomial<const ORDER: u8>(coefficients: &[f64], x: Jet<ORDER>) -> Jet<ORDER
         .fold(Jet::default(), |acc, &c| acc * x + Jet::constant(c))
 }
 
+// Reduce the secular angle before adding periodic terms. The derivative
+// stays unwrapped. Keep both the time and product rounding remainders.
+fn linear_longitude<const ORDER: u8>(tdb: JulianDate, scale: f64, slope: f64) -> Jet<ORDER> {
+    let (day, fraction) = tdb.parts();
+    let days = (day - 2451545) as f64;
+    let t = days / scale;
+    let tail_days = (-t).mul_add(scale, days) + fraction;
+    let angle = t * slope;
+    let tail = t.mul_add(slope, -angle) + tail_days * (slope / scale);
+    Jet::new(angle.sin().atan2(angle.cos()) + tail, slope / scale, 0.0)
+}
+
 fn days_from(tdb: JulianDate, epoch: f64) -> f64 {
     let (day, fraction) = tdb.parts();
     let epoch_day = epoch.floor();
@@ -344,15 +366,39 @@ impl Model {
             };
         }
         let mut coords = [Jet::default(); 3];
+        // The apparent Moon amplifies errors in the difference between
+        // Earth's positions at emission and reception by about 400.
+        let earth = self.target == crate::body_id::EARTH;
+        let (day, fraction) = tdb.parts();
+        let time_tail =
+            ((-t.value).mul_add(SCALE_DAYS, (day - 2451545) as f64) + fraction) / SCALE_DAYS;
+        let mut linear_rate = 0.0;
         for &[offset, count, coord, degree] in
             &coefficients::GROUPS[self.offset..self.offset + self.count]
         {
             let mut subtotal = Jet::default();
             for &[amplitude, phase, frequency] in &coefficients::TERMS[offset..offset + count] {
-                let argument = t * frequency + Jet::constant(phase);
-                subtotal = subtotal + argument.cos() * amplitude;
+                if earth && coord == 0 && degree == 1 && frequency == 0.0 {
+                    let half_sine = (phase * 0.5).sin();
+                    linear_rate += amplitude;
+                    subtotal = subtotal + Jet::constant(-2.0 * amplitude * half_sine * half_sine);
+                    continue;
+                }
+                let mut argument = t * frequency + Jet::constant(phase);
+                let cosine = if earth {
+                    argument.value = t.value.mul_add(frequency, phase);
+                    let tail =
+                        t.value.mul_add(frequency, -argument.value) + phase + time_tail * frequency;
+                    argument.cos_with_tail(tail)
+                } else {
+                    argument.cos()
+                };
+                subtotal = subtotal + cosine * amplitude;
             }
             coords[coord] = coords[coord] + basis[degree] * subtotal;
+        }
+        if earth {
+            coords[0] = coords[0] + linear_longitude(tdb, span, linear_rate);
         }
         theory_lbr_to_icrf(coords)
     }
