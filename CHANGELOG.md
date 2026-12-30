@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 - After the last forecast point in December 2027, ΔT now transitions over
   200 years to a quadratic trend with periodic terms. Future TT–UT1 conversions
   and event times can change. Historical data and tidal corrections are unchanged.
+- Preserve fractional-day precision in semi-analytic Earth and Moon longitudes.
+  This removes spurious jumps around the March 9900 new moon in both single
+  and range searches, without changing solver tolerances.
 
 ## 0.1.1
 
